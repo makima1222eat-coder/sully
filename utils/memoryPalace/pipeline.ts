@@ -351,6 +351,7 @@ function splitLastTurnQueries(messages: Message[]): {
  * @param queryOverride App 自定义上下文（场景、题目等），会与最近一轮对话拼接后一起检索
  */
 export interface RecallRetrievalOptions {
+    timeAwarenessEnabled?: boolean;
     explicitEntityAnalysis?: ExplicitEntityAnalysis;
     /** 预留 Resolver 补救 query：只增加检索支路，不替换原始 user spikes。 */
     recallPlan?: RecallPlan;
@@ -1088,7 +1089,7 @@ export async function retrieveMemories(
         const anticipations = await tRetrieve('AnticipationDB.getByCharId', 'IDB', AnticipationDB.getByCharId(charId));
 
         // 10. 格式化
-        const formatted = await tRetrieve('expandAndFormat', 'IDB', expandAndFormat(results, charId, anticipations, userName, formatterCap));
+        const formatted = await tRetrieve('expandAndFormat', 'IDB', expandAndFormat(results, charId, anticipations, userName, formatterCap, userQueryJoined, recallOptions?.timeAwarenessEnabled));
 
         // ── 汇总打印 ──
         const perfTotal = Math.round(performance.now() - perfRetrieveT0);
@@ -1152,7 +1153,7 @@ function getEmbeddingConfig(charEmbeddingConfig?: any): EmbeddingConfig | null {
 }
 
 export async function injectMemoryPalace(
-    char: { memoryPalaceEnabled?: boolean; embeddingConfig?: any; activeBuffs?: any[]; personalityStyle?: string; ruminationTendency?: number; interactionAccommodation?: CharacterAccommodationPolicy; id: string; name?: string; memoryPalaceInjection?: string; roomPlatesInjection?: string },
+    char: { timeAwarenessEnabled?: boolean; memoryPalaceEnabled?: boolean; embeddingConfig?: any; activeBuffs?: any[]; personalityStyle?: string; ruminationTendency?: number; interactionAccommodation?: CharacterAccommodationPolicy; id: string; name?: string; memoryPalaceInjection?: string; roomPlatesInjection?: string },
     recentMessages?: Message[],
     queryHint?: string,
     userName?: string,
@@ -1381,9 +1382,9 @@ export async function injectMemoryPalace(
             getRemoteVectorConfig(),
             char.name,
             telemetry => { retrievalTelemetry = telemetry; },
-            { explicitEntityAnalysis, formatterMaxOutputItems: traceContext?.formatterMaxOutputItems },
+            { explicitEntityAnalysis, timeAwarenessEnabled: char.timeAwarenessEnabled, formatterMaxOutputItems: traceContext?.formatterMaxOutputItems },
         );
-        if (context || !legacyCompatibilityMode) {
+        if (context || !legacyCompatibilityMode || retrievalTelemetry?.reason === 'formatted_empty') {
             char.memoryPalaceInjection = context || '';
         }
         trace.retrievalReason = retrievalTelemetry?.reason;
@@ -1479,7 +1480,7 @@ export type DiaryIngestResult =
     };
 
 export async function ingestDiaryToPalace(
-    char: { id: string; name: string; memoryPalaceEnabled?: boolean; embeddingConfig?: any; systemPrompt?: string; worldview?: string },
+    char: { id: string; name: string; timeAwarenessEnabled?: boolean; memoryPalaceEnabled?: boolean; embeddingConfig?: any; systemPrompt?: string; worldview?: string },
     dateStr: string,
     userDiaryText: string,
     charDiaryText: string,
@@ -1543,6 +1544,7 @@ export async function ingestDiaryToPalace(
         userName || '用户',
         [], // 不喂相关记忆，避免一次归档把 LLM 拉去做跨时间纠正
         [], // 不喂便利贴
+        char.timeAwarenessEnabled !== false,
     );
 
     if (extracted.memories.length === 0) {
@@ -1731,10 +1733,12 @@ async function extractAndStoreMemories(
 ): Promise<ExtractCoreResult> {
         // 5. 构建精简上下文：角色档案 + 用户档案 + 相关已有记忆
         let charContext = '';
+        let timeAware = false;
         let relatedMemoryRefs: RelatedMemoryRef[] = [];
         try {
             const chars = await DB.getAllCharacters();
             const charProfile = chars.find(c => c.id === charId);
+            timeAware = charProfile?.timeAwarenessEnabled !== false;
             const userProfile = await DB.getUserProfile();
 
             // 5a. 精简角色档案（姓名、设定、世界观）
@@ -1844,7 +1848,7 @@ async function extractAndStoreMemories(
 
             try {
                 const extractionResult = await extractMemoriesFromBuffer(
-                    chunk, charId, charName, llmConfig, charContext, userName, relatedMemoryRefs, pinnedRefs,
+                    chunk, charId, charName, llmConfig, charContext, userName, relatedMemoryRefs, pinnedRefs, timeAware,
                 );
                 allMemories.push(...extractionResult.memories);
                 allCrossTimeLinks.push(...extractionResult.crossTimeLinks);

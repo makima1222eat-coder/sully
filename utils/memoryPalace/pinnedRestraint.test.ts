@@ -66,3 +66,17 @@ describe('便利贴与窗台期盼的分寸措辞', () => {
         expect(out).toBe('');
     });
 });
+
+it('cools recent recalls and shows archive dates only for an explicit time question', async () => {
+    const id = 'char-cooldown';
+    const node = { ...pinnedNode('cooldown', '一起看海'), charId: id, pinnedUntil: undefined };
+    const results = [{ node, finalScore: 1, similarity: 1, bm25Score: 1, roomScore: 1 }];
+    const render = (text: string, aware = true) => expandAndFormat(results, id, [], undefined, 15, text, aware);
+    const first = await render('聊聊大海');
+    expect(first).toContain(node.content);
+    expect(first).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(await render('海真好看')).toBe('');
+    expect(await render('还记得那次吗')).toContain(node.content);
+    expect(await render('那是哪天')).toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(await render('那是哪天', false)).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+});

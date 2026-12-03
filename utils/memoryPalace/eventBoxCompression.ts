@@ -131,13 +131,8 @@ async function callCompressionLLM(
 ): Promise<CompressionLLMResult | null> {
     const userLabel = userName || 'the user';
 
-    const formatDate = (ts: number): string => {
-        const d = new Date(ts);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    };
-
     const livesText = liveNodes
-        .map(n => `[${formatDate(n.createdAt)}｜importance ${n.importance}｜${n.mood}] ${n.content}`)
+        .map(n => `[importance ${n.importance}｜${n.mood}] ${n.content}`)
         .join('\n\n');
 
     const oldSummaryBlock = oldSummaryContent
@@ -152,7 +147,7 @@ Integrate them into one coherent first-person ("I") memory written entirely in E
 2. ${buildUserPronounRule(userLabel)}
 3. **Target ${EVENT_BOX_SUMMARY_TARGET_MIN_CHARS}-${EVENT_BOX_SUMMARY_TARGET_MAX_CHARS} characters, absolute maximum ${EVENT_BOX_SUMMARY_HARD_MAX_CHARS} characters**. Be compact, practical, and direct.
 4. **Keep only essential information**: concrete people, actions, objects, settings, turning points, and emotions. Remove filler, rhetorical padding, and repeated reactions. Put facts first.
-5. **Include dates without repetition**: Give each event's date once, such as "March 20... April 5...", rather than repeating a date in every sentence.
+5. Preserve dates and durations explicitly described in the fragments. Fragment order alone establishes no elapsed time. Preserve attribution across compression: distinguish sharing news, quoting, and witnessing from personally performing the reported action. Keep ambiguous actors unspecified. If a new fragment clarifies an earlier attribution, follow the clarification.
 6. **Coherent but concise**: Do not mechanically label cause/process/result, but make the event's development easy to follow in order.
 7. **Cover every keyword for vector retrieval**: Every concrete noun, place, and person appearing in each newly supplied memory must occur at least once in content.
 8. **Do not place an unescaped ASCII double quote inside the content string**. For quoted speech, titles, nicknames, or terms, use curly quotation marks, corner brackets, book-title brackets, or single quotes. Otherwise the outer JSON may fail to parse.
