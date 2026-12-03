@@ -458,6 +458,10 @@ const DateSettings: React.FC<DateSettingsProps> = ({ char, onBack }) => {
                         </p>
                     </div>
 
+                    <label className="flex items-center gap-2 my-4 text-sm text-slate-700">
+                        <input type="checkbox" checked={!!char.dateEnglishOutput} onChange={e => updateCharacter(char.id, { dateEnglishOutput: e.target.checked })}/>
+                        固定英文正文（开场、对话、旁白和总结）
+                    </label>
                     {/* 叙事人称 */}
                     <div className="mb-5">
                         <label className="text-[11px] text-slate-500 font-bold mb-2 block">叙事人称</label>

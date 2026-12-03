@@ -96,7 +96,7 @@ export async function switchUserSpace(id: string) {
 
 const EXPERIENCE_FIELDS = [
     'refinedMemories', 'activeMemoryMonths', 'impression', 'memoryPalaceInjection', 'roomPlatesInjection',
-    'activeBuffs', 'buffInjection', 'selfInsights', 'guidebookInsights', 'savedDateState', 'savedRoomState',
+    'activeBuffs', 'buffInjection', 'selfInsights', 'guidebookInsights', 'savedDateState', 'dateEncounterNotes', 'savedRoomState',
     'lastRoomDate', 'dreamLogs', 'specialMomentRecords', 'videoCallPerformancePersona',
     'videoCallPerformancePersonaGeneratedAt', 'homeContextBridgeVersion', 'contextFollowsMemoryPalaceHwm',
     'hideBeforeMessageId', 'contextStartMessageId', 'contextUserStartMessageId', 'userPersona',

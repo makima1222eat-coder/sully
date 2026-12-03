@@ -45,6 +45,22 @@ describe('DatePrompts.buildSessionPayload', () => {
         variant: 'send' as const,
     });
 
+    it.each([true, false])('英文开关覆盖两种开场、发送和重掷，同时保留独立的语音译文：%s', async enabled => {
+        const input = baseInput(makeChar({ dateEnglishOutput: enabled, dateVoiceEnabled: true, dateVoiceLang: 'ja' }));
+        const payloads = await Promise.all([
+            DatePrompts.buildPeekPayload({ ...input, openingMode: 'approach' }),
+            DatePrompts.buildPeekPayload({ ...input, openingMode: 'invite' }),
+            DatePrompts.buildSessionPayload(input),
+            DatePrompts.buildSessionPayload({ ...input, variant: 'reroll' }),
+        ]);
+        for (const { messages } of payloads) {
+            const prompt = messages.map(message => message.content).join('\n');
+            expect(prompt.includes('Write all reader-facing text in natural English')).toBe(enabled);
+            expect(prompt.includes('正文仍按原来的语言')).toBe(!enabled);
+            expect(prompt).toContain('<date-voice lang="ja">');
+        }
+    });
+
     it('adds v4 audio directions inside VN dialogue while preserving the sprite and voice emotion channels', async () => {
         setTtsProvider('elevenlabs');
         setElevenLabsModel('eleven_v4');
@@ -629,7 +645,8 @@ describe('DatePrompts.buildPeekPayload', async () => {
     it('关闭线下时间感知时，感知与会话都不泄漏今日日程、神经链接记忆日期或记忆宫殿现实日期标注', async () => {
         const char = makeChar({
             dateTimeAwarenessEnabled: false,
-            scheduleConfig: { enabled: true, style: 'conscious' },
+            scheduleFeatureEnabled: true,
+            scheduleStyle: 'mindful',
             refinedMemories: { '2026-10': '一起在旧书店躲雨' },
             activeMemoryMonths: ['2026-10'],
             memories: [{ id: 'm1', date: '2026-10-14', summary: '借走了一本诗集', mood: 'warm' }],

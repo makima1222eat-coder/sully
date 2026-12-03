@@ -33,10 +33,14 @@ import { buildCharacterResponsePrinciples } from './characterResponsePrinciples'
 import { voiceLanguagePromptLabel } from './voiceLanguage';
 import { resolveCharacterUser } from './userPersona';
 
+export const dateOutputLanguageGuide = (char: CharacterProfile): string => char.dateEnglishOutput
+    ? '\nWrite all reader-facing text in natural English, including narration, spoken lines, observations and summaries, even when the user writes in another language. Preserve the required tags and field keys. Render names consistently in English or romanization.'
+    : '';
+
 const buildDateVoiceTranslationGuide = (char: CharacterProfile): string => {
     if (!char.dateVoiceEnabled || !char.dateVoiceLang) return '';
     return `### 见面语音译文（与正文在同一次回复中生成）
-正文仍按原来的语言、台词与叙述格式输出。在每一行正文末尾追加 <date-voice lang="${char.dateVoiceLang}">该行的${voiceLanguagePromptLabel(char.dateVoiceLang)}译文</date-voice>，不要另起一行。
+${char.dateEnglishOutput ? '正文使用自然英文，保持台词与叙述格式。' : '正文仍按原来的语言、台词与叙述格式输出。'}在每一行正文末尾追加 <date-voice lang="${char.dateVoiceLang}">该行的${voiceLanguagePromptLabel(char.dateVoiceLang)}译文</date-voice>，不要另起一行。
 台词行只翻译台词，叙述行翻译该行叙述，逐行对应，不省略、不新增情节。译文不要添加立绘标签或 [v:xxx]；声音 Audio Tags 与 /IPA/ 指令原样保留。OBSERVE 观测块及其他系统指令不加译文。译文只是朗读用，不是角色又说了一遍。
 示例结构：[happy] "原文台词。" [v:calm] <date-voice lang="${char.dateVoiceLang}">对应的目标语言台词。</date-voice>
 即使历史消息没有译文，本次也须按以上格式同步输出。`;
@@ -643,6 +647,10 @@ const buildDateHistory = (
 ): ApiMessage[] => {
     const selected = selectCharacterContextMessages(allMsgs, char);
     const pendingId = allMsgs[allMsgs.length - 1]?.id;
+    // The active encounter may predate the online memory watermark after a resume.
+    const selectedIds = new Set(selected.map(row => row.id));
+    const pendingEncounter = allMsgs.find(row => row.id === pendingId)?.metadata?.dateEncounterId;
+    const olderScene = pendingEncounter ? allMsgs.filter(row => row.metadata?.dateEncounterId === pendingEncounter && !selectedIds.has(row.id) && row.id !== pendingId) : [];
     const historyForBuild = selected.filter(message => message.id !== pendingId);
     const { apiMessages } = ChatPrompts.buildMessageHistory(
         historyForBuild,
@@ -651,8 +659,9 @@ const buildDateHistory = (
         userProfile || ({} as UserProfile),
         emojis,
         undefined,
-        { useVisionDescriptions, timeAwarenessEnabled: isDateTimeAwarenessOn(char) },
+        { includeDateHistory: true, useVisionDescriptions, timeAwarenessEnabled: isDateTimeAwarenessOn(char) },
     );
+    if (olderScene.length) apiMessages.unshift({ role: 'system', content: '[本次线下见面 · 此前剧情]\n' + olderScene.map(row => (row.role === 'user' ? userProfile?.name : char.name) + '：' + row.content).join('\n') });
     return apiMessages;
 };
 
@@ -691,6 +700,7 @@ export const DatePrompts = {
             undefined,
             {
                 useVisionDescriptions: input.useVisionDescriptions === true,
+                includeDateHistory: true,
                 timeAwarenessEnabled: dateTimeOn,
             },
         );
@@ -742,7 +752,7 @@ ${buildDateVoiceTranslationGuide(char)}`;
             messages: [
                 ...context.messages,
                 { role: 'user', content: `[最近记录 (Previous Context)] 见以上消息历史。${contextSeparator}${peekInstructions}\n\n(Start sensing...)` },
-                { role: 'system', content: buildDateInteractionPrinciples(char.name, userProfile?.name || '对方', invite ? 'invite' : true) },
+                { role: 'system', content: buildDateInteractionPrinciples(char.name, userProfile?.name || '对方', invite ? 'invite' : true) + dateOutputLanguageGuide(char) },
             ],
         };
     },
@@ -804,7 +814,7 @@ ${buildDateVoiceTranslationGuide(char)}`;
                     ? { ...message, content: `${userText}\n\n${note}` }
                     : message),
                 ...(input.inPersonNotes ? [{ role: 'system', content: input.inPersonNotes }] : []),
-                { role: 'system', content: buildDateInteractionPrinciples(char.name, userProfile?.name || '对方') },
+                { role: 'system', content: buildDateInteractionPrinciples(char.name, userProfile?.name || '对方') + dateOutputLanguageGuide(char) },
             ],
         };
     },

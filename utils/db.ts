@@ -822,7 +822,7 @@ export const DB = {
 
   // DateApp 等按来源展示的轻量历史读取：用 charId 索引倒序扫，只收集目标 source 的最近 N 条。
   // 这样不会为了渲染见面阅读模式，把该角色全量聊天（含图片/base64消息）一次性 getAll 进内存。
-  getRecentMessagesByCharIdAndSource: async (charId: string, source: string, limit: number, beforeId?: number): Promise<Message[]> => {
+  getRecentMessagesByCharIdAndSource: async (charId: string, source: string, limit: number, beforeId?: number, encounterId?: string): Promise<Message[]> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_MESSAGES, 'readonly');
@@ -841,7 +841,7 @@ export const DB = {
                   return;
               }
               const m = cursor.value as Message;
-              if (!m.groupId && m.metadata?.source === source) collected.push(m);
+              if (!m.groupId && m.metadata?.source === source && (!encounterId || m.metadata?.dateEncounterId === encounterId)) collected.push(m);
               cursor.continue();
           } else {
               resolve(collected.reverse());
@@ -1239,6 +1239,24 @@ export const DB = {
         cursor.continue();
       };
       request.onerror = () => reject(request.error);
+    });
+  },
+
+  identifyLegacyEncounter: async (charId: string, encounterId: string, ids: number[]): Promise<void> => {
+    const db = await openDB();
+    const tx = db.transaction(STORE_MESSAGES, 'readwrite');
+    const store = tx.objectStore(STORE_MESSAGES);
+    for (const id of ids) {
+      const read = store.get(id);
+      read.onsuccess = () => {
+        const row = read.result as Message | undefined;
+        if (row?.charId === charId && row.metadata?.source === 'date' && !row.metadata.dateEncounterId)
+          store.put({ ...row, metadata: { ...row.metadata, dateEncounterId: encounterId } });
+      };
+    }
+    return new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
     });
   },
 

@@ -2779,7 +2779,16 @@ export interface MemoryPalaceWaterlineConfig {
   bufferThreshold?: number;
 }
 
+export interface DateEncounterNote {
+    summary?: string;
+    signature?: string;
+    shareOnline?: boolean;
+    ended?: boolean;
+}
+
 export interface CharacterProfile {
+    dateEnglishOutput?: boolean;
+    dateEncounterNotes?: Record<string, DateEncounterNote>;
   userPersona?: import('./utils/userPersona').CharacterUserPersona;
   /** Local default for this character's dialogue; absent means follow Settings. Never shared in cards. */
   dialogueApi?: DialogueApiConfig;

@@ -183,3 +183,39 @@ it('挂起时回复还没回来 → 恢复后交给对话画面，落定后再�
     await act(async () => { finish(); await pendingTurn; });
     expect(vi.mocked(DB.getRecentMessagesByCharIdAndSource).mock.calls.length).toBeGreaterThan(readsBefore);
 });
+
+it('从按次记录继续同一场见面，不重新请求开场', async () => {
+    mocks.rows.push({ id: 11, timestamp: 1, charId: 'c', role: 'assistant', type: 'text', content: '上次见面的最后一句', metadata: { source: 'date', dateEncounterId: 'saved-scene' } });
+    await act(async () => root.render(React.createElement(DateApp)));
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="见面记录"]')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
+    await clickText('继续见面');
+    expect(mocks.session.encounterId).toBe('saved-scene');
+    expect(mocks.session.messages[0].content).toBe('上次见面的最后一句');
+    expect(mocks.fetch).not.toHaveBeenCalled();
+});
+
+it('当前见面可以生成英文总结并选择分享；朗读译文不进入总结请求', async () => {
+    const char = { ...mocks.characters[0], dateEnglishOutput: true };
+    const previous = mocks.characters;
+    mocks.characters = [char];
+    try {
+        mocks.suspended = { charId: 'c', encounterId: 'saved-scene', state: null };
+        mocks.rows = [{ id: 7, role: 'assistant', content: '[happy] "Welcome." <date-voice lang="ja">ようこそ</date-voice>' }];
+        await act(async () => root.render(React.createElement(DateApp)));
+        await act(async () => mocks.session.onSummary());
+        const dialog = document.querySelector<HTMLDivElement>('[role="dialog"][aria-label="本次见面总结"]')!;
+        const button = (label: string) => Array.from(dialog.querySelectorAll('button')).find(el => el.textContent === label)!;
+        await act(async () => button('生成总结').click());
+        const prompt = JSON.parse(mocks.fetch.mock.calls[0][1].body).messages;
+        expect(prompt[0].content).toContain('natural English');
+        expect(prompt[1].content).toContain('Welcome.');
+        expect(prompt[1].content).not.toContain('ようこそ');
+        const share = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+        expect(share.checked).toBe(false);
+        await act(async () => share.click());
+        await act(async () => button('保存总结').click());
+        const patch = mocks.updateCharacter.mock.calls.at(-1)![1](char);
+        expect(patch.dateEncounterNotes['saved-scene']).toMatchObject({ summary: '测试开场正文', shareOnline: true });
+    } finally { mocks.characters = previous; }
+});

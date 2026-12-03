@@ -426,3 +426,17 @@ describe('ChatApp 按月 RECALL 提示偏好', () => {
         expect(JSON.stringify(char)).toBe(before);
     });
 });
+
+it('私聊只读选中的见面总结，关闭后下一次请求即撤回', async () => {
+    const input = baseInput();
+    input.historyMsgs.push({ ...input.historyMsgs[0], id: 2, content: '线下原始台词', metadata: { source: 'date', dateEncounterId: 'a' } });
+    input.char.dateEncounterNotes = { a: { summary: '一起去了书店', shareOnline: true }, b: { summary: '未共享的约定' } };
+    const visible = await buildChatRequestPayload(input);
+    const text = joinMessages(visible.fullMessages);
+    expect(text).toContain('[线下见面 · 过去的回忆]');
+    expect(text).toContain('一起去了书店');
+    expect(text).not.toContain('线下原始台词');
+    expect(text).not.toContain('未共享的约定');
+    input.char.dateEncounterNotes.a.shareOnline = false;
+    expect(joinMessages((await buildChatRequestPayload(input)).fullMessages)).not.toContain('一起去了书店');
+});

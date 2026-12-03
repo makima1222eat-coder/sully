@@ -125,6 +125,8 @@ interface DateSessionProps {
     encounterId?: string;
     onSendMessage: (text: string, kind?: 'continue') => Promise<string>; // Returns AI content
     onReroll: () => Promise<string>;
+    onEnd?: () => void;
+    onSummary?: () => void;
     onExit: () => void;
     onEditMessage: (msg: Message) => void;
     onDeleteMessage: (msg: Message) => void;
@@ -196,7 +198,7 @@ const DateSession: React.FC<DateSessionProps> = ({
     encounterId,
     onSendMessage, 
     onReroll, 
-    onExit,
+    onEnd, onSummary, onExit,
     onEditMessage,
     onDeleteMessage,
     onDeleteMessages,
@@ -1059,6 +1061,8 @@ const DateSession: React.FC<DateSessionProps> = ({
                             布置场景
                         </button>
 
+                        <button className="rounded-full bg-black/60 text-white px-3 text-xs" disabled={isTyping} onClick={() => { setShowMenu(false); onSummary?.(); }}>总结</button>
+                        <button className="rounded-full bg-black/60 text-white px-3 text-xs" onClick={() => { setShowMenu(false); onEnd?.(); }}>结束见面</button>
                         <button onClick={() => { setShowMenu(false); setShowVoiceLangPicker(false); onExit(); }} className="h-9 px-3.5 rounded-full flex items-center gap-2 text-xs font-bold border shadow-lg active:scale-95 transition-all bg-red-500/70 backdrop-blur-md border-white/20 text-white hover:bg-red-600">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15M12 9l-3 3m0 0 3 3m-3-3h12.75" /></svg>
                             离开

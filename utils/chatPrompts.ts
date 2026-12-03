@@ -360,7 +360,7 @@ export const ChatPrompts = {
         }
         const context = await ContextBuilder.buildCharacterContext({
             char, user: userProfile, history: promptOptions?.history,
-            timeOptions: { worldbookMessages: currentMsgs, userHolidays: config.userHolidays, skipUserHoliday: forFirePack || timelyByWorker },
+            timeOptions: { worldbookMessages: currentMsgs.filter(row => row.metadata?.source !== 'date'), userHolidays: config.userHolidays, skipUserHoliday: forFirePack || timelyByWorker },
             layout: { deferVolatile: true },
         });
         let baseSystemPrompt = context.coreContext;
@@ -554,6 +554,11 @@ ${groupLogStr}\n`;
             ]);
 
         // ── 拼接：易变的进 volatileState，稳定的进 baseSystemPrompt ──
+        if (promptOptions?.appRules === undefined) {
+            const memories = Object.values(char.dateEncounterNotes ?? {}).filter(note => note.shareOnline && note.summary?.trim());
+            if (memories.length) volatileState += '\n[线下见面 · 过去的回忆]\n' + memories.map(note => note.summary).join('\n\n') + '\n';
+            volatileState += '\n[线上聊天] 当前你们正在用手机发消息。线下见面是可以聊起的往事。\n';
+        }
         volatileState += realtimeText;
         // Local weather rendering already embeds it beside weather. Instant chat's
         // weather arrives from the worker, so keep this per-turn text in Live Context.
@@ -1265,6 +1270,7 @@ Read what they sent. Let it reach you. Send what comes next.`;
             contextHighWaterMark?: number;
             /** 默认使用聊天时间感知；见面入口传线下开关，控制时间戳与互动间隔。 */
             timeAwarenessEnabled?: boolean;
+            includeDateHistory?: boolean;
             /** 线上请求兜底旧剧情副本的错序，见面自身历史不启用。 */
             protectPendingChatTurn?: boolean;
         },
@@ -1273,6 +1279,7 @@ Read what they sent. Let it reach you. Send what comes next.`;
         // 新版上下文范围由 chatContextRange 先按「自适应/拉杆最大范围」取窗；
         // 这里再次校验统一边界，兼容只提供内存快照的入口。
         let effectiveHistory = selectCharacterContextMessages(messages, char, options?.contextHighWaterMark);
+        if (!options?.includeDateHistory) effectiveHistory = effectiveHistory.filter(message => message.metadata?.source !== 'date');
         // Memory Palace: 过滤已被记忆宫殿处理过的消息（由向量记忆替代，节省 token）
         if (processedExcludeIds && processedExcludeIds.size > 0) {
             effectiveHistory = effectiveHistory.filter(m => !processedExcludeIds.has(m.id));

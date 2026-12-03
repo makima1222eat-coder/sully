@@ -27,7 +27,7 @@ export function useDateMessageHistory(charId: string | undefined, encounterId: s
         if (!key || !charId) return;
         const run = ++refreshVersion.current, epoch = generation.current;
         try {
-            const page = await DB.getRecentMessagesByCharIdAndSource(charId, 'date', DATE_MESSAGE_PAGE_SIZE + 1);
+            const page = await DB.getRecentMessagesByCharIdAndSource(charId, 'date', DATE_MESSAGE_PAGE_SIZE + 1, undefined, encounterId);
             if (currentKey.current !== key || generation.current !== epoch || run !== refreshVersion.current) return;
             const latest = page.slice(-DATE_MESSAGE_PAGE_SIZE);
             const older = latest.length ? rows.current.filter(row => row.id < latest[0].id) : [];
@@ -37,7 +37,7 @@ export function useDateMessageHistory(charId: string | undefined, encounterId: s
         } catch {
             if (currentKey.current === key && generation.current === epoch) setError('见面记录读取失败，请重试');
         }
-    }, [key, charId, setMessages]);
+    }, [key, charId, encounterId, setMessages]);
     useEffect(() => {
         generation.current++;
         olderBusy.current = false;
@@ -51,7 +51,7 @@ export function useDateMessageHistory(charId: string | undefined, encounterId: s
         olderBusy.current = true; setLoading(true); setError('');
         const epoch = generation.current, beforeId = rows.current[0].id;
         try {
-            const page = await DB.getRecentMessagesByCharIdAndSource(charId, 'date', DATE_MESSAGE_PAGE_SIZE + 1, beforeId);
+            const page = await DB.getRecentMessagesByCharIdAndSource(charId, 'date', DATE_MESSAGE_PAGE_SIZE + 1, beforeId, encounterId);
             if (currentKey.current !== key || generation.current !== epoch) return;
             setMessages(merge(page.slice(-DATE_MESSAGE_PAGE_SIZE), rows.current));
             setReachedEnd(page.length <= DATE_MESSAGE_PAGE_SIZE);
@@ -62,6 +62,6 @@ export function useDateMessageHistory(charId: string | undefined, encounterId: s
                 olderBusy.current = false; setLoading(false);
             }
         }
-    }, [key, charId, reachedEnd, refresh, setMessages]);
+    }, [key, charId, encounterId, reachedEnd, refresh, setMessages]);
     return { messages, setMessages, refresh, loadOlder, reachedEnd, loading, error };
 }
