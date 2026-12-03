@@ -82,7 +82,8 @@ export async function expandAndFormat(
     // 0. 加载便利贴置顶记忆（pinnedUntil > now，不占 15 条名额）
     const now = Date.now();
     const asksTime = /什么时候|哪[天年月日]|几[点月号]|多久|多长时间|具体时间|日期|上周|上个月|去年|\d+月\d+|\b(when|what time|what date|how long ago)\b/i.test(currentUserText);
-    const asksRecall = asksTime || /还记得|你记得|回忆|上次|那次|当时|再说说|\b(remember|recall|last time)\b/i.test(currentUserText);
+    const recap = /从头|来龙去脉|整个经过|全过程|前因后果|from the beginning|walk me through/i.test(currentUserText);
+    const asksRecall = recap || /原话|怎么说的|具体|细节|exact words|details/i.test(currentUserText) || asksTime || /还记得|你记得|回忆|上次|那次|当时|再说说|\b(remember|recall|last time)\b/i.test(currentUserText);
     const recentIds = new Set(asksRecall ? [] : getReceiptIdsInRange(charId, now - 10 * 60_000, now, Infinity));
     const datePrefix = (ts: number) => timeAware && asksTime ? `[${formatPromptMemoryDate(ts, now)}] ` : '';
     const allCharNodes = await MemoryNodeDB.getByCharId(charId);
@@ -93,7 +94,7 @@ export async function expandAndFormat(
 
     // 1. 按 eventBoxId 去重分组（同一 box 多次命中合并；保留命中里最高分作 box 分）
     //    boxItem: { boxId, topScore, hitNodeIds[] }
-    const boxHits = new Map<string, { topScore: number; hitNodeIds: Set<string>; sample: ScoredMemory; guaranteed: boolean }>();
+    const boxHits = new Map<string, { topScore: number; hitNodeIds: Map<string, number>; sample: ScoredMemory; guaranteed: boolean }>();
     const standaloneItems: ScoredMemory[] = [];
 
     const recentBoxes = new Set(allCharNodes.filter(n => recentIds.has(n.id) && !pinnedIds.has(n.id)).map(n => n.eventBoxId).filter(Boolean));
@@ -108,13 +109,13 @@ export async function expandAndFormat(
             if (!cur) {
                 boxHits.set(ebId, {
                     topScore: r.finalScore,
-                    hitNodeIds: new Set([r.node.id]),
+                    hitNodeIds: new Map([[r.node.id, r.finalScore]]),
                     sample: r,
                     guaranteed: r.recallGuarantee === 'explicit_entity',
                 });
             } else {
                 if (r.finalScore > cur.topScore) cur.topScore = r.finalScore;
-                cur.hitNodeIds.add(r.node.id);
+                cur.hitNodeIds.set(r.node.id, Math.max(cur.hitNodeIds.get(r.node.id) ?? -Infinity, r.finalScore));
                 if (r.recallGuarantee === 'explicit_entity') cur.guaranteed = true;
             }
         } else {
@@ -133,7 +134,7 @@ export async function expandAndFormat(
             renderItems.push(buildStandaloneItem(hit.sample, datePrefix));
             continue;
         }
-        const item = await buildBoxItem(box, hit.topScore, localNodeMap, datePrefix, hit.guaranteed);
+        const item = await buildBoxItem(box, hit.topScore, localNodeMap, datePrefix, hit.hitNodeIds, recap, asksRecall, hit.guaranteed);
         if (item) renderItems.push(item);
     }
 
@@ -147,9 +148,21 @@ export async function expandAndFormat(
         if (b.score !== a.score) return b.score - a.score;
         return b.createdAt - a.createdAt;
     });
-    const finalItems = renderItems.slice(0, MAX_OUTPUT_ITEMS);
+    let remainingChars = 3200;
+    const finalItems: RenderItem[] = [];
+    const cutItems: RenderItem[] = [];
+    for (const item of renderItems) {
+        const meta = PROMPT_ROOM_META[item.room] || { label: item.room, description: '' };
+        const label = item.room === 'user_room' && userName ? `${userName}'s Room` : meta.label;
+        const body = `**[${label} · ${meta.description}]** ${item.body}\n\n`;
+        if (body.length > remainingChars || finalItems.length >= MAX_OUTPUT_ITEMS) {
+            cutItems.push(item);
+            continue;
+        }
+        remainingChars -= body.length;
+        finalItems.push({ ...item, body });
+    }
     if (!finalItems.length && !pinnedNodes.length && !anticipations.some(a => a.status === 'active' || a.status === 'anchor')) return '';
-    const cutItems = renderItems.slice(MAX_OUTPUT_ITEMS);
 
     // ── 召回回执：把这次实际注入 prompt 的 memoryId 落到 localStorage ──
     // 用途见 ./recallReceipts.ts。便利贴也算注入（用户对某条便利贴可能纠正）。
@@ -224,7 +237,7 @@ export async function expandAndFormat(
 
     // 4. 按房间分组渲染
     let output = `### Memory Palace\n`;
-    output += `Use these memories quietly to understand the current message. Mention a past event only when it helps answer the user. Let topics already discussed rest.\n\n`;
+    output += `Use these memories quietly to understand the current message. Mention a past event only when it helps answer the user. Let topics already discussed rest. Paraphrase memory notes. Quote exact words only from an identifiable original message. Archive dates do not establish when an event occurred.\n\n`;
 
     // 4a. 便利贴置顶记忆
     if (pinnedNodes.length > 0) {
@@ -252,12 +265,7 @@ export async function expandAndFormat(
     for (const room of roomOrder) {
         const items = byRoom.get(room);
         if (!items || items.length === 0) continue;
-        const baseMeta = PROMPT_ROOM_META[room] || { label: room, description: '' };
-        const roomLabel = room === 'user_room' && userName ? `${userName}'s Room` : baseMeta.label;
-        const roomDesc = baseMeta.description;
-        for (const it of items) {
-            output += `**[${roomLabel} · ${roomDesc}]** ${it.body}\n\n`;
-        }
+        for (const it of items) output += it.body;
     }
 
     // 5. 窗台期盼
@@ -302,6 +310,9 @@ async function buildBoxItem(
     topScore: number,
     localNodeMap: Map<string, MemoryNode>,
     datePrefix: (ts: number) => string,
+    hits: Map<string, number>,
+    recap: boolean,
+    detail: boolean,
     guaranteed: boolean = false,
 ): Promise<RenderItem | null> {
     // 加载 summary（如有）
@@ -327,8 +338,12 @@ async function buildBoxItem(
     const createdAt = summary?.createdAt || liveNodes[liveNodes.length - 1]?.createdAt || box.updatedAt;
 
     // 渲染：盒子标题 + summary（如有）+ 活节点条目
-    const liveToShow = liveNodes.slice(0, MAX_LIVE_NODES_PER_BOX);
-    const omitted = liveNodes.length - liveToShow.length;
+    const ranked = liveNodes.filter(n => recap || hits.has(n.id)).sort((a, b) =>
+        (hits.get(b.id) ?? -Infinity) - (hits.get(a.id) ?? -Infinity) || b.importance - a.importance);
+    const count = recap ? MAX_LIVE_NODES_PER_BOX : detail ? 2 : summary ? 0 : 1;
+    const liveToShow = ranked.slice(0, count).sort((a, b) => a.createdAt - b.createdAt);
+    if (detail && !recap && liveToShow.length) summary = null;
+    if (!summary && !liveToShow.length) return null;
 
     let body = `📦 **Event Box: ${box.name}**`;
     if (box.tags.length > 0) body += `  〈${box.tags.slice(0, 6).join(' · ')}〉`;
@@ -344,7 +359,6 @@ async function buildBoxItem(
         for (const n of liveToShow) {
             body += `- ${datePrefix(n.createdAt)}${n.content}\n`;
         }
-        if (omitted > 0) body += `(${omitted} additional live nodes from this box are not shown)\n`;
     }
 
     const sourceIds: string[] = [];

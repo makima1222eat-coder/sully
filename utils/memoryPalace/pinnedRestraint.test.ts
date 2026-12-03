@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Anticipation, MemoryNode } from './types';
-import { MemoryNodeDB } from './db';
+import { getLatestRecallReceipt } from './recallReceipts';
+import { EventBoxDB, MemoryNodeDB } from './db';
 import { expandAndFormat } from './formatter';
 
 // 便利贴不占召回名额、每轮全量注入，置顶最长 30 天；窗台期盼里的 anchor 更是长期挂着。
@@ -79,4 +80,32 @@ it('cools recent recalls and shows archive dates only for an explicit time quest
     expect(await render('还记得那次吗')).toContain(node.content);
     expect(await render('那是哪天')).toMatch(/\d{4}-\d{2}-\d{2}/);
     expect(await render('那是哪天', false)).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+});
+
+
+it('selects the ninth fragment for a detail request and receipts match the selected content', async () => {
+    const id = 'box-selection';
+    const nodes = Array.from({ length: 10 }, (_, i) => ({
+        ...pinnedNode('fragment-' + i, 'fragment text #' + i), charId: id,
+        pinnedUntil: undefined, createdAt: i + 1, eventBoxId: id,
+    }));
+    const summary = { ...nodes[0], id: 'overview', content: 'shared overview' };
+    for (const node of [...nodes, summary]) await MemoryNodeDB.save(node);
+    await EventBoxDB.save({ id, charId: id, name: 'Trip', tags: [], summaryNodeId: summary.id,
+        liveMemoryIds: nodes.map(n => n.id), archivedMemoryIds: [], compressionCount: 1,
+        createdAt: 1, updatedAt: 10, lastCompressedAt: 10 });
+    const hit = { node: nodes[8], finalScore: 1, similarity: 1, bm25Score: 1, roomScore: 1 };
+    const render = (query: string) => expandAndFormat([hit], id, [], undefined, 15, query);
+    expect(await render('出去走走')).toContain(summary.content);
+    expect(getLatestRecallReceipt(id)?.ids).toEqual([summary.id]);
+    expect(await render('那天几点到')).toContain(nodes[8].content);
+    expect(getLatestRecallReceipt(id)?.ids).toEqual([nodes[8].id]);
+    const recap = await render('从头讲讲');
+    expect(recap).toContain(summary.content);
+    expect(recap.indexOf(nodes[0].content)).toBeLessThan(recap.indexOf(nodes[8].content));
+    const oversized = { ...hit, node: { ...nodes[1], eventBoxId: null, content: 'x'.repeat(3201) } };
+    const limited = await expandAndFormat([oversized, hit], id, [], undefined, 15, '那次');
+    expect(limited).toContain(nodes[8].content);
+    expect(limited).not.toContain(oversized.node.content);
+    expect(getLatestRecallReceipt(id)?.ids).toEqual([nodes[8].id]);
 });
