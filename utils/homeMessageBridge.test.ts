@@ -11,16 +11,16 @@ let seq=0;
 const record=(id:string,text:string,kind:HomeRecord['kind']='message'):HomeRecord=>({id,text,kind,actor:kind==='message'?'user':'character',source:kind==='message'?'user':'model',at:1000,roomId:'living',roomName:'客厅'});
 const character=(records:HomeRecord[])=>({id:'home-bridge-'+(++seq),name:'Sully',contextRangePolicyVersion:1,contextRangeMode:'manual',contextLimit:50,home3D:{records}} as CharacterProfile);
 afterEach(()=>{vi.restoreAllMocks();localStorage.clear();});
-it('home dialogue and actual actions reach the real private-chat payload alongside date history, once',async()=>{
+it('home dialogue and actual actions reach the real private-chat payload without date transcripts, once',async()=>{
  const char=character([record('m','家园约好看海'),record('a','Sully对用户开始拥抱','action')]);
  await DB.saveCharacter(char);
  await DB.saveMessage({charId:char.id,role:'assistant',type:'text',content:'见面一起吃饭',metadata:{source:'date'}});
  await DB.saveMessage({charId:char.id,role:'user',type:'text',content:'刚才我们做了什么？'});
  const rows=await loadCharacterContextMessages(char);
- const result=await buildChatRequestPayload({char,userProfile:user,groups:[],emojis:[],categories:[],historyMsgs:rows,contextLimit:50,realtimeConfig:{weatherEnabled:false,newsEnabled:false} as any});
+ const result=await buildChatRequestPayload({ scene: 'chat.private',char,userProfile:user,groups:[],emojis:[],categories:[],historyMsgs:rows,contextLimit:50,realtimeConfig:{weatherEnabled:false,newsEnabled:false} as any});
  const sent=JSON.stringify(result.fullMessages);
  expect(sent.match(/家园约好看海/g)).toHaveLength(1);
- expect(sent).toContain('[Home]');expect(sent).toContain('Sully对用户开始拥抱');expect(sent).toContain('[Date]');
+ expect(sent).toContain('[Home]');expect(sent).toContain('Sully对用户开始拥抱');expect(sent).not.toContain('见面一起吃饭');
  expect(rows.filter(m=>m.metadata?.source==='home').every(m=>!isVisibleChatMessage(m))).toBe(true);
  const date=(await DatePrompts.buildPeekPayload({char,userProfile:user,allMsgs:rows,emojis:[]}));
  expect(JSON.stringify(date.messages)).toContain('家园约好看海');
@@ -46,7 +46,7 @@ it('shared context breakpoints exclude home rows without a core-context bypass',
  const char=character([record('m','范围外家园文字')]);await DB.saveCharacter(char);
  const id=await DB.saveMessage({charId:char.id,role:'user',type:'text',content:'新问题'});char.contextUserStartMessageId=id;
  const rows=await loadCharacterContextMessages(char);expect(rows).toHaveLength(1);
- const result=await buildChatRequestPayload({char,userProfile:user,groups:[],emojis:[],categories:[],historyMsgs:rows,contextLimit:50,realtimeConfig:{weatherEnabled:false,newsEnabled:false} as any});
+ const result=await buildChatRequestPayload({ scene: 'chat.private',char,userProfile:user,groups:[],emojis:[],categories:[],historyMsgs:rows,contextLimit:50,realtimeConfig:{weatherEnabled:false,newsEnabled:false} as any});
  expect(JSON.stringify(result.fullMessages)).not.toContain('范围外家园文字');
 });
 it('aborting message projection also rolls back the room journal',async()=>{
@@ -81,6 +81,6 @@ it('updates only the changed home turn and makes it visible to the next queued c
  expect(rows.some(m=>m.content.includes('刚改好的内容'))).toBe(true);
  expect(rows.some(m=>m.content.includes('旧内容'))).toBe(false);
  expect(rows.some(m=>m.content==='普通私聊保留')).toBe(true);
- const writes=scan.mock.contexts.filter(index=>index.objectStore.transaction.mode==='readwrite');
+ const writes=scan.mock.contexts.filter((index): index is IDBIndex => index instanceof IDBIndex && index.objectStore.transaction.mode === 'readwrite');
  expect(writes.map(index=>index.name)).toEqual(['charId','charId_homeTurn']);
 });

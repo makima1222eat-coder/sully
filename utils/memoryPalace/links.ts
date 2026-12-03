@@ -82,7 +82,7 @@ strength must be between 0.3 and 0.8. If there are no links, return []. Output J
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${llmConfig.apiKey}`,
+                    'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
                 },
                 body: JSON.stringify({
                     model: llmConfig.model,

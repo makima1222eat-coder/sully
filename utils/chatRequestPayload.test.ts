@@ -6,6 +6,8 @@ import { RealtimeContextManager } from './realtimeContext';
 import { installSARModuleOnCharacter, installSARModuleOnUser } from './vrWorld/sarModuleRuntime';
 import { SAR_MODULE_CATALOG } from './vrWorld/sarModuleShop';
 import { ChatPrompts } from './chatPrompts';
+import { readFileSync } from 'node:fs';
+import { buildMcpOpenAITools, buildMcpRejectedToolsFallbackBody, MCP_TAIL_REMINDER } from './mcpToolBridge';
 
 // 即时对话（这一轮交给用户自己的 amsg worker 生成）那份 prompt 里，凡是 worker 到点
 // 会自己补一遍的时效段，前端就不再烤进去：当前时间块、【真实世界感知系统】（节日 /
@@ -22,6 +24,7 @@ const userProfile = { name: '小明' } as any;
 const realtimeConfig = { weatherEnabled: true, newsEnabled: true } as any;
 
 const baseInput = (): BuildChatPayloadInput => ({
+    scene: 'chat.private',
     char: { id: 'char-timely', name: '阿一' } as any,
     userProfile,
     groups: [],
@@ -36,6 +39,26 @@ const baseInput = (): BuildChatPayloadInput => ({
 
 const joinMessages = (messages: Array<{ content: any }>): string =>
     messages.map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('\n');
+
+it.each([false, true])('excludes original thinking, its translation and bilingual pairs from actual chat context (worker=%s)', async timelyByWorker => {
+    const input = baseInput();
+    input.historyMsgs.unshift({ id: 0, charId: input.char.id, role: 'assistant', type: 'text', content: '这是角色说出口的正文。', timestamp: input.historyMsgs[0].timestamp - 1 });
+    const baseline = await buildChatRequestPayload({ ...input, timelyByWorker });
+    const thinkingChain = 'PRIVATE_THINKING_SOURCE_7f2b';
+    const text = '仅供界面展示的中文译文_9a81';
+    const decorated = { ...input, timelyByWorker, historyMsgs: input.historyMsgs.map(message => message.role === 'assistant' ? {
+        ...message, metadata: { thinkingChain, thinkingChainTranslation: { source: thinkingChain, text, segments: [{ source: thinkingChain, text }] } },
+    } : message) };
+    const payload = await buildChatRequestPayload(decorated);
+    expect(payload.cleanedApiMessages).toEqual(baseline.cleanedApiMessages);
+    expect(joinMessages(payload.fullMessages)).toContain('这是角色说出口的正文。');
+    expect(JSON.stringify(payload.fullMessages)).not.toContain(thinkingChain);
+    expect(JSON.stringify(payload.fullMessages)).not.toContain(text);
+    expect(JSON.stringify(payload.fullMessages)).not.toContain('thinkingChainTranslation');
+    // Proactive message transcripts use this same history formatter.
+    expect(ChatPrompts.buildMessageHistory(decorated.historyMsgs, 20, input.char, input.userProfile, []).apiMessages)
+        .toEqual(ChatPrompts.buildMessageHistory(input.historyMsgs, 20, input.char, input.userProfile, []).apiMessages);
+});
 
 it.each([false,true])('adds home phone background only to this request (worker=%s) and retains normal chat history', async timelyByWorker => {
     const input={...baseInput(),timelyByWorker};
@@ -107,6 +130,42 @@ afterEach(() => {
 });
 
 describe('timelyByWorker —— 时效段交给 worker，前端这份不重复烤', () => {
+    it.each([
+        [false, '我胃突然有点痛，好怕是胃癌'],
+        [true, '我胃突然有点痛，好怕是胃癌'],
+        [false, '今天被同事阴阳了，烦死了'],
+        [true, '今天被同事阴阳了，烦死了'],
+    ])('敏感场景保留不同角色卡、共用防踩雷底线（worker=%s，%s）', async (timelyByWorker, content) => {
+        localStorage.setItem('os_memory_palace_config', JSON.stringify({
+            featureFlags: { recallRouter: true, interactionAdaptation: true, deepEngagement: true },
+        }));
+        try {
+            const personas = [
+                { id: 'chat-persona-warm', name: '小澈', systemPrompt: '热情黏人，护短，表达直球。说话样本：我听着呢，你接着说！' },
+                { id: 'chat-persona-calm', name: '沈衡', systemPrompt: '克制沉稳，有自己的判断。说话样本：嗯，慢慢说。我在听。' },
+            ];
+            for (const persona of personas) {
+                const input = baseInput();
+                const payload = await buildChatRequestPayload({
+                    ...input, timelyByWorker, recallEntryPoint: 'chat_app',
+                    char: { ...input.char, ...persona, memoryPalaceEnabled: false },
+                    historyMsgs: [{ ...input.historyMsgs[0], charId: persona.id, content }],
+                });
+                const prompt = joinMessages(payload.fullMessages);
+                expect(prompt).toContain(persona.systemPrompt);
+                expect(prompt).not.toContain(personas.find(other => other.id !== persona.id)!.systemPrompt);
+                expect(prompt).toContain(`Your tone, pace, warmth and sentence length belong to ${persona.name}`);
+                expect(prompt).toContain(`Ground your response in what they actually tell you`);
+                expect(prompt).toContain('revise your interpretation when they correct you');
+                expect(prompt).toContain('Let their own account of what they need guide you');
+                expect(prompt).not.toMatch(/最多问一个容易回答的问题|不要为了安慰而自动站队/);
+                expect(payload.cleanedApiMessages.some(m => String(m.content).includes(content))).toBe(true);
+            }
+        } finally {
+            localStorage.removeItem('os_memory_palace_config');
+        }
+    });
+
     it('ChatApp 格式以简短 TOP 1 规则置于行为规范最前', async () => {
         const payload = await buildChatRequestPayload({ ...baseInput() });
         const systemPrompt = String(payload.fullMessages[0]?.content || '');
@@ -189,8 +248,8 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
             recallEntryPoint: 'world_home',
         });
 
-        expect(joinMessages(chatApp.fullMessages)).toContain('### 此刻的交流节奏');
-        expect(joinMessages(anotherApp.fullMessages)).not.toContain('### 此刻的交流节奏');
+        expect(joinMessages(chatApp.fullMessages)).toContain('【此刻的交流节奏】');
+        expect(joinMessages(anotherApp.fullMessages)).not.toContain('【此刻的交流节奏】');
         localStorage.removeItem('os_memory_palace_config');
     });
 
@@ -216,16 +275,13 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
         const chatApp = await buildChatRequestPayload({ ...depthInput, recallEntryPoint: 'chat_app' });
         const anotherApp = await buildChatRequestPayload({ ...depthInput, recallEntryPoint: 'world_home' });
 
-        expect(joinMessages(chatApp.fullMessages)).toContain('### 当前谈话参与策略');
-        expect(joinMessages(chatApp.fullMessages)).toContain('### 谈话参与原则');
-        expect(joinMessages(chatApp.fullMessages)).toContain('对方出现负面情绪，不代表当前谈话的目标是消除这种情绪');
-        expect(joinMessages(chatApp.fullMessages)).toContain('情绪是谈话的一部分，不应覆盖谈话本身');
-        expect(joinMessages(anotherApp.fullMessages)).not.toContain('### 当前谈话参与策略');
-        expect(joinMessages(anotherApp.fullMessages)).not.toContain('### 谈话参与原则');
+        expect(joinMessages(chatApp.fullMessages)).toContain('【谈话参与底线】');
+        expect(joinMessages(chatApp.fullMessages)).toContain('既关注对方此刻的感受，也关注事情本身发生了什么');
+        expect(joinMessages(anotherApp.fullMessages)).not.toContain('【谈话参与底线】');
         localStorage.removeItem('os_memory_palace_config');
     });
 
-    it('M3 v2 的核心原则不依赖当轮是否命中 opening', async () => {
+    it('M3 v2 空闲普通问答不注入整个谈话参与模块', async () => {
         localStorage.setItem('os_memory_palace_config', JSON.stringify({
             featureFlags: { deepEngagement: true },
         }));
@@ -244,10 +300,8 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
         });
         const joined = joinMessages(payload.fullMessages);
 
-        expect(joined).toContain('### 谈话参与原则');
-        expect(joined).toContain('对方出现负面情绪，不代表当前谈话的目标是消除这种情绪');
-        expect(joined).toContain('先听见，再了解，再形成看法');
-        expect(joined).not.toContain('### 当前谈话参与策略');
+        expect(joined).not.toContain('【谈话参与底线】');
+        expect(joined).not.toContain('以上仅供你把握当前聊到了哪一步');
         localStorage.removeItem('os_memory_palace_config');
     });
 
@@ -260,7 +314,7 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
             recallEntryPoint: 'chat_app',
         });
 
-        expect(joinMessages(payload.fullMessages)).not.toContain('### 谈话参与原则');
+        expect(joinMessages(payload.fullMessages)).not.toContain('【谈话参与底线】');
         localStorage.removeItem('os_memory_palace_config');
     });
 
@@ -283,9 +337,8 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
         });
         const joined = joinMessages(payload.fullMessages);
 
-        expect(joined).toContain('### 当前谈话参与策略');
-        expect(joined).toContain('对方正在开启一件还没有讲完的事情');
-        expect(joined).toContain('不要用“别想了”“回来就好”“一切都会过去”');
+        expect(joined).toContain('对方正在开启一件还没讲完的事');
+        expect(joined).toContain('不要用“别想了”“都会过去的”');
         expect(joined).not.toContain('### 此刻的交流深度');
     });
 
@@ -392,6 +445,20 @@ it('文本入口误传 history 时仍保留深度世界书，不丢弃移交后�
 
 
 describe('ChatApp 按月 RECALL 提示偏好', () => {
+    it.each([false, true])('禁用自主月度查阅时，聊天和后台模板均不教 RECALL（worker=%s），保留月度总结与小眼睛记忆', async timelyByWorker => {
+        const input = baseInput();
+        const char = { ...input.char, monthlyRecallEnabled: false, hideMonthlyRecallPrompt: false,
+            activeMemoryMonths: ['2026-09'], refinedMemories: { '2026-09': '仍然可见的月度总结' },
+            memories: [{ id: 'month-recall-off', date: '2026-09-01', summary: '小眼睛选中的详细记忆' }],
+        } as any;
+        const payload = await buildChatRequestPayload({ ...input, timelyByWorker, char });
+        expect(payload.systemPrompt).not.toContain('[[RECALL');
+        expect(payload.systemPrompt).toContain('仍然可见的月度总结');
+        expect(payload.systemPrompt).toContain('小眼睛选中的详细记忆');
+        const fire = await ChatPrompts.buildSystemPromptParts(char, input.userProfile, [], [], [], [],
+            undefined, undefined, undefined, undefined, undefined, undefined, { forFirePack: true });
+        expect(fire.stable).not.toContain('[[RECALL');
+    });
     const recallRule = '- Recall memories: `[[RECALL: YYYY-MM]]`. Use this to recall the detailed logs of a month.';
     for (const timelyByWorker of [false, true]) {
         it.each([undefined, true])('本地/云端模式 '+timelyByWorker+'：缺省或开启 %s 时隐藏指令教学', async hideMonthlyRecallPrompt => {
@@ -413,7 +480,7 @@ describe('ChatApp 按月 RECALL 提示偏好', () => {
             expect(visible.systemPrompt.replace('   '+recallRule+'\n', '')).toBe(hidden.systemPrompt);
         });
     }
-    it('后台主动消息打包保留原教学，且不修改记忆或激活月份', async () => {
+    it('后台主动消息打包同样跟随隐藏开关，且不修改记忆或激活月份', async () => {
         const input = baseInput();
         const char = { ...input.char, hideMonthlyRecallPrompt: true,
             activeMemoryMonths: ['2026-09'],
@@ -422,7 +489,45 @@ describe('ChatApp 按月 RECALL 提示偏好', () => {
         const before = JSON.stringify(char);
         const result = await ChatPrompts.buildSystemPromptParts(char, input.userProfile, [], [], [], [],
             undefined, undefined, undefined, undefined, undefined, undefined, { forFirePack: true });
-        expect(result.stable).toContain(recallRule);
+        expect(result.stable).not.toContain(recallRule);
         expect(JSON.stringify(char)).toBe(before);
     });
+});
+
+it('私聊只读选中的见面总结，关闭后下一次请求即撤回', async () => {
+    const input = baseInput();
+    input.historyMsgs.push({ ...input.historyMsgs[0], id: 2, content: '线下原始台词', metadata: { source: 'date', dateEncounterId: 'a' } });
+    input.char.dateEncounterNotes = { a: { summary: '一起去了书店', shareOnline: true }, b: { summary: '未共享的约定' } };
+    const visible = await buildChatRequestPayload(input);
+    const text = joinMessages(visible.fullMessages);
+    expect(text).toContain('[线下见面 · 过去的回忆]');
+    expect(text).toContain('一起去了书店');
+    expect(text).not.toContain('线下原始台词');
+    expect(text).not.toContain('未共享的约定');
+    input.char.dateEncounterNotes.a.shareOnline = false;
+    expect(joinMessages((await buildChatRequestPayload(input)).fullMessages)).not.toContain('一起去了书店');
+});
+
+// 末尾提醒写着「严禁写成正文」，用户关掉原生 tools 时请求走正文兼容协议，提醒不能跟着发出去。
+// payload 不看这个开关，由 useChatAI 首轮把请求转成兼容请求体时滤掉，这里把两段一起钉住。
+it('原生 tools 开关关着时，发出去的 MCP 请求里没有末尾提醒', async () => {
+    localStorage.setItem('aetheros.mcp.useNativeTools', '0');
+    try {
+        const input = baseInput();
+        const payload = await buildChatRequestPayload(input);
+        expect(payload.flags.mcpChatActive).toBe(true);
+        expect(payload.fullMessages.some((m: any) => m.content === MCP_TAIL_REMINDER)).toBe(true);
+        const sent = buildMcpRejectedToolsFallbackBody({
+            model: 'm', messages: payload.fullMessages,
+            tools: buildMcpOpenAITools(input.char.id).tools, tool_choice: 'auto',
+        });
+        expect(sent.messages.some((m: any) => m.content === MCP_TAIL_REMINDER)).toBe(false);
+        expect(sent.tools).toBeUndefined();
+        // 开关关着、只有 MCP 工具时，useChatAI 首轮必须走这个兼容请求体。
+        const hook = readFileSync(new URL('../hooks/useChatAI.ts', import.meta.url), 'utf8');
+        expect(hook).toMatch(/if \(!getMcpUseNativeTools\(\) && mcpOnly\) \{[\s\S]{0,200}?buildMcpRejectedToolsFallbackBody\(/);
+        expect(hook).toMatch(/baseReqBody\.messages = compatibilityBody\.messages;/);
+    } finally {
+        localStorage.removeItem('aetheros.mcp.useNativeTools');
+    }
 });

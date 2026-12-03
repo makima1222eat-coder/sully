@@ -3,6 +3,7 @@ import { useOS } from '../context/OSContext';
 import { ArrowLeft, ArrowClockwise, Newspaper, WarningCircle, ArrowSquareOut } from '@phosphor-icons/react';
 import { RealtimeContextManager } from '../utils/realtimeContext';
 import { trackEvent } from '../utils/analytics';
+import { IS_IOS_PACKAGE } from '../utils/iosPackage';
 import type { HotNewsSnapshot, HotNewsItem } from '../types';
 
 const SLOT_WINDOW = ['00:00–04:00', '04:00–08:00', '08:00–12:00', '12:00–16:00', '16:00–20:00', '20:00–24:00'];
@@ -21,7 +22,7 @@ const HotNewsApp: React.FC = () => {
             const snap = await RealtimeContextManager.getSlottedNewsSnapshot(realtimeConfig);
             setSnapshot(snap);
             if (!snap) {
-                setError(regionMeta.region === 'CN'
+                setError(IS_IOS_PACKAGE ? '暂时拉不到热点，请稍后再试。' : regionMeta.region === 'CN'
                     ? '暂时拉不到热点（可能是网络 / 浏览器 CORS 限制）。换到安卓端、或稍后再试。'
                     : `暂时拉不到${regionMeta.label}新闻。请在「实时感知 → 新闻热点」填写 Brave Search API Key。`);
             }

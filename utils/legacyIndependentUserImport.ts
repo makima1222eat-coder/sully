@@ -1,11 +1,17 @@
+import { openBackupArchiveWriter, type BackupArchiveFile } from './backupArchiveWriter';
+import { openBackupZip, type BackupZipReader } from './backupZipReader';
+import { HELP_HISTORY_KEY, helpTextHistory } from './sullyHelpBackup';
 import type { FullBackupData } from '../types';
 import { blobToDataUrl } from './blobRef';
 import { readBlobsIndex } from './backupBlobs';
+import { createDamagedPictureGuard, loadAllBackupFields, pendingBackupField } from './backupFormat';
 import { restoreVoiceMessageBlobs } from './voiceMessageBackup';
 import { restoreSARLocalBackup } from './vrWorld/sarBackup';
 import { canMigrateLocalKey } from './independentUserImport';
-import { importUserSpaces } from './userSpaceBackup';
+import { validatedProgressEntries } from './memoryPalace/backupProgress';
+import { importUserSpaces, writeSpaceVectorPage, type ImportUserSpacesOptions } from './userSpaceBackup';
 import { STORY_THEATER_APPEARANCE_STORAGE_KEY } from './storyTheaterBackup';
+import { USAGE_REMINDER_KEY } from './usageReminder';
 import { restoreDecorationMedia } from './decorationMediaBackup';
 import { createLocalId } from './localId';
 
@@ -29,14 +35,28 @@ const tableFields: Partial<Record<keyof FullBackupData, string>> = {
 };
 
 /** Read-only adapter: prepare an in-memory archive, then use the shared validated migration path. */
-export async function importLegacyAsIndependentUser(data: FullBackupData, zip: any | null) {
+export async function importLegacyAsIndependentUser(data: FullBackupData, zip: any | null, hooks: Pick<ImportUserSpacesOptions, 'onBeforeWrite' | 'onRolledBack' | 'onDamagedAsset'> = {}) {
     if (data.collaborationBackupMode === 'media_only' || !Array.isArray(data.characters)) {
         throw new Error('独立用户迁入需要整合或文字备份，媒体补图包不包含完整存档');
     }
+    const paged = new Map<string, () => AsyncIterable<any[]>>();
+    data = { ...data };
+    for (const field of ['memoryNodes', 'memoryLinks', 'memoryVectors'] as const) {
+        const pages = pendingBackupField(data[field])?.pages;
+        if (pages) { paged.set(tableFields[field]!, pages); delete data[field]; }
+    }
+    await loadAllBackupFields(data);
     const files = new Map<string, string | Uint8Array>();
     let binaryCount = 0;
     const addBinary = (bytes: Uint8Array) => {
         const path = `shared/legacy_${binaryCount++}.bin`; files.set(path, bytes); return path;
+    };
+    // 图片在包里坏了按缺图处理并上报；读文件失败、内存不足照常中止。
+    const skipDamaged = zip ? createDamagedPictureGuard(zip) : null;
+    const readPicture = async (path: string, id: string) => {
+        const bytes = await skipDamaged!<any>(() => zip.file(path).async('uint8array'));
+        if (bytes === null) hooks.onDamagedAsset?.(id);
+        return bytes;
     };
     const imageCache = new Map<string, string>();
     const encode = async (value: any): Promise<any> => {
@@ -62,7 +82,9 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
             if (!file) return value;
             const extension = value.split('.').pop()?.toLowerCase();
             const type = extension === 'jpg' || extension === 'jpeg' ? 'image/jpeg' : extension === 'gif' ? 'image/gif' : extension === 'webp' ? 'image/webp' : 'image/png';
-            const restored = await blobToDataUrl(new Blob([await file.async('uint8array')], { type }));
+            const bytes = await readPicture(value, value);
+            if (!bytes) { imageCache.set(value, value); return value; }
+            const restored = await blobToDataUrl(new Blob([bytes], { type }));
             imageCache.set(value, restored); return restored;
         }
         if (Array.isArray(value)) { const out = []; for (const item of value) out.push(await encode(item)); return out; }
@@ -88,6 +110,7 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
             .filter(key => (media as any)[key] !== undefined).map(key => [key, (media as any)[key]])),
             ...restoreDecorationMedia(media.decoration),
             chatBackground: media.backgrounds?.chat || char.chatBackground, dateBackground: media.backgrounds?.date || char.dateBackground,
+            dateEntryBackground: media.backgrounds?.dateEntry ?? char.dateEntryBackground,
             ...(char.roomConfig ? { roomConfig: { ...char.roomConfig, wallImage: media.backgrounds?.roomWall || char.roomConfig.wallImage,
                 floorImage: media.backgrounds?.roomFloor || char.roomConfig.floorImage,
                 items: char.roomConfig.items?.map((item: any) => ({ ...item, image: media.roomItems?.[item.id] || item.image })),
@@ -109,6 +132,7 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
     const assets = new Map((tables.assets || []).map(row => [row.id, row]));
     const saveAsset = (id: string, value: any, json = false) => { if (value !== undefined) assets.set(id, { id, data: json ? JSON.stringify(value) : value }); };
     for (const row of data.activityTextAssets || []) assets.set(row.id, row);
+    if (data.helpDeskHistory !== undefined) saveAsset(HELP_HISTORY_KEY, helpTextHistory(data.helpDeskHistory));
     saveAsset('friend_feed_v1', data.friendFeed, true);
     saveAsset('content_favorites_index_v1', data.contentFavoritesIndex);
     saveAsset('spark_social_profile', data.socialAppData?.userProfile, true);
@@ -128,6 +152,7 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
     for (const field of ['vrPostOffice', 'vrSignal', 'worldHomeLocal', 'home3DLocal', 'desktopSkinLocal', 'memoryPalaceFlags', 'eventNotifFlags'] as const) {
         for (const [key, value] of Object.entries(data[field] || {})) if (typeof value === 'string') put(key, value);
     }
+    for (const [key, value] of validatedProgressEntries(data.memoryPalaceProgress)) put(key, value);
     for (const [key, value] of Object.entries(data.beautyPreferences?.values || {})) put(key, value, typeof value !== 'string');
     const localFields: Partial<Record<keyof FullBackupData, string>> = {
         theme: 'os_theme', scheduleAppTheme: 'schedule_app_theme', handbookLifestreamDepth: 'handbook_lifestream_depth',
@@ -147,9 +172,12 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
         chatTranslateTargetLangByChar: 'chat_translate_lang_',
     };
     for (const [field, prefix] of Object.entries(perCharacterFields)) for (const [id, value] of Object.entries((data as any)[field] || {})) put(prefix + id, value);
+    for (const [id, value] of Object.entries(data.chatSubtitleByChar || {})) put('chat_translate_subtitle_' + id, value, true);
     put('spark_char_handles', data.socialAppData?.charHandles, true);
     put('spark_user_id', data.socialAppData?.userId);
     put(STORY_THEATER_APPEARANCE_STORAGE_KEY, data.storyTheaterAppearance);
+    // 开着是缺省（不存键），只有关掉才写 'off'，所以不能走上面 String(value) 的通用映射。
+    if (data.usageReminderEnabled === false) put(USAGE_REMINDER_KEY, 'off');
     restoreSARLocalBackup(data.sarLocalState, { replaceMissing: false }, { getItem: key => local[key] ?? null, setItem: (key, value) => put(key, value), removeItem: key => { delete local[key]; } });
 
     for (const asset of data.collaborationAssetIndex || []) {
@@ -165,19 +193,41 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
     }
     const blobs = [];
     if (zip) for (const entry of await readBlobsIndex(zip)) {
-        const bytes = await zip.file(`blobs/${entry.id}`).async('uint8array');
+        const bytes = await readPicture(`blobs/${entry.id}`, entry.id);
+        if (!bytes) continue;
         if (bytes.byteLength !== entry.size) throw new Error('备份图片文件不完整');
         blobs.push({ ...entry, path: addBinary(bytes) });
     }
-    files.set('user-spaces.json', JSON.stringify({ format: 'sully-user-spaces', version: 1,
-        mode: data.collaborationBackupMode === 'text_only' ? 'text_only' : 'full',
-        spaces: [{ id: 'default', name: data.userProfile?.name || '独立用户', local: await encode(local), stores }], settings: {}, blobs,
-    }));
-    return importUserSpaces({ file: (path: string) => files.has(path) ? {
-        async: async (type: string) => {
-            const value = files.get(path)!;
-            return type === 'string' ? typeof value === 'string' ? value : new TextDecoder().decode(value)
-                : typeof value === 'string' ? new TextEncoder().encode(value) : value;
-        },
-    } : null }, false, { asNewUsers: true });
+    const staging = paged.size ? await openBackupArchiveWriter({ limitMemoryFallback: true }) : undefined;
+    let staged: BackupArchiveFile | undefined, stagedZip: BackupZipReader | undefined;
+    try {
+        if (staging) {
+            for (const [store, pages] of paged) {
+                const paths: string[] = stores[store] = [];
+                for await (const rows of pages()) {
+                    const path = `spaces/default/${store}.${paths.length}.json`;
+                    if (store === 'memory_vectors') await writeSpaceVectorPage(staging, path, rows);
+                    else await staging.add(path, JSON.stringify(await encode(rows)));
+                    paths.push(path);
+                }
+            }
+            staged = await staging.close();
+            stagedZip = await openBackupZip(staged.blob);
+        }
+        files.set('user-spaces.json', JSON.stringify({ format: 'sully-user-spaces', version: paged.has('memory_vectors') ? 2 : 1,
+            mode: data.collaborationBackupMode === 'text_only' ? 'text_only' : 'full',
+            spaces: [{ id: 'default', name: data.userProfile?.name || '独立用户', local: await encode(local), stores }], settings: {}, blobs,
+        }));
+        return await importUserSpaces({ file: (path: string) => files.has(path) ? {
+            async: async (type: string) => {
+                const value = files.get(path)!;
+                return type === 'string' ? typeof value === 'string' ? value : new TextDecoder().decode(value)
+                    : typeof value === 'string' ? new TextEncoder().encode(value) : value;
+            },
+        } : stagedZip?.file(path) ?? null }, false, { ...hooks, asNewUsers: true });
+    } finally {
+        await stagedZip?.close();
+        if (staged) await staged.dispose();
+        else await staging?.abort();
+    }
 }

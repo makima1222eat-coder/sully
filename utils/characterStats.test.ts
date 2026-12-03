@@ -15,7 +15,7 @@ describe('read-only character statistics', () => {
         expect(readableContextMemories(char).daily).toHaveLength(0);
         char.activeMemoryMonths = ['2026-09'];
         expect(readableContextMemories(char).daily[0].entries).toHaveLength(1);
-        expect((await ContextBuilder.buildCharacterContext({ char, user })).coreContext).toContain('日度');
+        expect((await ContextBuilder.buildCharacterContext({ scene: 'chat.private', char, user })).coreContext).toContain('日度');
         expect(readableContextMemories(char, false).daily).toHaveLength(0);
     });
     it('previews keywords and probability without consuming randomness', () => {
@@ -24,11 +24,12 @@ describe('read-only character statistics', () => {
             { id: 'b', title: '关键词', content: '命中', constant: false, key: ['海边'] },
             { id: 'c', title: '概率', content: '抽签', constant: true, useProbability: true, probability: 30 },
             { id: 'd', title: '停用', content: '关闭', disable: true },
+            { id: 'e', title: '整本停用', content: '暂停整本', constant: true, bookDisabled: true },
         ] });
         const random = vi.spyOn(Math, 'random');
         try {
-            expect(ContextBuilder.inspectWorldbooks(char, user, []).map(b => b.status)).toEqual(['readable', 'waiting', 'probability', 'disabled']);
-            const matched = ContextBuilder.inspectWorldbooks(char, user, [{ content: '海边' }]);
+            expect(ContextBuilder.inspectWorldbooks(char, user, [], 'chat.private').map(b => b.status)).toEqual(['readable', 'waiting', 'probability', 'disabled', 'bookDisabled']);
+            const matched = ContextBuilder.inspectWorldbooks(char, user, [{ content: '海边' }], 'chat.private');
             expect(matched[1].status).toBe('readable');
             expect(matched[0].content).toBe('角色');
             expect(random).not.toHaveBeenCalled();
@@ -41,7 +42,6 @@ describe('read-only character statistics', () => {
         const stats = buildCharacterStats(char, user, range);
         expect(stats.sources.map(s => s.name)).toEqual(expect.arrayContaining(['通话 · CallApp', '见面 · DateApp', '其他 · custom']));
         expect(stats.sources.reduce((n, s) => n + s.count, 0)).toBe(3);
-        expect(stats.recallSnapshot).toBe('');
         expect(stats.otherRows.some(r => r.content.includes('stale'))).toBe(false);
         expect(stats.total).toBe(stats.historyCharacters + stats.memoryCharacters + stats.worldbookCharacters + stats.otherCharacters);
     });

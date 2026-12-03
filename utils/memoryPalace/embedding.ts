@@ -6,6 +6,8 @@
  */
 
 import { waitForPalaceRequest, readMaintenanceSettings } from './maintenanceMode';
+import { formatApiErrorPayload } from '../safeApi';
+import { summarizeHtmlErrorBody } from '../networkFailureDiagnosis';
 import type { EmbeddingConfig } from './types';
 
 // ─── 核心 API 调用 ────────────────────────────────────
@@ -82,7 +84,14 @@ export async function getEmbeddings(texts: string[], config: EmbeddingConfig): P
         const window = chunks.slice(i, i + MAX_CONCURRENCY);
         const windowResults = await Promise.all(
             window.map(chunk => callEmbeddingAPI(chunk, config)),
-        );
+        ).catch(error => {
+            let host = '';
+            try { host = new URL(config.baseUrl).hostname; } catch { /* nonstandard endpoint */ }
+            const isSilicon = /^(?:ai|api)\.siliconflow\.(?:cn|com)$/.test(host);
+            const tag = isSilicon ? '[记忆宫殿·硅基流动]' : `[Embedding] (${host || config.baseUrl} · model=${config.model})`;
+            console.error(tag, error);
+            throw error;
+        });
         // Promise.all 保序：windowResults[j] 对应 window[j]，按序展开
         for (const batchResult of windowResults) {
             results.push(...batchResult.map(v => new Float32Array(v)));
@@ -132,18 +141,39 @@ async function callEmbeddingAPI(
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${config.apiKey}`,
             },
+            // 首轮可自动重试（网络/5xx/429）或批量 400 自动降级为单条的失败暂不弹系统红条；401/402/404 等终态错误及最终轮次放开全局网络/HTTP 诊断
             body: JSON.stringify(body),
-        });
+            __sullyHandlesFailure: retryCount === 0
+                ? ({ status }: { status?: number }) => (
+                    status === undefined
+                    || status >= 500
+                    || (status === 429 && !readMaintenanceSettings().enabled)
+                    || (status === 400 && input.length > 1)
+                )
+                : false,
+        } as RequestInit);
 
         if (!response.ok) {
-            const errorText = await response.text().catch(() => 'Unknown error');
-            // 完整响应 + 请求形状落日志（设置里的日志面板抓 console.error）——
-            // 400 类排查全靠这条：能看出是哪一批、每条多长
-            console.error(
+            const rawErrorText = await response.text().catch(() => 'Unknown error');
+            const trimmedErr = rawErrorText.trim();
+            let cleanErrorText = trimmedErr;
+            if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<title\b|<!--)/i.test(trimmedErr)) {
+                cleanErrorText = summarizeHtmlErrorBody(trimmedErr).headline;
+            } else if (trimmedErr.startsWith('{') || trimmedErr.startsWith('[')) {
+                try {
+                    cleanErrorText = formatApiErrorPayload(JSON.parse(trimmedErr), response.status);
+                } catch {
+                    cleanErrorText = trimmedErr.slice(0, 240);
+                }
+            } else {
+                cleanErrorText = trimmedErr.slice(0, 240);
+            }
+            // 保留本次尝试的诊断，最终失败时才发出系统提醒。
+            console.warn(
                 `❌ [Embedding] API ${response.status} (model=${config.model}, batch=${input.length} 条, 各条字符数=[${input.map(s => s.length).join(', ')}])`,
-                errorText,
+                cleanErrorText,
             );
-            const err = new Error(`Embedding API error ${response.status}: ${errorText}`) as Error & { status?: number };
+            const err = new Error(`Embedding API error ${response.status}: ${cleanErrorText}`) as Error & { status?: number };
             err.status = response.status;
             throw err;
         }
@@ -185,10 +215,7 @@ async function callEmbeddingAPI(
                     );
                 }
             }
-            // 降级成功也走 error 通道昭告一声：日志面板里紧挨着上面那条 400，
-            // 用户才知道"报了 400 但已自动恢复、结果完整"，不然只看到 400 会
-            // 以为这轮记忆丢了。频繁出现则说明有异常输入或服务商校验变严。
-            console.error(
+            console.info(
                 `⚠️ [Embedding] 上面的批量 400 已自动降级为逐条向量化并全部成功，本次结果完整无缺。若频繁出现，请把日志里 400 那条的完整响应反馈给开发者`,
             );
             return results;

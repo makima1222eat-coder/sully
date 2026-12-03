@@ -76,6 +76,7 @@ const limitsRow = (settings: Record<string, unknown> = {}, selfScheduleEnabled =
 import { isAmsgServerVersionAtLeast } from '../../../utils/amsgWorkerVersion';
 import { AMSG_TASK_KIND_KEY } from '../../../utils/amsgTaskKinds';
 import { PLATE_CONSOLIDATE_KIND } from '../../../utils/amsgPlateJob';
+import { TOOL_LOOP_FINAL_ROUND_PROMPT } from '../../../utils/toolLoopFinalRound';
 
 const CHAR_ID = 'preset-nyah';
 const TASK_UUID = '3637dae1-1461-4444-a747-34e406f67acc';
@@ -192,6 +193,25 @@ const makeCtx = (opts: {
 };
 
 describe('取消中的 instant hook', () => {
+  it.each([false, true])('自主月度查阅关闭后不进入工具循环，仍发送正常正文（instant=%s）', async instant => {
+    const { ctx, scratch, writeState } = makeCtx({
+      metadata: instant ? { amsgInstantChat: true } : {},
+      charRows: [
+        { key: AMSG_FIRE_PACK_KEY, value: firePackValue(null, instant ? { chat: { messages: [{ role: 'user', content: '还记得六月吗？' }], builtAt: PACK_BUILT_AT } } : {}) },
+        { key: AMSG_TOOL_PACK_KEY, value: JSON.stringify({ ...JSON.parse(toolPackValue), monthlyRecallEnabled: false, memories: [{ date: '2026-06-15', summary: '六月的详细经历' }] }) },
+      ],
+    });
+    const before = await amsgHooks.onBeforeFire(ctx) as any;
+    expect(before.allowedToolNames).not.toContain('recall');
+    const decision = await amsgHooks.onLLMOutput({
+      sessionId: 'sess_task_42', taskId: 42, taskUuid: TASK_UUID,
+      llmResponse: {}, llmOutputText: '六月一起吃过午饭。[[RECALL: 2026-06]]', contactName: 'Nyah',
+      metadata: ctx.task.metadata, scratch, writeState, readState: ctx.readState,
+    } as any) as any;
+    expect(decision.decision).toBe('finish');
+    expect(JSON.stringify(decision.pushPayloads)).toContain('六月一起吃过午饭。');
+    expect(JSON.stringify(decision.pushPayloads)).not.toContain('RECALL');
+  });
   it('已取消的请求不读上下文、不继续处理模型输出', async () => {
     const { ctx, readState, writeState } = makeCtx({ metadata: { amsgInstantChat: true } });
     const cancelled = new DOMException('Stopped', 'AbortError');
@@ -309,6 +329,38 @@ describe('Worker 入口的具名导出', () => {
       .filter(([, value]) => typeof value !== 'function' && (typeof value !== 'object' || value === null))
       .map(([name, value]) => `${name}: ${typeof value}`);
     expect(offenders).toEqual([]);
+  });
+
+  /**
+   * 回归守卫：起跳器的类必须一直按 wrangler.toml 里的 class_name（InstantTickDO）导出。
+   *
+   * 自动更新第一次跑的是旧代码，它带着已有的 `INSTANT_TICK → InstantTickDO` 绑定上传新
+   * bundle。这个导出名一改，上传就因为找不到类而失败，所有人的自动更新卡在原地。
+   * 类本身是上游的起跳器：叫醒走 fetch（body 是任务 uuid），记下 uuid、挂一个立刻到期的 alarm。
+   */
+  it('起跳器按 wrangler.toml 的 class_name 导出，叫醒走上游的 fetch', async () => {
+    const toml = await readFile(new URL('../wrangler.toml', import.meta.url), 'utf-8');
+    const className = /class_name\s*=\s*"([^"]+)"/.exec(toml)?.[1];
+    expect(className).toBe('InstantTickDO');
+    const Tick = (workerEntry as Record<string, any>)[className!];
+    expect(typeof Tick).toBe('function');
+
+    const stored = new Map<string, unknown>();
+    let alarmAt: number | null = null;
+    const state = { storage: {
+      get: async (key: string) => stored.get(key),
+      put: async (key: string, value: unknown) => { stored.set(key, value); },
+      delete: async (key: string) => stored.delete(key),
+      deleteAll: async () => { stored.clear(); },
+      getAlarm: async () => alarmAt,
+      setAlarm: async (at: number) => { alarmAt = at; },
+    } };
+    const response = await new Tick(state, {}).fetch(
+      new Request('https://amsg-instant-tick/kick', { method: 'POST', body: 'task-uuid-1' }),
+    );
+    expect(response.status).toBe(204);
+    expect(stored.get('uuid')).toBe('task-uuid-1');
+    expect(alarmAt).not.toBeNull();
   });
 });
 
@@ -726,7 +778,7 @@ describe('离开后消息（到点）', () => {
   it('对方在等待时长内说过话 → 推迟到「最后开口 + 90 分钟」，不消费、不留痕', async () => {
     const lastUser = NOW.getTime() - 30 * 60_000;
     const { ctx, writeState } = makeCtx({ metadata: awayMeta, charRows: rows(lastUser) });
-    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 60 * 60_000 } });
+    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 60 * 60_000, reschedule: true } });
     expect(writeState).not.toHaveBeenCalled();
   });
 
@@ -771,7 +823,7 @@ describe('离开后消息（到点）', () => {
         limitsRow({ minSendGapMinutes: 0 }),
       ],
     });
-    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 70 * 60_000 } });
+    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 70 * 60_000, reschedule: true } });
   });
 
   it('人正停在见面界面里（presence.scene === date）撞上到点 → 推迟到离开后，不当面弹消息', async () => {
@@ -783,7 +835,7 @@ describe('离开后消息（到点）', () => {
         { key: AMSG_CHAT_PRESENCE_KEY, value: presenceValue(activeAt, { lastUserMessageAt: null, scene: 'date' }) },
       ]),
     });
-    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 90 * 60_000 - 5_000 } });
+    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 90 * 60_000 - 5_000, reschedule: true } });
   });
 });
 
@@ -1072,13 +1124,14 @@ describe('频率与额度（到点兜底闸）', () => {
     fired(await amsgHooks.onBeforeFire(alarm.ctx));
   });
 
-  // 见面离开提醒：用户为这次见面设的一次性提醒，必发、不受连发和每日上限拦，也不给排程工具；
+  // 见面离开提醒：用户为这次见面设的一次性提醒，必发、不受连发和每日上限拦；这一轮照样给排程工具
+  // （排出来的子任务不带豁免，见 fireParity.test.ts）；
   // 人还在见面里就按租约往后推，走开后在私聊里开过口就作废（见 docs/date-leave-reminder.md）。
   const dateLeaveMeta = { amsgDateLeave: true, amsgDateLeaveDelayMinutes: 5, amsgExpirePolicy: 'force' };
   // 见面里续的租约不带开口时刻（DateApp 传 null）。
   const dateLease = (activeAt: number) => presenceValue(activeAt, { scene: 'date', lastUserMessageAt: null });
 
-  it('见面离开提醒：连发和每日上限都已满 → 照发，而且没有【开口之前】、不给排程工具', async () => {
+  it('见面离开提醒：连发和每日上限都已满 → 照发，而且没有【开口之前】', async () => {
     const { ctx } = makeCtx({
       metadata: dateLeaveMeta,
       charRows: rows({
@@ -1091,7 +1144,6 @@ describe('频率与额度（到点兜底闸）', () => {
     ctx.scheduleTask = vi.fn();
     const result = fired(await amsgHooks.onBeforeFire(ctx));
     expect(result.messages[0].content).not.toContain('【开口之前】');
-    expect(result.tools?.some((t) => t.function.name === AMSG_FIRE_SCHEDULE_TOOL)).toBeFalsy();
   });
 
   it('见面离开提醒：对照组——同样的额度下普通自排任务被连发上限拦下', async () => {
@@ -1104,13 +1156,13 @@ describe('频率与额度（到点兜底闸）', () => {
 
   it('见面离开提醒：人还在见面里 → 推迟到「最后一次见到人 + 5 分钟」，不留痕', async () => {
     const { ctx, writeState } = makeCtx({ metadata: dateLeaveMeta, charRows: rows({ presence: dateLease(NOW.getTime() - 10_000) }) });
-    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 5 * 60_000 - 10_000 } });
+    await expect(amsgHooks.onBeforeFire(ctx)).resolves.toEqual({ defer: { afterMs: 5 * 60_000 - 10_000, reschedule: true } });
     expect(writeState).not.toHaveBeenCalled();
   });
 
   it('见面离开提醒：走开 2 分钟（租约已过期）→ 再推 3 分钟；走开满 5 分钟 → 照发', async () => {
     const early = makeCtx({ metadata: dateLeaveMeta, charRows: rows({ presence: dateLease(NOW.getTime() - 2 * 60_000) }) });
-    await expect(amsgHooks.onBeforeFire(early.ctx)).resolves.toEqual({ defer: { afterMs: 3 * 60_000 } });
+    await expect(amsgHooks.onBeforeFire(early.ctx)).resolves.toEqual({ defer: { afterMs: 3 * 60_000, reschedule: true } });
 
     const due = makeCtx({ metadata: dateLeaveMeta, charRows: rows({ presence: dateLease(NOW.getTime() - 5 * 60_000) }) });
     fired(await amsgHooks.onBeforeFire(due.ctx));
@@ -1597,13 +1649,14 @@ describe('executeToolCalls 的工具编排', () => {
 
   // 轮次快用完了还在请求工具，上游会抛 AGENTIC_LOOP_EXCEEDED：这次攒的旁白全丢、任务
   // 不出清、下一分钟整条从头重跑。先在回喂里说一声，模型自己收尾最省。
-  it('倒数第二轮的回喂末尾加一句「这是最后一轮」', async () => {
+  // 收尾提示与本地工具循环共用同一句（utils/toolLoopFinalRound.ts）。
+  it('倒数第二轮的回喂末尾加上共用的收尾提示', async () => {
     const session = await readySession();
     const [out] = await amsgHooks.executeToolCalls(
       [toolCall('c1', 'recall', { year: '2026', month: '06' })],
       { ...session, iteration: DEFAULT_TOOL_ITERATIONS - 2 },
     );
-    expect(out.content).toContain('最后一轮');
+    expect(out.content.endsWith(`\n${TOOL_LOOP_FINAL_ROUND_PROMPT}`)).toBe(true);
   });
 
   it('还早的轮次不加那句话（别一上来就催着收尾）', async () => {
@@ -1612,7 +1665,7 @@ describe('executeToolCalls 的工具编排', () => {
       [toolCall('c1', 'recall', { year: '2026', month: '06' })],
       { ...session, iteration: 0 },
     );
-    expect(out.content).not.toContain('最后一轮');
+    expect(out.content).not.toContain(TOOL_LOOP_FINAL_ROUND_PROMPT);
   });
 });
 
@@ -1811,6 +1864,17 @@ describe('云端思考链随首条 push 回客户端', () => {
     for (const payload of decision.pushPayloads as Array<Record<string, any>>) {
       expect(payload.metadata.amsgReasoning).toBeUndefined();
     }
+  });
+
+  it('工具轮已说完话、续写收尾轮留空结束 → 保留真正写出正文那一轮的心象', async () => {
+    const decision = await instantFire([
+      { output: '好呀，早点睡，晚安～\n[[RECALL: 2026-06]]', reasoning: '他困了，先哄他睡。' },
+      { output: '', reasoning: '前面已经说完了，留空结束。' },
+    ]);
+
+    expect(decision.decision).toBe('finish');
+    expect(decision.pushPayloads.map((p: any) => p.message)).toEqual(['好呀，早点睡，晚安～']);
+    expect(decision.pushPayloads[0].metadata.amsgReasoning).toBe('他困了，先哄他睡。');
   });
 
   // 定时任务这条路的 prompt 是 renderFirePack 现拼的，没有「心象」那段提示词，模型的
@@ -3460,6 +3524,82 @@ describe('fire 侧取消 / 改期任务', () => {
     expect(last.metadata.amsgUsage).toEqual({ promptTokens: 1234, completionTokens: 56 });
   });
 
+  it('排程与查记忆后的续答是一笔独立请求，多个工具不虚增调用次数', async () => {
+    const stash = makeStash({ instant: true, maxToolIterations: 5, selfScheduleAllowed: true,
+      fireToolNames: new Set(['schedule_active_message']) });
+    const common = { sessionId: 'sess_task_42', taskId: FIRE_TASK_ID, taskUuid: TASK_UUID,
+      contactName: 'Nyah', metadata: { charId: CHAR_ID, amsgMode: 'instant', amsgInstantChat: true },
+      scratch: { fire: stash }, scheduleTask: vi.fn(),
+      writeState: vi.fn(async () => ({ upserted: 1, skipped: 0, deleted: 0 })) };
+    const first = await amsgHooks.onLLMOutput({ ...common, iteration: 0,
+      llmResponse: {}, llmOutputText: `[[RECALL: 2026-07]]\nschedule_active_message({"send_at":"${newSendAt}"})`,
+      usage: { prompt_tokens: 1000, completion_tokens: 40 },
+    } as any) as any;
+    expect(first.decision).toBe('tool-request');
+    expect(first.toolCalls.map((call: any) => call.function.name)).toEqual(expect.arrayContaining(['recall', 'schedule_active_message']));
+    const final = await amsgHooks.onLLMOutput({ ...common, iteration: 1,
+      llmResponse: { model: 'actual-backend' }, llmOutputText: '好，到时提醒你。',
+      usage: { prompt_tokens: 1100, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 900 }, provider_secret_detail: 'private' },
+    } as any) as any;
+    const calls = final.pushPayloads.at(-1).metadata.amsgModelCalls;
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ index: 1, causes: [], promptTokens: 1000, completionTokens: 40 });
+    expect(calls[1]).toMatchObject({ index: 2, causes: expect.arrayContaining(['recall', 'schedule']),
+      promptTokens: 1100, completionTokens: 50, cacheReadTokens: 900, backendModel: 'actual-backend' });
+    expect(JSON.stringify(calls)).not.toContain('private');
+  });
+
+  it.each([
+    ['模型失败', 'failed', 2],
+    ['工具失败', 'failed', 1],
+    ['空回复', 'skipped', 1],
+  ])('%s 时只回传实际发生的模型请求，重复收尾不重发', async (_label, status, llmCalls) => {
+    const stash = makeStash({ instant: true, maxToolIterations: 5 });
+    const writeState = vi.fn(async () => ({ upserted: 1, skipped: 0, deleted: 0 }));
+    await amsgHooks.onLLMOutput({
+      sessionId: 'sess_task_42', taskId: FIRE_TASK_ID, taskUuid: TASK_UUID, iteration: 0,
+      llmResponse: {}, llmOutputText: '[[RECALL: 2026-07]]', contactName: 'Nyah',
+      metadata: { charId: CHAR_ID, amsgMode: 'instant', amsgInstantChat: true },
+      scratch: { fire: stash }, usage: { prompt_tokens: 1000, completion_tokens: 30 }, writeState,
+    } as any);
+    const emitResult = vi.fn(async () => ({}));
+    const info = { status, llmCalls, sentCount: 0, outboxed: false, scratch: { fire: stash }, writeState, emitResult,
+      error: Object.assign(new Error('model rejected'), { llmStatus: 429 }) };
+    await amsgFireSettled(info as any);
+    await amsgFireSettled(info as any);
+    expect(emitResult).toHaveBeenCalledTimes(1);
+    const receipt = (emitResult.mock.calls[0] as any)[0];
+    expect(receipt).toMatchObject({ resultKind: 'instant-api-calls', taskUuid: TASK_UUID, notification: { show: false } });
+    expect(receipt.calls).toHaveLength(llmCalls);
+    expect(receipt.calls[0]).toMatchObject({ ok: true, promptTokens: 1000, completionTokens: 30 });
+    if (llmCalls === 2) {
+      expect(receipt.calls[1]).toMatchObject({ index: 2, ok: false, status: 429, causes: ['recall'] });
+      expect(receipt.calls[1].promptTokens).toBeUndefined();
+    }
+  });
+
+  it('取消租约已禁止写结果时不绕过门禁，也不让记账异常打断收尾', async () => {
+    const emitResult = vi.fn(async () => { throw Object.assign(new Error('cancelled'), { code: 'TASK_CANCELLED' }); });
+    const stash = makeStash({ instant: true, modelCalls: [
+      { index: 1, completedAt: Date.now(), causes: [], ok: true, promptTokens: 1000, completionTokens: 30 },
+    ] });
+    await expect(amsgFireSettled({ status: 'cancelled', llmCalls: 1, outboxed: false,
+      scratch: { fire: stash }, emitResult,
+      writeState: vi.fn(async () => ({ upserted: 1, skipped: 0, deleted: 0 })),
+    } as any)).resolves.toBeUndefined();
+    expect(emitResult).toHaveBeenCalledTimes(1);
+    expect(stash.modelCallsReceiptSent).not.toBe(true);
+  });
+
+  it('已落入消息 outbox 的回复即使推送失败也不额外回传一份调用记录', async () => {
+    const emitResult = vi.fn(async () => ({}));
+    await amsgFireSettled({ status: 'failed', llmCalls: 1, outboxed: true,
+      scratch: { fire: makeStash({ instant: true }) }, emitResult,
+      writeState: vi.fn(async () => ({ upserted: 1, skipped: 0, deleted: 0 })),
+    } as any);
+    expect(emitResult).not.toHaveBeenCalled();
+  });
+
   it('多轮工具调用时按轮累加 usage 并标 amsgUsageComplete，定时主动消息同样在末条带回 amsgUsage', async () => {
     const stash = makeStash({ instant: true, maxToolIterations: 5 });
     const round1 = await amsgHooks.onLLMOutput({
@@ -4619,7 +4759,9 @@ describe('onBeforeFire — 即时对话分支', () => {
     // ctx.scheduleTask 存在才教「给自己排下一条」
     (ctx as any).scheduleTask = async () => ({ created: true, id: 1, uuid: 'u', nextSendAt: 'x' });
     const result = fired(await amsgHooks.onBeforeFire(ctx));
-    const appended = result.messages[result.messages.length - 1].content;
+    // 有 MCP 工具时最后一条是本地同款的末尾提醒，时效块在它前面。
+    expect(result.messages[result.messages.length - 1].content).toContain('[MCP 工具 ON');
+    const appended = result.messages[result.messages.length - 2].content;
     expect(appended).toContain('【外部工具');         // MCP 说明块
     expect(appended).toContain('search_memory');
     expect(appended).toContain('给自己排下一条');      // 排程说明块
@@ -5106,6 +5248,96 @@ describe('即时对话的接线', () => {
     expect(body.data.selfUpdate.state).toBeNull();
   });
 
+  describe('/self-update 的通道（canary 加入 / 退出走这条）', () => {
+    /** 只认诊断表那两句 SQL 的小桩：够 readDiagnosticValue / writeDiagnosticValue 用。 */
+    const diagnosticsDb = () => {
+      const rows = new Map<string, string>();
+      const statement = (sql: string, params: unknown[] = []) => ({
+        bind: (...values: unknown[]) => statement(sql, values),
+        first: async () => (sql.startsWith('SELECT value') && rows.has(String(params[0])) ? { value: rows.get(String(params[0])) } : null),
+        run: async () => {
+          if (sql.includes('INSERT INTO worker_diagnostics')) rows.set(String(params[0]), String(params[1]));
+          return { success: true };
+        },
+      });
+      return { prepare: (sql: string) => statement(sql), rows };
+    };
+    const BUNDLE = `// src_default as default\n${'x'.repeat(200 * 1024)}`;
+    const env = (db: any, extra: Record<string, unknown> = {}) => ({
+      ...fullEnv, DB: db, AMSG_SERVER_TOKEN: 'shared', CF_API_TOKEN: 'cf', CF_SCRIPT_NAME: 'w', CF_ACCOUNT_ID: 'acc', ...extra,
+    });
+    const realFetch = globalThis.fetch;
+    let pulled: string[] = [];
+    let uploadOk = true;
+    afterEach(() => { globalThis.fetch = realFetch; });
+    const stub = () => {
+      pulled = [];
+      globalThis.fetch = (async (input: any, init: any = {}) => {
+        const url = String(input);
+        if (url.includes('raw.githubusercontent.com')) { pulled.push(new URL(url).pathname); return new Response(BUNDLE); }
+        if ((init.method ?? 'GET') === 'PUT' && !uploadOk) {
+          return Response.json({ success: false, errors: [{ code: 10000, message: 'boom' }] }, { status: 400 });
+        }
+        if (url.endsWith('/settings')) return Response.json({ success: true, result: { bindings: [] } });
+        return Response.json({ success: true, result: {} });
+      }) as typeof fetch;
+    };
+    const post = (workerEnv: any, body?: string) =>
+      (worker as any).fetch(
+        new Request('https://w.example/self-update', { method: 'POST', headers: { 'X-Client-Token': 'shared' }, body }),
+        workerEnv,
+        { waitUntil: () => {} },
+      );
+
+    it('/config-check 报 bundleChannel：没记过、D1 读不了都是 stable', async () => {
+      const body = await (await call('https://w.example/config-check')).json();
+      expect(body.data.bundleChannel).toBe('stable');
+    });
+
+    it('带 canary 装成功 → 记下通道，/config-check 跟着报 canary；之后不带通道的调用继续拉 canary', async () => {
+      stub();
+      uploadOk = true;
+      const db = diagnosticsDb();
+      const response = await post(env(db), JSON.stringify({ channel: 'canary' }));
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.channel).toBe('canary');
+      expect(db.rows.get('bundle_channel')).toBe('canary');
+      expect(pulled).toEqual(['/Tosd0/sullyos-workers/canary/amsg/worker.bundle.js']);
+
+      const check = await (await call('https://w.example/config-check', {}, env(db))).json();
+      expect(check.data.bundleChannel).toBe('canary');
+
+      stub();
+      await post(env(db));
+      expect(pulled).toEqual(['/Tosd0/sullyos-workers/canary/amsg/worker.bundle.js']);
+    });
+
+    it('装失败不写通道', async () => {
+      stub();
+      uploadOk = false;
+      const db = diagnosticsDb();
+      const response = await post(env(db), JSON.stringify({ channel: 'canary' }));
+      uploadOk = true;
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.code).toBe('UPLOAD_FAILED');
+      expect(db.rows.has('bundle_channel')).toBe(false);
+    });
+
+    it('通道值不认识 → 400 INVALID_CHANNEL；自定义成品包地址要换线 → 400 CUSTOM_BUNDLE_URL', async () => {
+      stub();
+      const db = diagnosticsDb();
+      const invalid = await post(env(db), JSON.stringify({ channel: 'beta' }));
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json()).error.code).toBe('INVALID_CHANNEL');
+
+      const custom = await post(env(db, { AMSG_BUNDLE_URL: 'https://example.com/w.js' }), JSON.stringify({ channel: 'canary' }));
+      expect(custom.status).toBe(400);
+      expect((await custom.json()).error.code).toBe('CUSTOM_BUNDLE_URL');
+      expect(pulled).toEqual([]);
+      expect(db.rows.has('bundle_channel')).toBe(false);
+    });
+  });
+
   describe('/self-update/check（冷启动顺手问一句该更新了没）', () => {
     const checkEnv = { ...fullEnv, AMSG_SERVER_TOKEN: 'shared', CF_API_TOKEN: 'cf', CF_SCRIPT_NAME: 'w' };
     const post = (env: any, headers: Record<string, string> = { 'X-Client-Token': 'shared' }, ctx?: any) =>
@@ -5136,7 +5368,7 @@ describe('即时对话的接线', () => {
   });
 
   it('/config-check 绑定在就是 true', async () => {
-    const withTick = { ...fullEnv, INSTANT_TICK: { idFromName: () => ({}), get: () => ({ kick: async () => {} }) } };
+    const withTick = { ...fullEnv, INSTANT_TICK: { idFromName: () => ({}), get: () => ({ fetch: async () => new Response(null, { status: 204 }) }) } };
     const body = await (await call('https://w.example/config-check', {}, withTick)).json();
     expect(body.data.instantTick).toBe(true);
   });

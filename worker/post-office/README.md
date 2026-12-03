@@ -1,5 +1,7 @@
 # 彼方虚拟邮局 · 后端 Worker
 
+> 正式公共服务已迁往 [`../bifang/`](../bifang/)，Worker / D1 名称为 `bifang`，入口 `https://bifang.friedsully.com/po`。本目录保留共用邮局实现和旧部署模板；当前迁移与诗句归属恢复见 [bifang 说明](../../docs/bifang-migration.md)。
+
 跨用户漂流信的**共享后端**（Cloudflare Worker + D1）。所有用户共用同一个实例，
 其他用户无需任何配置。匿名：客户端只带一个随机 `deviceId`（owner_id），无登录、无 PII。
 
@@ -17,16 +19,16 @@ wrangler deploy
 表结构由 Worker 自动建，**加性升级、不破坏老数据**（老库会自动补 `likes/dislikes/views` 列、
 新建 `po_devices/po_votes/po_ratelimit`），不必手动跑 `schema.sql`。
 
-### 挂到统一域名（如 noir2.cc.cd/po）
+### 挂到统一域名（如 `<你的域名>/po`）
 
 二选一：
 
-- **A. 单独部署 + 路由**：部署本 worker，然后在 Cloudflare 给 `noir2.cc.cd/po/*`
-  加一条 Route 指向它。客户端默认就是 `https://noir2.cc.cd/po`。
-- **B. 合并进现有 worker**：把 `src/index.ts` 的 `fetch` 逻辑并进你现有的 noir2
-  worker（按 path 结尾匹配，和现有 push 路由不冲突），并绑定 D1 `DB`。
+- **A. 单独部署 + 路由**：部署本 worker，然后在 Cloudflare 给 `<你的域名>/po/*`
+  加一条 Route 指向它。
+- **B. 合并进现有 worker**：把 `src/index.ts` 的 `fetch` 逻辑并进你现有的
+  worker（按 path 结尾匹配），并绑定 D1 `DB`。
 
-客户端后端地址可在「彼方 → 邮局 → ⚙」里改（默认 `https://noir2.cc.cd/po`）。
+客户端后端地址可在「彼方 → 邮局 → ⚙」里改（默认 `https://bifang.friedsully.com/po`；存着旧地址 `https://noir2.cc.cd/po` 的会自动换成它）。
 
 ## 接口
 

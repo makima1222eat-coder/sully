@@ -33,10 +33,12 @@ describe.each([
     { chatTimeOn: true, dateTimeOn: false },
     { chatTimeOn: true, dateTimeOn: true },
 ])('时间开关独立：聊天=$chatTimeOn，见面=$dateTimeOn', ({ chatTimeOn, dateTimeOn }) => {
-    it('线上完整请求只跟随聊天开关，且保留剧情原文与消息存档', async () => {
+    it('线上完整请求只跟随聊天开关，排除见面原文并保留消息存档', async () => {
         const history = makeHistory();
+        history.unshift({ ...history[0], id: 0, metadata: undefined, content: '之前的线上消息' });
         const original = structuredClone(history);
         const payload = await buildChatRequestPayload({
+            scene: 'chat.private',
             char: makeChar(chatTimeOn, dateTimeOn), userProfile: user,
             groups: [], emojis: [], categories: [], historyMsgs: history, contextLimit: 20,
         });
@@ -45,7 +47,7 @@ describe.each([
         expect(text.includes('### Current Time (Now)')).toBe(chatTimeOn);
         expect(text.includes('since the last message')).toBe(chatTimeOn);
         expect(text).toContain(storyTime);
-        expect(text).toContain('[Date]');
+        expect(text).not.toContain('[Date]');
         expect(history).toEqual(original);
     });
 

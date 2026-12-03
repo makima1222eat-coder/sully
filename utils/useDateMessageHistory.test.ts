@@ -25,7 +25,7 @@ it('首次 50 条，上翻使用排他游标，回复刷新保留已打开的旧
   expect(history.messages.map(row => row.id)).toEqual(rows(71, 120).map(row => row.id));
   query.mockResolvedValueOnce(rows(20, 70));
   await act(async () => history.loadOlder());
-  expect(query).toHaveBeenLastCalledWith('c', 'date', 51, 71);
+  expect(query).toHaveBeenLastCalledWith('c', 'date', 51, 71, 'new');
   expect(history.messages).toHaveLength(100);
   query.mockResolvedValueOnce(rows(71, 121));
   await act(async () => history.refresh());

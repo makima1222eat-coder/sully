@@ -1,6 +1,7 @@
 import React from 'react';
 import type {OSTheme,ChatFineTuneFields} from '../../types';
 import ChatFineTunePanel from './ChatFineTunePanel';
+import { IS_IOS_PACKAGE } from '../../utils/iosPackage';
 const FINE_TUNE_DEFAULTS: Required<ChatFineTuneFields> = {
     chatAvatarVisibility: 'both',
     chatAvatarPlacement: 'beside',
@@ -13,6 +14,7 @@ const FINE_TUNE_DEFAULTS: Required<ChatFineTuneFields> = {
     chatModuleAlign: 'center',
 };
 
+// iOS 包里预设和样式的显示名不用第三方应用的商标，存储用的值不变。
 const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> = [
     {
         name: '默认聊天',
@@ -32,10 +34,11 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'rounded',
             chatSendButtonStyle: 'circle',
             chatShowTimestamp: 'always',
+            chatTimestampPosition: 'below',
         },
     },
     {
-        name: 'WeChat',
+        name: IS_IOS_PACKAGE ? '平整方块' : 'WeChat',
         desc: '平整克制的熟悉感',
         config: {
             chatChromeStyle: 'flat',
@@ -52,10 +55,11 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'wechat',
             chatSendButtonStyle: 'pill',
             chatShowTimestamp: 'always',
+            chatTimestampPosition: 'top_center',
         },
     },
     {
-        name: 'Telegram',
+        name: IS_IOS_PACKAGE ? '通透玻璃' : 'Telegram',
         desc: '轻盈通透的玻璃感',
         config: {
             chatChromeStyle: 'floating',
@@ -72,10 +76,11 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'telegram',
             chatSendButtonStyle: 'circle',
             chatShowTimestamp: 'always',
+            chatTimestampPosition: 'below',
         },
     },
     {
-        name: 'Discord',
+        name: IS_IOS_PACKAGE ? '频道网格' : 'Discord',
         desc: '频道感更强的界面',
         config: {
             chatChromeStyle: 'floating',
@@ -92,10 +97,11 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'discord',
             chatSendButtonStyle: 'minimal',
             chatShowTimestamp: 'always',
+            chatTimestampPosition: 'below',
         },
     },
     {
-        name: 'iMessage',
+        name: IS_IOS_PACKAGE ? '圆润轻盈' : 'iMessage',
         desc: '更圆润、更轻的气质',
         config: {
             chatChromeStyle: 'soft',
@@ -112,6 +118,7 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'ios',
             chatSendButtonStyle: 'circle',
             chatShowTimestamp: 'always',
+            chatTimestampPosition: 'below',
         },
     },
     {
@@ -132,6 +139,7 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'flat',
             chatSendButtonStyle: 'minimal',
             chatShowTimestamp: 'never',
+            chatTimestampPosition: 'below',
             chatAvatarVisibility: 'hide_both',
             chatSnapToEdge: true,
             chatBubbleLineHeight: 1.5,
@@ -155,6 +163,7 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'flat',
             chatSendButtonStyle: 'minimal',
             chatShowTimestamp: 'never',
+            chatTimestampPosition: 'below',
             chatAvatarVisibility: 'both',
             chatAvatarAlign: 'top',
             chatBubbleFontSize: 13,
@@ -179,6 +188,7 @@ const presets: Array<{ name: string; desc: string; config: Partial<OSTheme> }> =
             chatInputStyle: 'pixel',
             chatSendButtonStyle: 'pill',
             chatShowTimestamp: 'always',
+            chatTimestampPosition: 'below',
         },
     },
 ];
@@ -191,6 +201,7 @@ const defaults = {
     chatBubbleStyle: 'modern',
     chatMessageSpacing: 'default',
     chatShowTimestamp: 'always',
+    chatTimestampPosition: 'below',
     chatHeaderStyle: 'default',
     chatInputStyle: 'default',
     chatChromeStyle: 'soft',
@@ -218,9 +229,9 @@ const choices = {
         { value: 'default', label: '默认' },
         { value: 'minimal', label: '极简' },
         { value: 'gradient', label: '渐变' },
-        { value: 'wechat', label: '微信感' },
-        { value: 'telegram', label: 'Telegram' },
-        { value: 'discord', label: 'Discord' },
+        { value: 'wechat', label: IS_IOS_PACKAGE ? '方正' : '微信感' },
+        { value: 'telegram', label: IS_IOS_PACKAGE ? '玻璃' : 'Telegram' },
+        { value: 'discord', label: IS_IOS_PACKAGE ? '频道' : 'Discord' },
         { value: 'pixel', label: '像素窗' },
     ],
     bubble: [
@@ -228,17 +239,17 @@ const choices = {
         { value: 'flat', label: '扁平' },
         { value: 'outline', label: '描边' },
         { value: 'shadow', label: '立体' },
-        { value: 'wechat', label: '微信感' },
+        { value: 'wechat', label: IS_IOS_PACKAGE ? '方正' : '微信感' },
         { value: 'ios', label: 'iOS' },
     ],
     input: [
         { value: 'default', label: '默认' },
         { value: 'rounded', label: '圆润' },
         { value: 'flat', label: '扁平' },
-        { value: 'wechat', label: '微信感' },
+        { value: 'wechat', label: IS_IOS_PACKAGE ? '方正' : '微信感' },
         { value: 'ios', label: 'iOS' },
-        { value: 'telegram', label: 'Telegram' },
-        { value: 'discord', label: 'Discord' },
+        { value: 'telegram', label: IS_IOS_PACKAGE ? '玻璃' : 'Telegram' },
+        { value: 'discord', label: IS_IOS_PACKAGE ? '频道' : 'Discord' },
         { value: 'pixel', label: '像素窗' },
     ],
     align: [
@@ -284,6 +295,11 @@ const choices = {
         { value: 'hover', label: '悬停（电脑）' },
         { value: 'never', label: '不显示' },
     ],
+    timestampPosition: [
+        { value: 'below', label: '气泡下方', desc: '每组末尾贴边（默认）' },
+        { value: 'below_avatar', label: '头像下方', desc: '跟随双方头像居中显示' },
+        { value: 'top_center', label: '上方居中', desc: IS_IOS_PACKAGE ? '按间隔分段' : '微信式 · 按间隔分段' },
+    ],
     emojiSize: [
         { value: 'small', label: '小', desc: '96px' },
         { value: 'medium', label: '中', desc: '128px' },
@@ -324,6 +340,7 @@ export default function ChatLayoutSettings({theme,updateTheme}:{theme:OSTheme;up
     const bubbleStyle = theme.chatBubbleStyle || defaults.chatBubbleStyle;
     const messageSpacing = theme.chatMessageSpacing || defaults.chatMessageSpacing;
     const showTimestamp = theme.chatShowTimestamp || defaults.chatShowTimestamp;
+    const timestampPosition = theme.chatTimestampPosition || defaults.chatTimestampPosition;
     const headerStyle = theme.chatHeaderStyle || defaults.chatHeaderStyle;
     const inputStyle = theme.chatInputStyle || defaults.chatInputStyle;
     const chromeStyle = theme.chatChromeStyle || defaults.chatChromeStyle;
@@ -396,6 +413,10 @@ return <div><details className="chat-decoration-layout-group"><summary>内置布
                 </div>
                 <div className="mt-4">
                     <ChoiceGroup title="时间戳" items={choices.timestamp} value={showTimestamp} onPick={(value) => updateTheme({ chatShowTimestamp: value as OSTheme['chatShowTimestamp'] })} />
+                </div>
+                <div className="mt-4">
+                    <ChoiceGroup title="时间位置" items={choices.timestampPosition} value={timestampPosition} onPick={(value) => updateTheme({ chatTimestampPosition: value as OSTheme['chatTimestampPosition'] })} />
+                    <p className="mt-1.5 text-[10px] text-slate-400">具体字号、胶囊底色或装饰可在「白框」里用 .sully-chat-time-divider 与 .sully-chat-timestamp 自定义。</p>
                 </div>
                 </div></details>
 <details className="chat-decoration-layout-group" open><summary>细节微调</summary><div><ChatFineTunePanel value={theme} onChange={updateTheme}/><button className="chat-decoration-link" onClick={()=>updateTheme({...FINE_TUNE_DEFAULTS})}>微调恢复默认</button></div></details>

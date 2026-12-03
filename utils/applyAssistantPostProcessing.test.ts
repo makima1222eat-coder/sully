@@ -49,6 +49,20 @@ const quotedUserMsg = {
     timestamp: Date.now() - 1000,
 };
 
+it('关闭自主月度查阅后，即使模型输出 RECALL 也不发起第二次 API，正文仍正常落库', async () => {
+    const charId = `monthly-recall-off-${Date.now()}`;
+    const ctx = makeCtx(charId, []);
+    ctx.char.monthlyRecallEnabled = false;
+    ctx.char.memories = [{ id: 'detail', date: '2026-06-15', summary: '详细经历', mood: 'happy' }];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('不应调用 API'));
+    try {
+        await applyAssistantPostProcessing('这件事我记得。[[RECALL: 2026-06]]', ctx);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        const messages = await DB.getRecentMessagesByCharId(charId, 20);
+        expect(messages.filter(m => m.role === 'assistant').map(m => m.content)).toEqual(['这件事我记得。']);
+    } finally { fetchSpy.mockRestore(); }
+}, 20000);
+
 describe('renderAndPersist 引用解析', () => {
     it('[[QUOTE:]] 单独成行 (后跟 SEND_EMOJI + 正文) 时引用顺延到第一条文字气泡', async () => {
         const charId = `c-quote-${Date.now()}`;
@@ -884,5 +898,40 @@ describe('停止上屏', () => {
         await expect(applyAssistantPostProcessing('第一句\n第二句\n第三句', ctx)).rejects.toMatchObject({ name: 'AbortError' });
         await run.settle();
         expect((await DB.getRecentMessagesByCharId(charId, 20)).map(m => m.content)).toEqual(['第一句']);
+    });
+});
+
+describe('落库后刷新界面', () => {
+    it('调用方给了读法时每条气泡照它读，不再整读 200 条', async () => {
+        const charId = `postprocess-refresh-${Date.now()}`;
+        const ctx = makeCtx(charId, []);
+        ctx.instantRender = true;
+        const loadRefreshMessages = vi.fn(async () => DB.getRecentMessagesByCharId(charId, 5));
+        ctx.hooks.loadRefreshMessages = loadRefreshMessages;
+        const fullReads: number[] = [];
+        const original = DB.getRecentMessagesByCharId;
+        const spy = vi.spyOn(DB, 'getRecentMessagesByCharId').mockImplementation((id, limit, ...rest) => {
+            fullReads.push(limit);
+            return original(id, limit, ...rest);
+        });
+        try {
+            await applyAssistantPostProcessing('第一句\n第二句\n第三句', ctx);
+        } finally { spy.mockRestore(); }
+        expect(loadRefreshMessages.mock.calls.length).toBeGreaterThanOrEqual(3);
+        expect(fullReads).not.toContain(200);
+        // 交给界面的列表里有刚落库的气泡。
+        const lastShown = vi.mocked(ctx.hooks.setMessages).mock.calls.at(-1)![0];
+        expect(lastShown.map(m => m.content)).toEqual(['第一句', '第二句', '第三句']);
+    });
+
+    it('没给读法时照旧整读', async () => {
+        const charId = `postprocess-refresh-default-${Date.now()}`;
+        const ctx = makeCtx(charId, []);
+        ctx.instantRender = true;
+        const spy = vi.spyOn(DB, 'getRecentMessagesByCharId');
+        try {
+            await applyAssistantPostProcessing('只有一句', ctx);
+            expect(spy.mock.calls.some(call => call[1] === 200)).toBe(true);
+        } finally { spy.mockRestore(); }
     });
 });

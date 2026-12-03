@@ -5,7 +5,9 @@ import { canAnalyzeVoiceSource, isVoiceAudioPriming, primeVoiceAudio, voicePlayb
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Microphone, SpeakerHigh, SpeakerSlash, PhoneDisconnect, Translate, Gear, Clock, CaretLeft, CaretRight, Phone, VideoCamera, VideoCameraSlash, Cube, FolderOpen, FileZip, Moon, Sun, Check, ArrowsClockwise } from '@phosphor-icons/react';
 import { useOS } from '../context/OSContext';
+import { resolveAuxiliaryApi } from '../utils/apiSlots';
 import { extractContent, safeFetchJson } from '../utils/safeApi';
+import { formatUnknownError } from '../utils/errorSelfCheck';
 import { minimaxFetch } from '../utils/minimaxEndpoint';
 import { resolveMiniMaxApiKey } from '../utils/minimaxApiKey';
 import { getCachedTts, saveCachedTts } from '../utils/ttsCache';
@@ -18,7 +20,7 @@ import { canSynthesizeSpeech, stripTtsMarkupForDisplay, synthesizeSpeechDetailed
 import { CANTONESE_VOICE_SUPPORT_NOTE, VOICE_LANGUAGE_OPTIONS, voiceLanguageAnalyticsValue, voiceLanguagePromptLabel } from '../utils/voiceLanguage';
 import {
   startStt,
-  isSttSupported,
+  isAudioRecordingSupported,
   resolveSttProvider,
   isSttProviderConfigured,
   getSttProviderLabel,
@@ -44,11 +46,10 @@ import VRoidBetaWarning from '../components/call/VRoidBetaWarning';
 import UserCameraModePicker, { type UserCameraMode } from '../components/call/UserCameraModePicker';
 import CallSetupGuide, { type CallSetupGuideStep } from '../components/call/CallSetupGuide';
 import CallPreferencesSheet from '../components/call/CallPreferencesSheet';
-import CallUpdateAnnouncement from '../components/call/CallUpdateAnnouncement';
 import { deleteAvatarModel, inspectAvatarFile, saveAvatarModel } from '../utils/avatarModelStore';
 import { getLive2DAIActions, prewarmLive2DModelSource, saveLive2DModelFromFiles, saveLive2DModelFromZip, upgradeLive2DAutoPermissions, type Live2DAvatarConfig } from '../utils/live2dModelStore';
 import { preloadLive2DRuntime } from '../utils/live2dCore';
-import { buildThinkingChainPrompt } from '../utils/thinkingChainPrompt';
+import { buildThinkingChainPrompt, getThinkingChainSettings } from '../utils/thinkingChainPrompt';
 import { parseCallAssistantMessage, stripCallTextFormatting, type ParsedCallReply } from '../utils/callReplyFormat';
 import { runCallMemoryPalacePostFlow } from '../utils/memoryPalace/callPostFlow';
 import {
@@ -78,9 +79,7 @@ import {
 import { CallAudioFeed, shouldKeepNativeCallAudio } from '../utils/callAudioFeed';
 import {
   loadCallPreferences,
-  markCallUpdateAnnouncementSeen,
   saveCallPreferences,
-  shouldShowCallUpdateAnnouncement,
   type CallPreferences,
 } from '../utils/callPreferences';
 import {
@@ -135,6 +134,7 @@ import { useStreamingVoice } from '../hooks/useStreamingVoice';
 import { IncrementalCallSpeech } from '../utils/incrementalCallSpeech';
 import { streamElevenLabsSpeech, type StreamedVoice } from '../utils/elevenLabsStream';
 import { getVoiceFavorite, removeVoiceFavorite, saveVoiceFavorite } from '../utils/voiceFavorites';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 type CallState = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'ended' | 'error';
 type CallMode = 'voice' | 'video';
 type VideoCallLayout = 'stage' | 'story' | 'mini';
@@ -204,7 +204,7 @@ const loadUserCameraPreviewSize = (): UserCameraPreviewSize => {
 };
 const buildMiniMaxErrorMessage = (rawMessage: string, traceId?: string): string => {
   const msg = (rawMessage || '').trim();
-  if (/insufficient\s*balance/i.test(msg)) return 'MiniMax 余额不足，请到 MiniMax 控制台充值后重试。';
+  if (/insufficient\s*balance/i.test(msg)) return 'MiniMax 账号余额不足。';
   if (/login\s*fail/i.test(msg) || /authorization/i.test(msg)) return 'MiniMax 鉴权失败，请检查 MiniMax Key 是否正确、是否有权限。';
   return traceId ? `${msg}（trace_id: ${traceId}）` : msg;
 };
@@ -526,7 +526,8 @@ ${currentVoiceActingGuide()}
   return [coreContext, timeContext, callPrompt, voiceLangPrompt].filter(Boolean).join('\n\n');
 };
 const CallApp: React.FC = () => {
-  const { closeApp, openApp, characters, activeCharacterId, addToast, apiConfig, updateApiConfig, userProfile: baseUserProfile, customThemes, suspendCall, suspendedCall, clearSuspendedCall, updateCharacter, characterGroups, groups, realtimeConfig, memoryPalaceConfig } = useOS();
+  const { closeApp, openApp, characters, activeCharacterId, addToast, apiConfig, apiPresets, updateApiConfig, userProfile: baseUserProfile, customThemes, suspendCall, suspendedCall, clearSuspendedCall, updateCharacter, characterGroups, groups, realtimeConfig, memoryPalaceConfig } = useOS();
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
 
   const [viewMode, setViewMode] = useState<ViewMode>('role-select');
   useAppShortcut(ShortcutAppID.Call, intent => {
@@ -550,7 +551,6 @@ const CallApp: React.FC = () => {
   });
   const [callPreferences, setCallPreferences] = useState<CallPreferences>(loadCallPreferences);
   const [showCallPreferences, setShowCallPreferences] = useState(false);
-  const [showCallUpdateAnnouncement, setShowCallUpdateAnnouncement] = useState(shouldShowCallUpdateAnnouncement);
   useEffect(() => saveCallPreferences(callPreferences), [callPreferences]);
   // 电话 App 独立的浅色主题偏好（覆盖选人页/通话中/视频/记录页）
   const [callTheme, setCallTheme] = useState<'dark' | 'light'>(() => {
@@ -581,7 +581,6 @@ const CallApp: React.FC = () => {
   const [isTranscribing, setIsTranscribing] = useState(false);
   const sttSessionRef = useRef<SttSession | null>(null);
   const activeSttProvider = resolveSttProvider(apiConfig);
-  const sttSupported = useMemo(() => isSttSupported(apiConfig), [apiConfig]);
   const [audioUrl, setAudioUrl] = useState<string>('');
   const [traceId, setTraceId] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState('');
@@ -783,6 +782,13 @@ const CallApp: React.FC = () => {
     input.click();
   };
   const removeFakeUserCameraImage = async () => {
+    const confirmed = await requestConfirm({
+      title: '移除虚拟摄像头图片？',
+      message: '确定移除当前保存的虚拟摄像头静态图片吗？',
+      confirmText: '移除',
+      variant: 'danger',
+    });
+    if (!confirmed) return;
     const previous = fakeUserCameraRef;
     setFakeUserCameraRef('');
     try { localStorage.removeItem(FAKE_USER_CAMERA_IMAGE_KEY); } catch { /* private WebView */ }
@@ -979,8 +985,39 @@ const CallApp: React.FC = () => {
     audioFeedRef.current = null;
   }, []);
 
-  const bindVideoAvatar = (character: CharacterProfile, videoAvatar: NonNullable<CharacterProfile['videoAvatar']>) => {
+  const hasOppositeVideoAvatarFormat = (character: CharacterProfile, nextFormat: 'live2d' | 'vrm') =>
+    Boolean(
+      (character.videoAvatar && character.videoAvatar.format !== nextFormat)
+      || (character.videoAvatarWardrobe || []).some(model => model.format !== nextFormat),
+    );
+
+  const confirmModelFormatSwitch = async (character: CharacterProfile, nextFormat: 'live2d' | 'vrm'): Promise<boolean> => {
+    if (!hasOppositeVideoAvatarFormat(character, nextFormat)) return true;
+    const prevLabel = nextFormat === 'vrm' ? 'Live2D' : 'VRM';
+    const nextLabel = nextFormat === 'vrm' ? 'VRM' : 'Live2D';
+    return requestConfirm({
+      title: '切换模型格式将清除原模型？',
+      message: `当前角色已有 ${prevLabel} 模型。导入 ${nextLabel} 模型后，原有的 ${prevLabel} 模型文件、衣橱与动作权限将被永久删除，无法恢复。`,
+      confirmText: '确认切换',
+      variant: 'danger',
+    });
+  };
+
+  const bindVideoAvatar = async (
+    character: CharacterProfile,
+    videoAvatar: NonNullable<CharacterProfile['videoAvatar']>,
+    options?: { formatSwitchConfirmed?: boolean },
+  ): Promise<boolean> => {
     const previous = character.videoAvatar;
+    if (hasOppositeVideoAvatarFormat(character, videoAvatar.format) && !options?.formatSwitchConfirmed) {
+      const confirmed = await confirmModelFormatSwitch(character, videoAvatar.format);
+      if (!confirmed) {
+        if (previous?.assetId !== videoAvatar.assetId) {
+          void deleteAvatarModel(videoAvatar).catch(() => { /* orphan GC can clean later */ });
+        }
+        return false;
+      }
+    }
     const modelPatch = previous?.format === videoAvatar.format
       ? addCompanionModelOutfit(character, videoAvatar)
       : {
@@ -1010,6 +1047,7 @@ const CallApp: React.FC = () => {
     if (previous?.assetId !== videoAvatar.assetId && previous?.format !== videoAvatar.format) {
       void deleteAvatarModel(previous).catch(() => { /* orphan GC can clean later */ });
     }
+    return true;
   };
 
   const chooseStaticAvatarImage = () => {
@@ -1147,8 +1185,9 @@ const CallApp: React.FC = () => {
             return;
           }
           void preloadLive2DRuntime().catch(() => { /* loading UI will surface a retryable error */ });
+          if (!(await confirmModelFormatSwitch(character, 'live2d'))) return;
           setAvatarImportStatus('正在打开 Live2D ZIP，请耐心等待…');
-          bindVideoAvatar(character, await saveLive2DModelFromZip(file, setAvatarImportStatus));
+          await bindVideoAvatar(character, await saveLive2DModelFromZip(file, setAvatarImportStatus), { formatSwitchConfirmed: true });
           trackEvent('导入通话形象', { 来源: source, 结果: '成功' });
           return;
         }
@@ -1192,11 +1231,15 @@ const CallApp: React.FC = () => {
       addToast('原角色已不存在，已取消导入', 'error');
       return;
     }
+    if (!(await confirmModelFormatSwitch(character, 'vrm'))) {
+      setPendingVRoidImport(null);
+      return;
+    }
     setVRoidImportBusy(true);
     setAvatarImportStatus('正在保存 VRM 测试模型…');
     try {
       const videoAvatar = await saveAvatarModel(pending.file);
-      bindVideoAvatar(character, videoAvatar);
+      await bindVideoAvatar(character, videoAvatar, { formatSwitchConfirmed: true });
       trackEvent('导入通话形象', { 来源: 'VRM', 结果: '成功' });
       setPendingVRoidImport(null);
     } catch (error: any) {
@@ -1234,8 +1277,9 @@ const CallApp: React.FC = () => {
           addToast('Live2D 文件夹超过 250 MB，请先压缩纹理尺寸或删掉无关文件', 'error');
           return;
         }
+        if (!(await confirmModelFormatSwitch(character, 'live2d'))) return;
         setAvatarImportStatus(`已选择 ${files.length} 个文件，正在扫描模型…`);
-        bindVideoAvatar(character, await saveLive2DModelFromFiles(files, setAvatarImportStatus));
+        await bindVideoAvatar(character, await saveLive2DModelFromFiles(files, setAvatarImportStatus), { formatSwitchConfirmed: true });
         trackEvent('导入通话形象', { 来源: 'Live2D 文件夹', 结果: '成功' });
       } catch (error: any) {
         trackEvent('导入通话形象', { 来源: 'Live2D 文件夹', 结果: '失败' });
@@ -1346,7 +1390,7 @@ const CallApp: React.FC = () => {
       const data = await response.json();
       const statusCode = data?.base_resp?.status_code;
       if (!response.ok || (typeof statusCode === 'number' && statusCode !== 0)) {
-        throw new Error(buildMiniMaxErrorMessage(data?.base_resp?.status_msg || `调用失败（HTTP ${response.status}）`, data?.trace_id));
+        throw new Error(buildMiniMaxErrorMessage(formatUnknownError(data, '') || `调用失败（HTTP ${response.status}）`, data?.trace_id));
       }
 
       const rawAudio = data?.data?.audio;
@@ -1504,25 +1548,21 @@ const CallApp: React.FC = () => {
       trackEvent('切换语音输入', { action: 'stop' });
       return;
     }
-    if (!sttSupported) {
-      addToast('当前环境不支持语音输入，可在「设置 → 其他 API」配置 ElevenLabs / 鱼声 Fish / MiniMax Key', 'info');
+    if (!activeSttProvider) {
+      addToast('请先在「设置 → 语音与写歌」填写平台 Key，并选择通话语音转文字平台', 'info');
+      return;
+    }
+    if (!isAudioRecordingSupported()) {
+      addToast('当前环境不支持麦克风录音，请检查浏览器权限或使用 HTTPS 访问', 'info');
       return;
     }
     try {
       setIsListening(true);
       trackEvent('切换语音输入', { action: 'start' });
-      const providerAtStart = resolveSttProvider(apiConfig);
       sttSessionRef.current = await startStt(
         voiceLang === 'yue' ? 'yue' : 'zh-CN',
         {
-          onPartial: (t) => setDraftInput(t),
-          onFinal: (t) => {
-            if (providerAtStart === 'browser') {
-              setDraftInput(t);
-            } else {
-              setDraftInput(prev => (prev.trim() ? `${prev.trim()} ${t}` : t));
-            }
-          },
+          onFinal: (text) => setDraftInput(prev => prev.trim() ? `${prev.trim()} ${text}` : text),
           onTranscribing: (busy) => setIsTranscribing(busy),
           onError: (m) => { if (m) addToast(m, 'info'); },
           onEnd: () => { setIsListening(false); sttSessionRef.current = null; },
@@ -1687,14 +1727,7 @@ const CallApp: React.FC = () => {
     callSetupGuideOpenRef.current = true;
     setShowCallSetupGuide(true);
   };
-  const dismissCallUpdateAnnouncement = () => {
-    markCallUpdateAnnouncementSeen();
-    setShowCallUpdateAnnouncement(false);
-    trackEvent('关闭通话功能更新提示');
-  };
   const openCallPreferencesPanel = () => {
-    markCallUpdateAnnouncementSeen();
-    setShowCallUpdateAnnouncement(false);
     setShowCallPreferences(true);
     trackEvent('打开通话偏好');
   };
@@ -1840,12 +1873,8 @@ const CallApp: React.FC = () => {
   );
 
   const resolvePerformanceDirectorApi = (character: CharacterProfile) => {
-    // 与情绪 Buff 完全复用同一套 API 选择规则：角色单独配了就用副 API，
-    // 没有单独配置则回退主 API。
-    const configuredEmotionApi = character.emotionConfig?.api;
-    return configuredEmotionApi?.baseUrl
-      ? configuredEmotionApi
-      : { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model };
+    // 与情绪 Buff 复用同一套全局副 API 选择与回退规则（支持预设 ID 实时联动与 Anthropic 原生接口）。
+    return resolveAuxiliaryApi(apiConfig.emotionApi ?? character.emotionConfig?.api, apiConfig, apiPresets);
   };
 
   const buildLocalPerformancePersona = (character: CharacterProfile): string => {
@@ -1892,7 +1921,7 @@ const CallApp: React.FC = () => {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${directorApi.apiKey || 'sk-none'}` },
           body: JSON.stringify({
             model: directorApi.model,
-            messages: (await ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: 'user', content: prompt }])),
+            messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'offline.call' }, [{ role: 'user', content: prompt }])),
             temperature: 0.25,
             max_tokens: AVATAR_PERFORMANCE_PERSONA_MAX_TOKENS,
             stream: false,
@@ -2018,13 +2047,8 @@ ${sentencePlan}`;
         ? buildPendingAvatarTouchContext(pendingTouches, selectedChar.name, userName)
         : '';
       const messages = await buildHistoryMessages(input, skipDbId, touchContext);
-      const thinkingPrompt = selectedChar?.showThinkingChain
-        ? [
-            buildThinkingChainPrompt(selectedChar.name, userName),
-            selectedChar.thinkingChainCustomPrompt?.trim()
-              ? `【用户追加的 THINKING 要求】\n${selectedChar.thinkingChainCustomPrompt.trim()}`
-              : '',
-          ].filter(Boolean).join('\n\n')
+      const thinkingPrompt = selectedChar
+        ? buildThinkingChainPrompt(selectedChar.name, userName, getThinkingChainSettings(selectedChar, userProfile), '【用户追加的 THINKING 要求】')
         : '';
       // 模型专属动作白名单：Live2D 用用户授权的 actions；VRM 用加载时枚举出的
       // 自定义表情（星星眼/黑脸这类，预设之外的全部可用）。
@@ -2046,8 +2070,10 @@ ${sentencePlan}`;
       }
       const snapshotHistory = prepareUserCameraSnapshot(messages, userCameraSnapshot);
       const characterContext = selectedChar ? (await ContextBuilder.buildCharacterContext({
+        scene: 'offline.call',
         char: selectedChar, user: userProfile, history: snapshotHistory.messages,
-        timeOptions: { conversational: true, includeUserLocation: true },
+        // 通话隔着手机，跟私聊一样带「对方那边几点」。
+        timeOptions: { conversational: true, includeUserLocation: true, includeUserClock: true },
         instructions: core => buildCallPrompt(userName, selectedChar.name, core, voiceLang || undefined, callMode, resolveCharTimeZone(selectedChar)),
       })) : null;
       const baseCallPrompt = characterContext?.coreContext
@@ -2912,6 +2938,13 @@ ${sentencePlan}`;
     if (idx <= 0) return;
     const prevUser = bubbles[idx - 1];
     if (!prevUser || prevUser.role !== 'user') return;
+    const confirmed = await requestConfirm({
+      title: '换个说法？',
+      message: '将重新生成这句回复，并覆盖当前的台词和语音。',
+      confirmText: '重新生成',
+      variant: 'warning',
+    });
+    if (!confirmed) return;
     try {
       setRerollingBubbleId(bubble.id);
       setCallState('thinking');
@@ -3160,13 +3193,6 @@ ${sentencePlan}`;
         {lightTheme && <style>{CALL_LIGHT_THEME_CSS}</style>}
         {avatarImportOverlay}
         {vroidBetaOverlay}
-        {showCallUpdateAnnouncement && (
-          <CallUpdateAnnouncement
-            accentColor={accentColor}
-            onDismiss={dismissCallUpdateAnnouncement}
-            onOpenSettings={openCallPreferencesPanel}
-          />
-        )}
         {showCallSetupGuide && (
           <CallSetupGuide
             step={callSetupGuideStep}
@@ -3206,7 +3232,7 @@ ${sentencePlan}`;
             onSttProviderChange={provider => {
               if (!isSttProviderConfigured(provider, apiConfig)) {
                 const opt = STT_PROVIDER_OPTIONS.find(o => o.id === provider);
-                addToast(`${opt?.keyHint || '请先填写对应 Key'}（可在「设置 → 其他 API」配置）`, 'info');
+                addToast(`${opt?.keyHint || '请先填写对应 Key'}（可在「设置 → 语音与写歌」配置）`, 'info');
                 return;
               }
               updateApiConfig({ sttProvider: provider });
@@ -3500,6 +3526,7 @@ ${sentencePlan}`;
             />
           </div>
         )}
+        {confirmDialog}
       </div>
     );
   }
@@ -4066,9 +4093,7 @@ ${sentencePlan}`;
           {!sendingBusy && pendingCallRetryText && !draftInput.trim() && <div className="text-[10px] text-amber-200/70 mt-1 px-1">上一句话还没得到回复，点击重试即可继续</div>}
           {isListening && (
             <div className="text-[10px] text-white/45 mt-1 px-1 animate-pulse">
-              {activeSttProvider === 'browser'
-                ? '正在聆听，点麦克风结束'
-                : `正在录音（${getSttProviderLabel(activeSttProvider)}），说完再点一下麦克风转成文字`}
+              {`正在录音（${getSttProviderLabel(activeSttProvider)}），说完再点一下麦克风转成文字`}
             </div>
           )}
           {!isListening && isTranscribing && (
@@ -4173,7 +4198,21 @@ ${sentencePlan}`;
               <button onClick={() => void applyBgUrlInput()} className="keep-white shrink-0 px-4 rounded-xl text-sm font-medium text-white transition active:scale-95" style={{ backgroundColor: accentColor }}>使用</button>
             </div>
             {selectedChar?.videoCallBackground && (
-              <button onClick={() => { void applyStageBackground(undefined); setShowBgPicker(false); addToast('已恢复默认背景', 'success'); }} className="w-full py-2 text-xs text-white/45 transition active:opacity-60">
+              <button
+                onClick={async () => {
+                  const confirmed = await requestConfirm({
+                    title: '恢复默认背景？',
+                    message: '将移除当前自定义视频通话背景并恢复默认画面。',
+                    confirmText: '恢复默认',
+                    variant: 'warning',
+                  });
+                  if (!confirmed) return;
+                  await applyStageBackground(undefined);
+                  setShowBgPicker(false);
+                  addToast('已恢复默认背景', 'success');
+                }}
+                className="w-full py-2 text-xs text-white/45 transition active:opacity-60"
+              >
                 恢复默认背景
               </button>
             )}
@@ -4271,6 +4310,7 @@ ${sentencePlan}`;
         </div>
       )}
       </div>
+      {confirmDialog}
     </div>
   );
 };

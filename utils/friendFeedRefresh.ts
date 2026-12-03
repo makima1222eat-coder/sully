@@ -12,9 +12,12 @@ import {prepareFriendFeedEmotionTask, landFriendFeedEmotionAction, releaseFriend
 import {buildFriendFeedReplyPayload} from './friendFeedReplies';
 import {resolveFriendFeedApi} from './friendFeedApi';
 import {safeFetchJson} from './safeApi';
+import {packageHas} from './iosPackage';
 
 /** Independent from model configuration and the AI generation lease. */
 export async function refreshFriendWeibo(onStatus:(status:string)=>void=()=>{}) {
+    // iOS 安装包不带微博接入（docs/ios-package.md）：导入的绑定和关注流不刷新、不报「请先连接」。
+    if(!packageHas('weibo'))return {warnings:[] as string[],message:'',attempted:0,completed:0};
     const feed=await readFriendFeed(),warnings:string[]=[];
     const owners=(feed.weiboBindings||[]).filter(b=>b.enabled&&(b.ownerId==='user'||feed.circles.some(c=>c.memberIds.includes(b.ownerId)))).map(b=>b.ownerId);
     if(feed.weiboStreams?.some(s=>s.enabled&&s.circleId===PUBLIC_FRIEND_FEED))owners.push('following');
@@ -82,7 +85,7 @@ export async function refreshFriendFeed(user: UserProfile, globalApi: APIConfig,
         if (!task) return {warnings, message: '已刷新，这位朋友刚刚参与过，稍后再试'};
         const maxTokens = commentPostId ? FRIEND_REPLY_OUTPUT_TOKENS : FRIEND_FEED_OUTPUT_TOKENS;
         const prompt = withFriendFeedOutputBudget(task.prompt, maxTokens);
-        const messages = (await buildFriendFeedReplyPayload(char, user, globalApi, prompt, realtimeConfig, task.npcOnly)).fullMessages;
+        const messages = (await buildFriendFeedReplyPayload(char, user, globalApi, prompt, realtimeConfig, task)).fullMessages;
         const data = await safeFetchJson(`${api.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST', headers: {'Content-Type': 'application/json', Authorization: `Bearer ${api.apiKey || 'sk-none'}`},
             body: JSON.stringify({model: api.model, messages, temperature: api.temperature ?? .85, max_tokens: maxTokens, stream: api.stream ?? false,
