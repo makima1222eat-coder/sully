@@ -1,5 +1,8 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import Modal from '../os/Modal';
+import { useLocalBackHandler } from '../../hooks/useLocalBackHandler';
+import './apiCallLog.css';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { DB } from '../../utils/db';
 import {
     API_REQUEST_CAPTURE_EVENT,
@@ -21,9 +24,11 @@ import type {
 } from '../../utils/apiCallLog';
 import { trackEvent } from '../../utils/analytics';
 import { shareOrDownloadFile } from '../../utils/shareExport';
+import { IS_IOS_PACKAGE } from '../../utils/iosPackage';
 
 interface ApiCallLogModalProps {
     isOpen: boolean;
+    embedded?: boolean;
     onClose: () => void;
 }
 
@@ -44,11 +49,20 @@ function formatTime(ts: number): { day: string; time: string } {
     return { day, time };
 }
 
-const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) => {
+function LogFrame({ embedded, children, footer, ...props }: React.ComponentProps<typeof Modal> & { embedded?: boolean }) {
+    return embedded ? <div className="api-call-log-inline">{children}<div className="mt-4">{footer}</div></div> : <Modal {...props} footer={footer}>{children}</Modal>;
+}
+
+const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose, embedded = false }) => {
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const [entries, setEntries] = useState<ApiCallLogEntry[]>([]);
     const [loading, setLoading] = useState(false);
     const [showHelp, setShowHelp] = useState(false);
-    const [expandedId, setExpandedId] = useState<string | null>(null);
+    const [detailEntry, setDetailEntry] = useState<ApiCallLogEntry | null>(null);
+    const [page, setPage] = useState(0);
+    const pageCount = Math.max(1, Math.ceil(entries.length / 5));
+    const currentPage = Math.min(page, pageCount - 1);
+    const pageEntries = entries.slice(currentPage * 5, currentPage * 5 + 5);
     const [capture, setCapture] = useState<ApiRequestCapture | null>(null);
     const [captureArmed, setCaptureArmedState] = useState(() => isApiRequestCaptureArmed());
 
@@ -94,11 +108,18 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
     }, []);
 
     const handleClear = useCallback(async () => {
-        if (!window.confirm('确定清空所有 API 调用记录吗？此操作不可撤销。')) return;
+        const ok = await requestConfirm({
+            title: '清空 API 调用记录？',
+            message: '将清空所有本地 API 调用记录，此操作不可撤销。',
+            confirmText: '确认清空',
+            variant: 'danger',
+        });
+        if (!ok) return;
         await DB.clearApiCallLog();
         setEntries([]);
+        setPage(0); setDetailEntry(null);
         trackEvent('清空 API 调用记录');
-    }, []);
+    }, [requestConfirm]);
 
     const handleCaptureToggle = useCallback(() => {
         setApiRequestCaptureArmed(!captureArmed);
@@ -106,24 +127,32 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
     }, [captureArmed]);
 
     const handleCaptureClear = useCallback(async () => {
-        if (!window.confirm('确定清除这一次的完整发送内容吗？')) return;
+        const ok = await requestConfirm({
+            title: '清除本次发送统计？',
+            message: '将清除已抓取的这一次完整发送内容。',
+            confirmText: '确认清除',
+            variant: 'danger',
+        });
+        if (!ok) return;
         await DB.clearApiRequestCapture();
         setCapture(null);
-    }, []);
+    }, [requestConfirm]);
 
     return (
-        <Modal
+        <>
+        <LogFrame
+            embedded={embedded}
             isOpen={isOpen}
             title="API 调用记录"
             onClose={onClose}
             footer={
                 <div className="flex gap-2 w-full">
-                    <button
+                    {!embedded && <button
                         onClick={onClose}
                         className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl active:scale-95 transition-transform"
                     >
                         关闭
-                    </button>
+                    </button>}
                     <button
                         onClick={handleClear}
                         disabled={entries.length === 0}
@@ -136,7 +165,7 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
         >
             <div className="flex items-start justify-between gap-2 mb-3 px-1">
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                    只保留最近 <span className="font-semibold text-slate-500">5 天</span>的调用，超期自动丢弃。记录在你本地浏览器，不上传。
+                    只保留最近 <span className="font-semibold text-slate-500">5 天</span>的调用，超期自动丢弃。记录在{IS_IOS_PACKAGE ? '这台设备上' : '你本地浏览器'}，不上传。
                 </p>
                 <button
                     onClick={() => { if (!showHelp) trackEvent('打开实际后端字段说明'); setShowHelp(v => !v); }}
@@ -179,10 +208,10 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
                             <span className="font-semibold">「生成中」</span>：本地提交的任务云端已经收下，结果还没回来。收到结果才会变成成功。
                         </p>
                         <p>
-                            <span className="font-semibold">没有耗时、没有实际后端</span>：请求在云端发出，本地既量不到单次耗时，也不回传对面自报的模型名。
+                            <span className="font-semibold">即时对话逐次记录</span>：聊天回复、查记忆后回复、主动消息排程后回复分别显示，每条只计算那次模型请求。缓存用量与实际后端按 API 返回显示；云端暂不提供单次耗时。
                         </p>
                         <p>
-                            <span className="font-semibold text-amber-600">「只算末轮」</span>：角色查了东西再接着说的多轮调用里，如果有几轮服务商没有返回 token 用量，这条记录上的数字<span className="font-semibold">比实际用量小</span>，别拿它去跟账单对齐。
+                            <span className="font-semibold text-amber-600">「用量不完整」</span>：部分请求没有返回用量，或旧版 Worker 只回传了末次请求，已知数字不能当作完整账单。旧记录没有逐次明细，不能事后拆分。
                         </p>
                         <p>
                             <span className="font-semibold">「已顶替」</span>：这条还没等到回复你就又发了一句，云端把两句合成一次回。这一轮不再单独等回复了。
@@ -228,21 +257,20 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
             ) : entries.length === 0 ? (
                 <div className="py-10 text-center text-sm text-slate-400">
                     暂无调用记录。<br />
-                    <span className="text-[11px]">和角色聊几句、让它刷下小红书，这里就会有数据了。</span>
+                    <span className="text-[11px]">{IS_IOS_PACKAGE ? '和角色聊几句，这里就会有数据了。' : '和角色聊几句、让它刷下小红书，这里就会有数据了。'}</span>
                 </div>
             ) : (
-                <div className="space-y-2">
-                    {entries.map((e) => {
+                <>
+                <div className="api-log-page" key={currentPage} role="region" aria-label="本页调用记录" tabIndex={0}>
+                    {pageEntries.map((e) => {
                         const { day, time } = formatTime(e.timestamp);
                         const hasBreakdown = !!e.promptBreakdown?.length;
-                        const expanded = expandedId === e.id;
                         return (
                             <div
                                 key={e.id}
-                                onClick={hasBreakdown ? () => { if (!expanded) trackEvent('展开单条输入构成'); setExpandedId(expanded ? null : e.id); } : undefined}
                                 className={`rounded-2xl border p-3 ${
                                     e.ok ? 'bg-white/70 border-slate-200/60' : 'bg-rose-50/60 border-rose-200/60'
-                                } ${hasBreakdown ? 'cursor-pointer active:scale-[0.99] transition-transform' : ''}`}
+                                }`}
                             >
                                 <div className="flex items-center justify-between gap-2 mb-1.5">
                                     <div className="flex items-center gap-1.5 min-w-0">
@@ -283,13 +311,13 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
                                     {/* 后端自报身份（response.model）：字符串不同就展示；琥珀判定见
                                         isSameCoreModel——渠道标签/前缀（[渠道]、(按次)、gcli-、models/）算同名
                                         （灰色），尾巴长出变体（X-c / X-lite）才是真被换了后端（琥珀）。 */}
-                                    {e.backendModel && e.backendModel !== e.model && (() => {
-                                        const swapped = !isSameCoreModel(e.model, e.backendModel);
+                                    {(() => {
+                                        const swapped = !!e.backendModel && !isSameCoreModel(e.model, e.backendModel);
                                         return (
                                             <div className="col-span-2 flex items-baseline gap-1.5 min-w-0">
-                                                <span className={`text-[10px] shrink-0 ${swapped ? 'text-amber-500' : 'text-slate-400'}`}>实际后端</span>
+                                                <span className={`text-[10px] shrink-0 ${swapped ? 'text-amber-500' : 'text-slate-400'}`}>后端自报</span>
                                                 <span className={`break-all font-mono ${swapped ? 'font-semibold text-amber-600' : 'text-slate-500'}`}>
-                                                    {e.backendModel}{swapped ? ' ⚠️' : ''}
+                                                    {e.backendModel || '未返回'}{swapped ? ' ⚠️' : ''}
                                                 </span>
                                             </div>
                                         );
@@ -301,43 +329,63 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
                                         <div className="col-span-2 flex items-baseline gap-1.5 min-w-0">
                                             <span className="text-[10px] text-slate-400 shrink-0">Token</span>
                                             <span className="text-slate-600 truncate">
-                                                {(e.totalTokens ?? 0).toLocaleString('en-US')}
+                                                {e.totalTokens?.toLocaleString('en-US') ?? '—'}
                                                 <span className="text-slate-400">
-                                                    {' '}（入 {(e.promptTokens ?? 0).toLocaleString('en-US')} · 出 {(e.completionTokens ?? 0).toLocaleString('en-US')}）
+                                                    {' '}（入 {e.promptTokens?.toLocaleString('en-US') ?? '—'} · 出 {e.completionTokens?.toLocaleString('en-US') ?? '—'}）
                                                 </span>
-                                                {/* 云端这一轮调了不止一次模型时，回传的用量只有最后那次。
-                                                    不注明的话这个数拿去对账永远对不上，还会以为是被多扣了 */}
-                                                {e.tokensPartial && <span className="text-amber-500"> · 只算末轮</span>}
+                                                {/* 供应商缺报或旧版 Worker 只报末次，不能当作完整账单。 */}
+                                                {e.tokensPartial && <span className="text-amber-500"> · 用量不完整</span>}
                                                 {(e.cacheReadTokens != null || e.cacheWriteTokens != null) && <span className="block text-emerald-600">缓存读取 {(e.cacheReadTokens ?? 0).toLocaleString('en-US')} · 缓存写入 {(e.cacheWriteTokens ?? 0).toLocaleString('en-US')}</span>}
                                             </span>
                                         </div>
                                     )}
                                 </div>
-                                {hasBreakdown && (
-                                    <div className="mt-1.5 text-[10px] text-slate-300 select-none">
-                                        {expanded ? '▲ 收起输入构成' : '▼ 点击查看输入构成（哪块占了多少）'}
-                                    </div>
-                                )}
-                                {expanded && e.promptBreakdown && (
-                                    <>
-                                        {/* 只有聊天那条路会被云端二次加料（当前时间、天气热搜这些当下才知道的东西）。
-                                            后台活儿（门牌整理）交上去的就是最终提示词，别让用户以为还有看不见的部分 */}
-                                        {e.route === 'cloud-instant-chat' && (
-                                            <p className="mt-2 text-[10px] text-slate-400 leading-relaxed">
-                                                这里统计的是本地拼好、交给云端的那份。云端真正发出前还会补上当前时间、天气热搜这些当下才知道的内容，所以实际输入会比下面略大一点。
-                                            </p>
-                                        )}
-                                        <PromptBreakdownView blocks={e.promptBreakdown} promptTokens={e.promptTokens} />
-                                    </>
-                                )}
+                                {e.cloudCallIndex != null && <p className="mt-1 text-[10px] text-slate-400">本轮第 {e.cloudCallIndex} 次模型调用 · 用量仅计本次请求</p>}
+                                {e.cloudCallIndex != null && e.totalTokens == null && e.promptTokens == null && e.completionTokens == null && <p className="mt-1 text-[10px] text-slate-400">未收到本次请求的 Token 用量</p>}
+                                {e.cloudUsageAggregated && <p className="mt-1 text-[10px] leading-relaxed text-amber-600">旧版 Worker 未提供逐次用量，暂按整轮显示。更新 Worker 后，新对话会逐次显示。</p>}
+                                {hasBreakdown && <button type="button" className="api-log-detail-button"
+                                    onClick={() => { trackEvent('展开单条输入构成'); setDetailEntry(e); }}>查看输入构成</button>}
                             </div>
                         );
                     })}
                 </div>
+                <nav className="api-log-pagination" aria-label="调用记录分页">
+                    <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>上一页</button>
+                    <span role="status" aria-atomic="true">{currentPage + 1} / {pageCount} 页 · 共 {entries.length} 条</span>
+                    <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>下一页</button>
+                </nav>
+                </>
             )}
-        </Modal>
+        </LogFrame>
+        {detailEntry && <InputBreakdownDialog entry={detailEntry} onClose={() => setDetailEntry(null)} />}
+        {confirmDialog}
+        </>
     );
 };
+
+function InputBreakdownDialog({ entry, onClose }: { entry: ApiCallLogEntry; onClose: () => void }) {
+    const ref = useRef<HTMLDialogElement>(null);
+    useLocalBackHandler(() => { onClose(); return true; }, 60);
+    useEffect(() => {
+        const previous = document.activeElement as HTMLElement | null;
+        const dialog = ref.current!;
+        dialog.showModal(); dialog.focus();
+        return () => { dialog.close(); previous?.focus({ preventScroll: true }); };
+    }, []);
+    return <dialog ref={ref} tabIndex={-1} autoFocus className="api-log-breakdown-dialog" aria-labelledby="api-log-breakdown-title"
+        onCancel={event => { event.preventDefault(); onClose(); }}
+        onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+        <section className="api-log-breakdown-panel">
+            <header><h3 id="api-log-breakdown-title">输入构成</h3><button type="button" onClick={onClose}>关闭</button></header>
+            <div className="api-log-breakdown-body">
+                <p className="text-xs text-slate-500 break-words">{entry.presetName} · {entry.purpose || '模型调用'}</p>
+                <p className="text-xs text-slate-500 mt-2 break-all">请求模型：{entry.model}<br />后端自报：{entry.backendModel || '未返回'}</p>
+                {entry.route === 'cloud-instant-chat' && <p className="text-xs text-slate-500 mt-3 leading-relaxed">这里统计的是本地交给云端的内容；云端发送前可能补充当前时间、天气等信息，实际输入可能更多。</p>}
+                <PromptBreakdownView blocks={entry.promptBreakdown || []} promptTokens={entry.promptTokens} />
+            </div>
+        </section>
+    </dialog>;
+}
 
 const CAPTURE_KIND_LABEL: Record<ApiRequestCaptureSectionKind, string> = {
     request: '参数',

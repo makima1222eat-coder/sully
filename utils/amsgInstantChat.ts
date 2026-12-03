@@ -27,7 +27,11 @@ import { getReplyDisplayIds, isReplyStopped, markReplyStopped, replyAbortError }
 import { ActiveMsg2InboxMessage, CharacterProfile, GroupProfile, RealtimeConfig, UserProfile } from '../types';
 import { ActiveMsgClient, type AmsgOutboxEntry, type InstantChatProbeOutcome } from './activeMsgClient';
 import { ActiveMsgStore, isInstantChatSwitchedOn } from './activeMsgStore';
-import { trackEvent } from './analytics';
+import { isAmsg2GloballyEnabled } from './amsgGlobalGate';
+import { noteInstantChatFailure, noteInstantChatRound, trackEvent } from './analytics';
+import { appendInstantTraceEntry } from './instantTraceLog';
+import { formatUnknownError } from './errorSelfCheck';
+import { redactRelayTokensInText } from './networkRequestSource';
 import {
   cloudApiCallLogId,
   cloudEmotionApiCallLogId,
@@ -39,6 +43,7 @@ import { dispatchAmsgResult } from './amsgResults';
 import { DB } from './db';
 import type { AmsgEmotionEvalSpec } from '../worker/amsg/src/emotionEval';
 import { AMSG_BUNDLE_VERSION, compareBundleVersions } from './amsgBundleVersion';
+import { isWorkerReachableUrl } from './amsgToolPack';
 import type { AmsgSarModuleSnapshot } from './vrWorld/sarEnvelopeCore';
 
 const HEADER = '[AmsgInstantChat]';
@@ -302,10 +307,20 @@ export interface InstantChatReadiness {
   workerBundleCurrent?: boolean;
 }
 
-/** 存量里那台 Worker 的 bundle 版本是否不旧于当前这一版；没探过（undefined）返回 undefined。 */
-const resolveWorkerBundleCurrent = (
-  config: { workerBundleVersion?: string | null },
-): boolean | undefined => {
+type BundleVersionConfig = {
+  workerBundleVersion?: string | null;
+  workerUrl?: string;
+  /** 体检记下版本时一并写的那台 Worker 地址（activeMsgClient 的 rememberWorkerBundleVersion）。 */
+  anthropicMessagesWorkerUrl?: string;
+};
+
+/**
+ * 存量里那台 Worker 的 bundle 版本是否不旧于当前这一版；没探过（undefined）返回 undefined。
+ * 只认记给当前 Worker 地址的那份（与 activeMsgClient 判模板标记同一条件）：换了地址、还没重新
+ * 体检时存量是旧那台的，按没探到版本处理。
+ */
+const resolveWorkerBundleCurrent = (config: BundleVersionConfig): boolean | undefined => {
+  if (!config.workerUrl || config.anthropicMessagesWorkerUrl !== config.workerUrl) return undefined;
   const deployed = config.workerBundleVersion;
   if (deployed === undefined) return undefined;
   if (deployed === null) return false;
@@ -415,7 +430,7 @@ const probeBundleCurrentNow = async (): Promise<boolean | undefined> => {
 
 /** 存量优先；存量为空且调用方要求时，当场现探一次。 */
 const resolveBundleCurrent = async (
-  config: { workerBundleVersion?: string | null },
+  config: BundleVersionConfig,
   ensureBundleVersion: boolean,
 ): Promise<boolean | undefined> => {
   const stored = resolveWorkerBundleCurrent(config);
@@ -470,6 +485,7 @@ export const resolveInstantChatReadiness = async (
     console.warn(`${HEADER} 全局配置读不出来，这一轮判断不了即时对话开没开（按走不通处理，但这不是「没开」）`, error);
     return { ready: false, reason: 'config-unreadable' };
   }
+  if (!isAmsg2GloballyEnabled(config)) return { ready: false, reason: 'disabled' };
   if (!isInstantChatSwitchedOn(config)) return { ready: false, reason: 'disabled' };
   // 地址排在能力前面：没填地址时那份能力位多半是上一台 Worker 留下的存量，
   // 报「Worker 太旧」会把人指去点一个根本没连上的东西。
@@ -499,6 +515,21 @@ export const resolveInstantChatReadiness = async (
     return { ready: false, reason: 'worker-unreachable' };
   }
   return readyWithBundle(await resolveBundleCurrent(config, ensureBundleVersion));
+};
+
+/**
+ * 这一轮会用到小红书、而 Worker 够不着那台小红书服务器吗。
+ *
+ * 「会用到」与本地提示词教小红书的条件一致（角色开关 + 小红书 MCP 配置开着 + 填了地址）。
+ * 上云的工具配置（buildToolConfig）会把够不着的小红书整个去掉，这一轮上云角色就掉了
+ * 这项能力，所以由调用方作为否决、留在本地生成。
+ */
+export const hasWorkerUnreachableXhs = (
+  char: Pick<CharacterProfile, 'xhsEnabled'>,
+  realtimeConfig: RealtimeConfig | undefined,
+): boolean => {
+  const xhs = realtimeConfig?.xhsMcpConfig;
+  return !!(char.xhsEnabled && xhs?.enabled && xhs.serverUrl && !isWorkerReachableUrl(xhs.serverUrl));
 };
 
 /** 只关心「走不走得通」的调用点用这个（设置页的互斥门）。要区分原因走上面那个。 */
@@ -576,6 +607,8 @@ export const sendInstantChatTurn = async (params: {
   userProfile: UserProfile;
   groups: GroupProfile[];
   realtimeConfig: RealtimeConfig;
+  /** 这一轮私聊刚算好的召回与门牌，随行的云端快照直接复用。 */
+  palaceRecall?: import('./memoryPalace/smartContext').PreparedPalaceRecall;
   /**
    * 这一轮的情绪评估，一起交给云端跑（提示词模板 + 副 API 凭据）。
    * 不传就是这一轮不评估（角色没开情绪评估 / 本轮跳过）。
@@ -634,6 +667,7 @@ export const sendInstantChatTurn = async (params: {
       userProfile: params.userProfile,
       groups: params.groups,
       realtimeConfig: params.realtimeConfig,
+      ...(params.palaceRecall ? { palaceRecall: params.palaceRecall } : {}),
       ...(params.emotionEval ? { emotionEval: params.emotionEval } : {}),
       ...(params.sarModule ? { sarModule: params.sarModule } : {}),
       ...(supersedes ? { supersedesUuid: supersedes.uuid } : {}),
@@ -675,6 +709,7 @@ export const sendInstantChatTurn = async (params: {
         settleCloudApiCall({ id: cloudEmotionApiCallLogId(supersedes.uuid), ok: true, superseded: true });
       }
     }
+    noteInstantChatRound();
     return { ok: true, uuid };
   } catch (error: any) {
     if (params.signal?.aborted) {
@@ -685,6 +720,8 @@ export const sendInstantChatTurn = async (params: {
     // 只报失败、只有事件名（跟送达端那几条同一条口径）：失败原因里带着 HTTP 状态和
     // 上游报文，不进上报。用户侧同一时刻已经有明确的报错提示，这里只记「发生过」。
     trackEvent('即时对话发送失败');
+    noteInstantChatRound();
+    noteInstantChatFailure();
     // 没交上去的这一轮同样进记录：界面上那句报错关掉就没了，而日志里留得住——
     // 交不上去往往跟这次要发的东西有多大有关，输入构成就在这条记录里。
     recordCloudApiCall({
@@ -708,7 +745,14 @@ export const sendInstantChatTurn = async (params: {
         sendFailed: true,
       });
     }
-    return { ok: false, error: error?.message || String(error) };
+    const formattedErr = formatUnknownError(error, '即时对话发送失败');
+    appendInstantTraceEntry({
+      ts: new Date().toISOString(),
+      event: 'instant-chat-send-failed',
+      charId: params.char.id,
+      reason: redactRelayTokensInText(formattedErr).slice(0, 240),
+    });
+    return { ok: false, error: formattedErr };
   } finally {
     params.signal?.removeEventListener('abort', stopSending);
     if (inFlightSends.get(params.char.id) === sendToken) inFlightSends.delete(params.char.id);
@@ -722,22 +766,28 @@ export const sendInstantChatTurn = async (params: {
  * 痕迹（`amsgToolTrace`）都挂在末条上。补收路径拿到的是同一份（账本存的就是推送信封
  * 的副本），所以推送丢了也照样补得上。
  *
- * 云端回传的用量只有**最后一次**模型调用那一份——带工具的一轮会连着调好几次模型，
- * 中间几次的数在云端就没留下。跑过工具就把这笔标成「只算末轮」，让用户知道这个数字
- * 偏小，别拿它去跟账单对齐。
+ * 当前 Worker 通过 amsgModelCalls 回传每次模型请求的独立用量与续答原因；第一条替换
+ * 挂起记录，后续调用各记一条。旧 Worker 没有逐次明细时保留原有整轮记录并提示更新，
+ * 不能根据工具数量猜测每次请求的 Token。
  */
-export const settleInstantChatApiLog = (uuid: string, metadata?: Record<string, any> | null): void => {
+export const settleInstantChatApiLog = async (uuid: string, metadata?: Record<string, any> | null): Promise<void> => {
   const num = (value: unknown): number | undefined =>
     (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
   const usage = metadata?.amsgUsage;
   const toolTrace = metadata?.amsgToolTrace;
   const hasToolTrace = Array.isArray(toolTrace) && toolTrace.length > 0;
-  settleCloudApiCall({
+  const { parseModelCalls } = await import('./amsgApiCallRecords');
+  const calls = parseModelCalls(metadata?.amsgModelCalls);
+  if (calls) {
+    const { settleInstantModelCalls } = await import('./amsgApiCallLog');
+    await settleInstantModelCalls(uuid, calls, metadata ?? undefined);
+  } else settleCloudApiCall({
     id: cloudApiCallLogId(uuid),
     ok: !isReplyStopped(uuid),
     promptTokens: num(usage?.promptTokens),
     completionTokens: num(usage?.completionTokens),
     tokensPartial: metadata?.amsgUsageComplete === true ? false : hasToolTrace,
+    cloudUsageAggregated: hasToolTrace,
   });
   if (metadata?.amsgEmotionPending === true) return;
   if (consumeEmotionEvalInFlight(uuid)) {
@@ -1002,6 +1052,8 @@ export const failInstantChatPending = async (
   // 只报失败、只有事件名：云端点名说这一轮没成（或回复取不回来）。这一格涨起来说明
   // 云端生成或推送链路在掉队，比用户来报「一直在输入」早得多。
   trackEvent('即时对话云端任务失败');
+  // 同一 uuid 不会重复计：上面先核对再销账（同步、中间没有 await），第二次进来已经对不上了。
+  noteInstantChatFailure();
   // 「API 调用记录」里那笔挂着的也收尾，否则它会一直写着「云端生成中」直到被裁掉。
   settleCloudApiCall({ id: cloudApiCallLogId(uuid), ok: false });
   if (consumeEmotionEvalInFlight(uuid)) {
@@ -1052,4 +1104,45 @@ export const stopInstantChat = async (charId: string): Promise<void> => {
   const results = await Promise.allSettled([cancel, reconcile]);
   const failed = results.find(result => result.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
+};
+
+/**
+ * 全局总开关关闭时立即收束本机所有正在等待的即时对话轮次：熄灭输入中与情绪灯、结清调用记录、
+ * 清理未展示的分段，返回待尽力取消的远端任务 UUID 列表（不在此处等待网络）。
+ */
+export const abortAllInstantChatPendingsLocally = async (): Promise<string[]> => {
+  const pendings = listInstantChatPendings();
+  if (pendings.length === 0) return [];
+  const uuids: string[] = [];
+  for (const pending of pendings) {
+    const visibleIds = getReplyDisplayIds(pending.charId);
+    markReplyStopped(pending.uuid);
+    clearInstantChatPending(pending.charId);
+    discardInstantChatExpiredNotices(pending.charId, pending.uuid);
+    void import('./friendFeedEmotion')
+      .then((m) => m.settleFriendFeedCloudTask(pending.charId, pending.uuid, false))
+      .catch(() => {});
+    announceEmotionDone(pending.charId);
+    settleCloudApiCall({ id: cloudApiCallLogId(pending.uuid), ok: false });
+    if (consumeEmotionEvalInFlight(pending.uuid)) {
+      settleCloudApiCall({ id: cloudEmotionApiCallLogId(pending.uuid), ok: false });
+    }
+    uuids.push(pending.uuid);
+    await stageStoppedReplyReceipt(pending.charId, pending.uuid, (async () => {
+      try {
+        const messages = (await DB.getMessagesByCharId(pending.charId)).filter((message) =>
+          (message.metadata as any)?.activeMsg2?.taskUuid === pending.uuid);
+        const kept = messages.filter((message) => !visibleIds || visibleIds.has(message.id));
+        const unseen = messages.filter((message) => visibleIds && !visibleIds.has(message.id));
+        if (unseen.length) await DB.deleteMessages(unseen.map((message) => message.id));
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('active-msg-progress', { detail: { charId: pending.charId } }));
+        }
+        return kept.map((message) => message.content).join('\n');
+      } catch {
+        return '';
+      }
+    })());
+  }
+  return uuids;
 };

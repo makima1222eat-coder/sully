@@ -1,13 +1,26 @@
+import BackupProgressDialog from '../components/settings/BackupProgressDialog';
+import { ApiInput, ApiTextarea, ApiSecretInput } from '../components/settings/ApiInput';
+import AwarenessSwitch from '../components/settings/AwarenessSwitch';
 import { listUserSpaces } from '../utils/userSpaces';
+import { errorDetails } from '../utils/errorSelfCheck';
 import { BackupMissingAssetsNotice } from '../components/BackupMissingAssetsNotice';
 import type { BackupMissingAsset } from '../utils/backupMissingAssets';
+import { isBackupImportCancelled } from '../utils/backupImportPolicy';
 import { readBackupPreferences, updateBackupPreferences } from '../utils/backupPreferences';
 import {CharacterWeatherCities} from '../components/settings/CharacterAwarenessSettings';
 import {cleanCharacterWeatherCities} from '../utils/characterWeather';
 import NavigationBallSettings from '../components/settings/NavigationBallSettings';
-import { useSettingsFocus } from '../utils/settingsNavigation';
+import AmsgTabBar from '../components/settings/AmsgTabBar';
+import '../components/settings/amsgSettings.css';
+import { settingsShortcutSection } from '../utils/floatingSettings';
+import { FloatingSettingsContext, requestSettingsFocus, useSettingsFocus } from '../utils/settingsNavigation';
 import ApiPresetGroups from '../components/settings/ApiPresetGroups';
+import ApiSlotEditor from '../components/settings/ApiSlotEditor';
+import VoiceProviderCards from '../components/settings/VoiceProviderCards';
+import VoicePromptEditor from '../components/settings/VoicePromptEditor';
 import DialogueApiFields from '../components/settings/DialogueApiFields';
+import { pickDialogueApi } from '../utils/characterApi';
+import { isVisionApiReady } from '../utils/visionApi';
 import { llmApiType, normalizeLlmBaseUrl, type LlmApiType } from '../utils/llmEndpoint';
 import { fetchLlm } from '../utils/anthropicApi';
 import ModelPicker from '../components/settings/ModelPicker';
@@ -21,11 +34,17 @@ import { Capacitor } from '@capacitor/core';
 import { extractContent, safeResponseJson } from '../utils/safeApi';
 import { extractModelIds, normalizeModelIds } from '../utils/modelList';
 import { shareOrDownloadBlob } from '../utils/shareExport';
+import { releaseBackupBlob, retainBrowserBackupDownload } from '../utils/backupArchive';
 import { isAnalyticsConfigured, isAnalyticsEnabled, setAnalyticsEnabled, trackEvent } from '../utils/analytics';
+import { isUsageReminderEnabled, setUsageReminderEnabled } from '../utils/usageReminder';
+import '../components/settings/realtimeSettings.css';
+import SettingsDetailPage from '../components/settings/SettingsDetailPage';
 import Modal from '../components/os/Modal';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import UserHolidaySettings from '../components/settings/UserHolidaySettings';
-import UserLocationSettings, { USER_LOCATION_PAGE_TITLES, getUserLocationParentPage, type UserLocationSettingsPage } from '../components/settings/UserLocationSettings';
+import UserLocationSettings, { awarenessSections, USER_LOCATION_PAGE_TITLES, getUserLocationParentPage, type UserLocationSettingsPage } from '../components/settings/UserLocationSettings';
 import { useLocalBackHandler } from '../hooks/useLocalBackHandler';
+import { ActiveMsgSettingsEntry, ActiveMsgSettingsPages, type AmsgSettingsPage } from '../components/settings/ActiveMsgSettings';
 import { loadUserLocationConfig, type UserLocationConfig } from '../utils/userLocationPrivacy';
 import { saveUserLocationConfig } from '../utils/userLocation';
 import { consumeHolidaySettings, hasHolidaySettingsRequest, type UserHolidayConfig } from '../utils/userHolidays';
@@ -34,6 +53,7 @@ import { normalizeFreeWeatherSource } from '../utils/realtimeWorldCore';
 import WeatherSourceSettings from '../components/settings/WeatherSourceSettings';
 import { XhsMcpClient } from '../utils/xhsMcpClient';
 import { resolveXhsDeploymentMode } from '../utils/xhsMcpConfig';
+import { IS_IOS_PACKAGE, packageHas } from '../utils/iosPackage';
 import { getMcdToken, setMcdToken as saveMcdToken, isMcdEnabled, setMcdEnabled as saveMcdEnabled, testMcdConnection, resetMcdSession } from '../utils/mcdMcpClient';
 import { getLuckinToken, setLuckinToken as saveLuckinToken, isLuckinEnabled, setLuckinEnabled as saveLuckinEnabled, testLuckinConnection, resetLuckinSession } from '../utils/luckinMcpClient';
 import { consumeProxyWorkerSettingsFocus, getProxyWorkerUrl, setProxyWorkerUrl, DEFAULT_PROXY_WORKER } from '../utils/proxyWorker';
@@ -48,20 +68,27 @@ import {
 import { getDateVoiceGuide } from '../utils/datePrompts';
 import { Sun, Newspaper, NotePencil, Notebook, Book, ForkKnife, Coffee, PlugsConnected } from '@phosphor-icons/react';
 import { loadMcpServers, saveMcpServers, createMcpServer, testMcpConnection, resetMcpSession, getMcpUseNativeTools, setMcpUseNativeTools, type McpServerConfig } from '../utils/mcpClient';
-import { PushVapidSettingsModal } from '../components/settings/PushVapidSettingsModal';
-import AmsgCloudDataModal from '../components/settings/AmsgCloudDataModal';
-import PushSubscriptionPanel from '../components/settings/PushSubscriptionPanel';
-import ActiveMsgGlobalSettingsModal from '../components/settings/ActiveMsgGlobalSettingsModal';
-import { syncAmsgLlmCredentials, syncAmsgToolConfig, syncAmsgToolConfigAndPrompts } from '../utils/amsgStateSync';
+import { syncAmsgToolConfig, syncAmsgToolConfigAndPrompts } from '../utils/amsgStateSync';
+import { useCommitApiConfig } from '../hooks/useCommitApiConfig';
 import { ActiveMsgClient } from '../utils/activeMsgClient';
+import { ActiveMsgStore } from '../utils/activeMsgStore';
+import {
+    AMSG_CRON_TRIGGER_EVENT,
+    AMSG_GLOBAL_CONFIG_EVENT,
+    isAmsg2GloballyEnabled,
+    isAmsg2WorkerActive,
+    isCloudCronPaused,
+} from '../utils/amsgGlobalGate';
+import { flushAmsg2AfterReenable, setAmsg2GlobalEnabled } from '../utils/amsgGlobalSwitch';
 import VersionInfo from '../components/settings/VersionInfo';
-import { isPushVapidReady } from '../utils/pushVapid';
+import LegalAboutLinks from '../components/legal/LegalAboutLinks';
+import SullySupportEntry, { SupportIcon } from '../components/settings/SullySupportEntry';
 import ApiCallLogModal from '../components/settings/ApiCallLogModal';
 import StorageUsagePanel from '../components/settings/StorageUsagePanel';
 import WebCacheControl from '../components/settings/WebCacheControl';
 import McpConnectionConsole from '../components/settings/McpConnectionConsole';
 import { DB } from '../utils/db';
-import { getBackupReminderState, setBackupReminderIntervalDays, daysSinceLastBackup, BACKUP_REMINDER_MIN_DAYS, BACKUP_REMINDER_MAX_DAYS } from '../utils/backupReminder';
+import { getBackupReminderState, markBackupDone, setBackupReminderIntervalDays, daysSinceLastBackup, BACKUP_REMINDER_MIN_DAYS, BACKUP_REMINDER_MAX_DAYS } from '../utils/backupReminder';
 import {
     createAvatarModelBackup,
     getAvatarModelBackupInventory,
@@ -86,6 +113,8 @@ import {
     setFirecrawlApiKey,
     type FirecrawlCreditUsage,
 } from '../utils/firecrawl';
+
+const SullySupportPage = React.lazy(() => import('../components/settings/SullySupportPage'));
 
 // hot_news（news.orz.ai）可选热榜平台。key 必须与 API 的 ?platform= 完全一致。
 const HOTNEWS_PLATFORM_OPTIONS: { key: string; label: string }[] = [
@@ -145,17 +174,23 @@ const SettingsSection: React.FC<{
     badge?: React.ReactNode;
     actions?: React.ReactNode;
     sectionProps?: Record<string, any>;
+    /** 被外部定位时先调用，用来切到目标所在的页签 */
+    onFocusRequest?: () => void;
     children: React.ReactNode;
-}> = ({ icon, title, badge, actions, sectionProps, children }) => {
+}> = ({ icon, title, badge, actions, sectionProps, onFocusRequest, children }) => {
+    const floating = React.useContext(FloatingSettingsContext);
     const guideStep = useFirstUseGuideStep();
     const [open, setOpen] = useState(() => title === 'API 配置' && guideStep === 0);
     const sectionRef = useRef<HTMLElement>(null);
     const [focusRequest, setFocusRequest] = useState(0);
-    useSettingsFocus(title === 'API 配置' ? 'api' : undefined, () => {
-        setOpen(true); setFocusRequest(value => value + 1);
+    useSettingsFocus(title === 'API 配置' ? 'api' : title === '备份与恢复' ? 'backup' : undefined, () => {
+        onFocusRequest?.(); setOpen(true); setFocusRequest(value => value + 1);
     });
     useEffect(() => {
-        if (focusRequest) sectionRef.current?.scrollIntoView({ block: 'start' });
+        if (!focusRequest) return;
+        const restore = sectionRef.current?.querySelector<HTMLButtonElement>('[data-amsg-backup-restore]');
+        if (restore) { restore.scrollIntoView({ block: 'center' }); restore.focus({ preventScroll: true }); }
+        else sectionRef.current?.scrollIntoView({ block: 'start' });
     }, [focusRequest]);
     useEffect(() => {
         const reveal = () => { if (title === 'API 配置' && guideStep === 0) setOpen(true); };
@@ -163,6 +198,13 @@ const SettingsSection: React.FC<{
         window.addEventListener('sully:guide-navigate', reveal);
         return () => window.removeEventListener('sully:guide-navigate', reveal);
     }, [guideStep, title]);
+    useEffect(() => {
+        if (floating?.entry === 'stt') sectionRef.current?.querySelector('[data-stt-settings]')?.scrollIntoView({ block: 'start' });
+    }, [floating?.entry]);
+    if (floating) return <section ref={sectionRef} className="rounded-2xl bg-white p-4" {...sectionProps}>
+        {(badge || actions) && <div className="mb-3 flex items-center justify-end gap-2">{badge}{actions}</div>}
+        {children}
+    </section>;
     return (
         <section {...sectionProps} ref={sectionRef} className="bg-[#fffefe] rounded-3xl p-5 shadow-[0_8px_24px_rgba(15,23,42,0.05)] border border-slate-200/80">
             <div className={`flex items-center justify-between gap-2 ${open ? 'mb-4' : ''}`}>
@@ -180,6 +222,18 @@ const SettingsSection: React.FC<{
         </section>
     );
 };
+
+/** 卡片内的页签：同类设置合进一张卡片，用页签切换，避免设置页平铺过长 */
+function SettingsTabs<T extends string>({ prefix, label, tabs, selected, onSelect, children }: {
+    prefix: string; label: string; tabs: { id: T; label: string }[]; selected: T; onSelect: (id: T) => void; children: React.ReactNode;
+}) {
+    const floating = React.useContext(FloatingSettingsContext);
+    if (floating) prefix = `floating-${prefix}`;
+    return <>
+        <div className="mb-4"><AmsgTabBar tabs={tabs} selected={selected} onSelect={id => onSelect(id as T)} label={label} prefix={prefix} /></div>
+        <div role="tabpanel" id={`${prefix}-panel-${selected}`} aria-labelledby={`${prefix}-tab-${selected}`}>{children}</div>
+    </>;
+}
 
 let mcpToolConfigSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingMcpToolConfigSync: (() => void) | null = null;
@@ -207,6 +261,14 @@ const flushMcpToolConfigSync = () => {
     if (!mcpToolConfigSyncTimer) return;
     clearTimeout(mcpToolConfigSyncTimer);
     runMcpToolConfigSync();
+};
+
+const cancelMcpToolConfigSync = () => {
+    if (mcpToolConfigSyncTimer) {
+        clearTimeout(mcpToolConfigSyncTimer);
+        mcpToolConfigSyncTimer = null;
+    }
+    pendingMcpToolConfigSync = null;
 };
 
 /**
@@ -347,15 +409,15 @@ const McpServersCard: React.FC<{
                         <div className="space-y-2 pt-1">
                             <div>
                                 <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">名称</label>
-                                <input type="text" value={server.name} onChange={e => update(server.id, { name: e.target.value })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm" placeholder="例如：Notion" />
+                                <ApiInput type="text" value={server.name} onChange={e => update(server.id, { name: e.target.value })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm" placeholder="例如：Notion" />
                             </div>
                             <div>
                                 <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">服务器 URL</label>
-                                <input type="text" value={server.url} onChange={e => update(server.id, { url: e.target.value.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="https://mcp.example.com/mcp" />
+                                <ApiInput type="text" value={server.url} onChange={e => update(server.id, { url: e.target.value.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="https://mcp.example.com/mcp" />
                             </div>
                             <div>
                                 <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Bearer Token（可选）</label>
-                                <input type="password" value={server.token || ''} onChange={e => update(server.id, { token: e.target.value.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="服务器要求鉴权时填" />
+                                <ApiSecretInput value={server.token || ''} onApply={next => update(server.id, { token: next.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="服务器要求鉴权时填" />
                             </div>
                             <div>
                                 <div className="flex items-center justify-between gap-2 mb-1">
@@ -368,7 +430,7 @@ const McpServersCard: React.FC<{
                                 </div>
                                 {(server.customHeaders || []).map((header, index) => (
                                     <div key={index} className="flex gap-1.5 mb-1.5">
-                                        <input
+                                        <ApiInput
                                             type="text"
                                             value={header.name}
                                             onChange={e => update(server.id, { customHeaders: (server.customHeaders || []).map((item, i) => i === index ? { ...item, name: e.target.value } : item) })}
@@ -376,10 +438,9 @@ const McpServersCard: React.FC<{
                                             placeholder="XBY-APIKEY"
                                             aria-label={`自定义请求头 ${index + 1} 名称`}
                                         />
-                                        <input
-                                            type="password"
+                                        <ApiSecretInput
                                             value={header.value}
-                                            onChange={e => update(server.id, { customHeaders: (server.customHeaders || []).map((item, i) => i === index ? { ...item, value: e.target.value } : item) })}
+                                            onApply={next => update(server.id, { customHeaders: (server.customHeaders || []).map((item, i) => i === index ? { ...item, value: next } : item) })}
                                             className="min-w-0 flex-1 bg-white/80 border border-violet-200 rounded-xl px-2.5 py-2 text-xs font-mono"
                                             placeholder="请求头的值"
                                             aria-label={`自定义请求头 ${index + 1} 值`}
@@ -398,12 +459,12 @@ const McpServersCard: React.FC<{
                             </div>
                             <div>
                                 <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">代理 URL（可选，留空 = 直连）</label>
-                                <input type="text" value={server.proxyUrl || ''} onChange={e => update(server.id, { proxyUrl: e.target.value.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="http://localhost:18061 或你的 Worker 地址" />
+                                <ApiInput type="text" value={server.proxyUrl || ''} onChange={e => update(server.id, { proxyUrl: e.target.value.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="http://localhost:18061 或你的 Worker 地址" />
                             </div>
                             {(server.proxyUrl || '').trim() && (
                                 <div>
                                     <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">代理密钥（可选，自部署 Worker 的 PROXY_KEY）</label>
-                                    <input type="password" value={server.proxyKey || ''} onChange={e => update(server.id, { proxyKey: e.target.value.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="没设就留空" />
+                                    <ApiSecretInput value={server.proxyKey || ''} onApply={next => update(server.id, { proxyKey: next.trim() })} className="w-full bg-white/80 border border-violet-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="没设就留空" />
                                 </div>
                             )}
                             <div>
@@ -488,7 +549,44 @@ const McpServersCard: React.FC<{
     );
 };
 
+const awarenessGroups = [
+  { label: '环境感知', pages: ['location', 'weather', 'holidays'] },
+  // iOS 包不带小红书（docs/ios-package.md）
+  { label: '资讯动态', pages: packageHas('xiaohongshu') ? ['news', 'xhs'] as const : ['news'] as const },
+  { label: '外部服务', pages: ['notion', 'feishu', 'orders'] },
+] as const;
+
+function PresetNameButton({ onHold, onClick, ...props }: React.ComponentProps<'button'> & { onHold: () => void }) {
+    const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const held = useRef(false);
+    const start = useRef({ x: 0, y: 0 });
+    const cancel = () => clearTimeout(timer.current);
+    useEffect(() => cancel, []);
+    return <button {...props} type="button"
+        onPointerDown={event => {
+            if (event.button !== 0) return;
+            cancel();
+            held.current = false;
+            start.current = { x: event.clientX, y: event.clientY };
+            timer.current = setTimeout(() => { held.current = true; onHold(); }, 550);
+        }}
+        onPointerMove={event => {
+            if (Math.hypot(event.clientX - start.current.x, event.clientY - start.current.y) > 10) cancel();
+        }}
+        onPointerUp={cancel} onPointerCancel={cancel} onPointerLeave={cancel}
+        onContextMenu={event => event.preventDefault()}
+        onClick={event => {
+            if (!held.current || event.detail === 0) onClick?.(event);
+            held.current = false;
+        }} />;
+}
+
+
 const Settings: React.FC = () => {
+  const backupClockStart = useRef(0);
+  const floating = React.useContext(FloatingSettingsContext);
+  const entry = floating?.entry;
+  const section = entry && settingsShortcutSection(entry);
   const {
       apiConfig, updateApiConfig, closeApp, availableModels, setAvailableModels,
       theme, updateTheme, resetAppearance,
@@ -497,10 +595,11 @@ const Settings: React.FC = () => {
       sysOperation, // Get progress state
       realtimeConfig, updateRealtimeConfig, // 实时感知配置
       // 改工具凭据时要连云端提示词一起刷（见 syncAmsgToolConfigAndPrompts）
-      characters, groups, userProfile,
+      characters, characterGroups, groups, userProfile,
       cloudBackupConfig, updateCloudBackupConfig,
       cloudBackupToWebDAV, cloudRestoreFromWebDAV, listCloudBackups,
   } = useOS();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   
   const [localKey, setLocalKey] = useState(apiConfig.apiKey);
   const [localUrl, setLocalUrl] = useState(apiConfig.baseUrl);
@@ -531,7 +630,7 @@ const Settings: React.FC = () => {
       ? apiConfig.ttsProvider
       : 'minimax'
   );
-  const [localSttProvider, setLocalSttProvider] = useState<SttProvider | undefined>(apiConfig.sttProvider);
+  const [localSttProvider, setLocalSttProvider] = useState<APIConfig['sttProvider']>(apiConfig.sttProvider);
   const [localFishKey, setLocalFishKey] = useState(apiConfig.fishAudioApiKey || '');
   const [localFishModel, setLocalFishModel] = useState(apiConfig.fishAudioModel || 's2.1-pro');
   const [localElevenLabsKey, setLocalElevenLabsKey] = useState(apiConfig.elevenLabsApiKey || '');
@@ -545,7 +644,6 @@ const Settings: React.FC = () => {
   const [localVoicePromptFish, setLocalVoicePromptFish] = useState(apiConfig.voicePrompts?.fishaudio || '');
   const [localVoicePromptElevenLabs, setLocalVoicePromptElevenLabs] = useState(apiConfig.voicePrompts?.elevenlabs || '');
   const [localVoicePromptDate, setLocalVoicePromptDate] = useState(apiConfig.voicePrompts?.dateVoice || '');
-  const [showVoicePrompts, setShowVoicePrompts] = useState(false);
   const [showAceStepGuide, setShowAceStepGuide] = useState(false);
   const [otherStatusMsg, setOtherStatusMsg] = useState('');
   // 高级设置（流式/温度）默认折叠 — 大多数用户不需要碰
@@ -566,26 +664,42 @@ const Settings: React.FC = () => {
   const [editPresetStream, setEditPresetStream] = useState(false);
   const [editPresetTemperature, setEditPresetTemperature] = useState(0.85);
   const [editPresetMaxTokens, setEditPresetMaxTokens] = useState(8000);
-  const [holdingDeletePresetId, setHoldingDeletePresetId] = useState<string | null>(null);
-  const presetDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [copyingPreset, setCopyingPreset] = useState(false);
   
   // UI States
+  const [showSupport, setShowSupport] = useState(false);
+  const [supportLanding, setSupportLanding] = useState<'report' | 'payment' | undefined>();
+  const supportEntryRef = useRef<HTMLButtonElement>(null);
+  const supportWasOpen = useRef(false);
+  useSettingsFocus('support', detail => {
+      // iOS 包不带打赏入口：打赏须走应用内购买（docs/ios-package.md）。
+      if (!packageHas('tipping')) return;
+      supportEntryRef.current?.scrollIntoView({ block: 'center' });
+      trackEvent('打开打赏 Sully', { 入口: '更新提醒' });
+      setSupportLanding(detail === 'report' || detail === 'payment' ? detail : undefined);
+      setShowSupport(true);
+  });
+  useLocalBackHandler(() => { setShowSupport(false); return true; }, 30, showSupport);
+  useEffect(() => {
+      if (!showSupport && supportWasOpen.current) supportEntryRef.current?.focus({ preventScroll: true });
+      supportWasOpen.current = showSupport;
+  }, [showSupport]);
   const [showModelModal, setShowModelModal] = useState(false);
   // 打开模型弹窗那一刻的模型名：点 × 关掉时退回它，只有「确定」/点选列表才算数。
   const modelBeforePickerRef = useRef('');
   const [showVisionModelModal, setShowVisionModelModal] = useState(false);
   const [visionModelFilter, setVisionModelFilter] = useState('');
   const [showExportModal, setShowExportModal] = useState(false); // Used for completion now
+  const [exportController, setExportController] = useState<AbortController | null>(null);
   const [exportMissingAssets, setExportMissingAssets] = useState<BackupMissingAsset[]>([]);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resetting, setResetting] = useState(false);
   /** 云端没清干净时停在这里：本地还一个字节都没动，等用户决定重试还是照样重置。 */
   const [resetCloudFailure, setResetCloudFailure] = useState<{ workerUrl: string; detail: string } | null>(null);
   const [showPresetModal, setShowPresetModal] = useState(false);
-  const [showApiCallLog, setShowApiCallLog] = useState(false);
-  const [holidaySettingsFocus] = useState(hasHolidaySettingsRequest);
+  const [holidaySettingsFocus] = useState(() => !floating && hasHolidaySettingsRequest());
   useEffect(() => { if (holidaySettingsFocus) consumeHolidaySettings(); }, [holidaySettingsFocus]);
-  const [showRealtimeModal, setShowRealtimeModal] = useState(holidaySettingsFocus);
+  const [showRealtimeModal, setShowRealtimeModal] = useState(holidaySettingsFocus || entry === 'location');
   const [showMcpModal, setShowMcpModal] = useState(false);
   const [showMcpHelp, setShowMcpHelp] = useState(false);
   const [showCloudModal, setShowCloudModal] = useState(false);
@@ -613,12 +727,20 @@ const Settings: React.FC = () => {
   const [resettingAppearance, setResettingAppearance] = useState(false);
   const handleAppearanceEmergencyReset = async () => {
     setResettingAppearance(true);
+    trackEvent('使用外观急救', { 操作: '还原初始外观' });
     try { await resetAppearance(); }
     finally { setResettingAppearance(false); setConfirmAppearanceReset(false); }
   };
   // 一键还原全部「聊天白框自定义 CSS」：清掉全局 + 每个角色自带的。
   // 兼作救援：单角色的坏 CSS 把聊天界面整崩、进不去该角色设置时，从这里一键全清即可恢复。
-  const resetAllChromeCss = () => {
+  const resetAllChromeCss = async () => {
+    const ok = await requestConfirm({
+      title: '还原全部聊天白框美化？',
+      message: '将清除全局与所有角色的聊天白框 CSS，聊天记录、角色设定与预设收藏均会保留。',
+      confirmText: '确认还原',
+    });
+    if (!ok) return;
+    trackEvent('使用外观急救', { 操作: '还原全部聊天白框' });
     let n = 0;
     if (theme.chatChromeCustomCss) { updateTheme({ chatChromeCustomCss: '' }); n++; }
     (characters || []).forEach((c: any) => {
@@ -628,6 +750,13 @@ const Settings: React.FC = () => {
   };
 
   const handleJournalAppearanceEmergencyReset = async () => {
+    const ok = await requestConfirm({
+      title: '重置交换日记美化？',
+      message: '将清除交换日记的自定义样式与 CSS，恢复原版样式。',
+      confirmText: '确认重置',
+    });
+    if (!ok) return;
+    trackEvent('使用外观急救', { 操作: '重置交换日记美化' });
     await updateTheme({ journalAppearance: undefined });
     addToast('已从系统设置还原交换日记原版样式', 'success');
   };
@@ -637,6 +766,14 @@ const Settings: React.FC = () => {
   const [cbUsername, setCbUsername] = useState(cloudBackupConfig.username);
   const [cbPassword, setCbPassword] = useState(cloudBackupConfig.password);
   const [cbPath, setCbPath] = useState(cloudBackupConfig.remotePath || '/SullyBackup/');
+
+  useEffect(() => {
+      if (!showCloudModal) return;
+      setCbUrl(cloudBackupConfig.webdavUrl);
+      setCbUsername(cloudBackupConfig.username);
+      setCbPassword(cloudBackupConfig.password);
+      setCbPath(cloudBackupConfig.remotePath || '/SullyBackup/');
+  }, [showCloudModal, cloudBackupConfig.webdavUrl, cloudBackupConfig.username, cloudBackupConfig.password, cloudBackupConfig.remotePath]);
 
   // GitHub local state
   const [ghToken, setGhToken] = useState(cloudBackupConfig.githubToken || '');
@@ -648,15 +785,17 @@ const Settings: React.FC = () => {
   );
   const [ghShowAdvanced, setGhShowAdvanced] = useState(false);
   const [ghTesting, setGhTesting] = useState(false);
+  const [ghRelayAsk, setGhRelayAsk] = useState(false);
   const [ghTestResult, setGhTestResult] = useState<string>('');
 
-  // 主代理 Worker 地址（联网搜索 / 备份代理 / Notion / 飞书 / MCD·瑞幸 MCP / 网页抓取 / 出图都走它）。
+  // 主代理 Worker 地址（联网搜索 / 备份代理 / Notion / 飞书 / MCD·瑞幸 MCP / 网页抓取 / 小红书 Lite / 音乐都走它）。
   // 入口刻意低调：默认折叠，普通用户不需要碰，开箱即用。
-  const [focusProxyConfigOnMount] = useState(() => consumeProxyWorkerSettingsFocus());
+  const [focusProxyConfigOnMount] = useState(() => !floating && consumeProxyWorkerSettingsFocus());
   const [proxyWorkerInput, setProxyWorkerInput] = useState(getProxyWorkerUrl());
   const [showProxyConfig, setShowProxyConfig] = useState(focusProxyConfigOnMount);
   const proxyConfigSectionRef = useRef<HTMLElement | null>(null);
   const [analyticsEnabled, setAnalyticsEnabledState] = useState(() => isAnalyticsEnabled());
+  const [usageReminderOn, setUsageReminderOn] = useState(isUsageReminderEnabled);
   const [firecrawlKeyInput, setFirecrawlKeyInput] = useState(getFirecrawlApiKey);
   const [firecrawlUsage, setFirecrawlUsage] = useState<FirecrawlCreditUsage | null>(null);
   const [firecrawlChecking, setFirecrawlChecking] = useState(false);
@@ -695,18 +834,55 @@ const Settings: React.FC = () => {
   // 实时感知配置的本地状态
   const [rtWeatherEnabled, setRtWeatherEnabled] = useState(realtimeConfig.weatherEnabled);
   const [rtUserLocation, setRtUserLocation] = useState<UserLocationConfig>(() => { try { return loadUserLocationConfig(); } catch { return { enabled: false, regions: [] }; } });
-  const [rtUserLocationPage, setRtUserLocationPage] = useState<UserLocationSettingsPage>('main');
+  const [rtUserLocationPage, setRtUserLocationPage] = useState<UserLocationSettingsPage>(holidaySettingsFocus ? 'holidays' : 'location');
   const [rtUserLocationBusy, setRtUserLocationBusy] = useState(false);
   useSettingsFocus('location', () => {
       setRtUserLocationPage('location');
       setShowRealtimeModal(true);
   });
+  const primaryAwarenessPage = rtUserLocationPage === 'location' || rtUserLocationPage in awarenessSections;
+  const awarenessGroup = awarenessGroups.find(group => group.pages.some(id => id === rtUserLocationPage)) ?? awarenessGroups[0];
+  const resetRealtimeDraftFromSaved = () => {
+      setRtWeatherEnabled(realtimeConfig.weatherEnabled);
+      setRtUserLocation(() => { try { return loadUserLocationConfig(); } catch { return { enabled: false, regions: [] }; } });
+      setRtUserHolidays({ ...(realtimeConfig.userHolidays || { enabled: false, countryCode: '' }) });
+      setRtWeatherKey(realtimeConfig.weatherApiKey);
+      setRtWeatherFreeSource(normalizeFreeWeatherSource(realtimeConfig.weatherFreeSource));
+      setRtWeatherCities(cleanCharacterWeatherCities(realtimeConfig.weatherCities));
+      setRtWeatherCity(realtimeConfig.weatherCity);
+      setRtNewsEnabled(realtimeConfig.newsEnabled);
+      setRtNewsApiKey(realtimeConfig.newsApiKey || '');
+      setRtNewsPlatforms(realtimeConfig.newsPlatforms || ['weibo', 'zhihu', 'baidu', 'bilibili', 'douyin']);
+      setRtNotionEnabled(realtimeConfig.notionEnabled);
+      setRtNotionKey(realtimeConfig.notionApiKey);
+      setRtNotionDbId(realtimeConfig.notionDatabaseId);
+      setRtNotionNotesDbId(realtimeConfig.notionNotesDatabaseId || '');
+      setRtFeishuEnabled(realtimeConfig.feishuEnabled);
+      setRtFeishuAppId(realtimeConfig.feishuAppId);
+      setRtFeishuAppSecret(realtimeConfig.feishuAppSecret);
+      setRtFeishuBaseId(realtimeConfig.feishuBaseId);
+      setRtFeishuTableId(realtimeConfig.feishuTableId);
+      setRtXhsEnabled(realtimeConfig.xhsEnabled);
+      const storedUrl = realtimeConfig.xhsMcpConfig?.serverUrl || '';
+      const storedMode = resolveXhsDeploymentMode(realtimeConfig.xhsMcpConfig, `${getProxyWorkerUrl()}/api`);
+      const isLoc = storedMode === 'local';
+      setRtXhsMcpEnabled(realtimeConfig.xhsMcpConfig?.enabled || false);
+      setRtXhsMode(isLoc ? 'local' : 'lite');
+      setRtXhsLocalUrl(isLoc ? storedUrl : 'http://localhost:18060/mcp');
+      setRtXhsNickname(realtimeConfig.xhsMcpConfig?.loggedInNickname || '');
+      setRtXhsUserId(realtimeConfig.xhsMcpConfig?.loggedInUserId || '');
+      setRtXhsCookie(realtimeConfig.xhsMcpConfig?.cookie || '');
+      setRtXhsPlatform(realtimeConfig.xhsMcpConfig?.platform);
+  };
   const closeRealtimePage = () => {
       if (rtUserLocationBusy) return;
-      if (rtUserLocationPage !== 'main') setRtUserLocationPage(getUserLocationParentPage(rtUserLocationPage));
-      else setShowRealtimeModal(false);
+      if (!primaryAwarenessPage) setRtUserLocationPage(getUserLocationParentPage(rtUserLocationPage));
+      else {
+          resetRealtimeDraftFromSaved();
+          setShowRealtimeModal(false);
+          if (entry === 'location') floating?.close();
+      }
   };
-  useLocalBackHandler(() => { closeRealtimePage(); return true; }, 30, showRealtimeModal);
   const [rtUserHolidays, setRtUserHolidays] = useState<UserHolidayConfig>(() => ({ ...(realtimeConfig.userHolidays || { enabled: false, countryCode: '' }), ...(holidaySettingsFocus ? { enabled: true } : {}) }));
   const [rtWeatherKey, setRtWeatherKey] = useState(realtimeConfig.weatherApiKey);
   const [rtWeatherFreeSource, setRtWeatherFreeSource] = useState(() => normalizeFreeWeatherSource(realtimeConfig.weatherFreeSource));
@@ -754,6 +930,7 @@ const Settings: React.FC = () => {
   const [rtXhsNickname, setRtXhsNickname] = useState(realtimeConfig.xhsMcpConfig?.loggedInNickname || '');
   const [rtXhsUserId, setRtXhsUserId] = useState(realtimeConfig.xhsMcpConfig?.loggedInUserId || '');
   const [rtXhsCookie, setRtXhsCookie] = useState(realtimeConfig.xhsMcpConfig?.cookie || '');
+  const [showRtXhsCookie, setShowRtXhsCookie] = useState(false);
   const [rtXhsPlatform, setRtXhsPlatform] = useState<'xhs' | 'rednote' | undefined>(realtimeConfig.xhsMcpConfig?.platform);
   const [rtXhsGuideOpen, setRtXhsGuideOpen] = useState(false);
   const [rtTestStatuses, setRtTestStatuses] = useState<Record<string, string>>({});
@@ -774,20 +951,112 @@ const Settings: React.FC = () => {
   const [luckinTestStatus, setLuckinTestStatus] = useState('');
   const [luckinTesting, setLuckinTesting] = useState(false);
 
-  const [showAmsg2Modal, setShowAmsg2Modal] = useState(false);
-  useSettingsFocus('amsg2', () => setShowAmsg2Modal(true));
-  const [showAmsgCloudData, setShowAmsgCloudData] = useState(false);
+  const [amsgPage, setAmsgPage] = useState<AmsgSettingsPage | null>(entry === 'amsg2' ? 'config' : null);
+  const amsgEntryFocus = useRef<HTMLElement | null>(null);
+  const amsgWasOpen = useRef(false);
+  useEffect(() => {
+      if (!amsgPage && amsgWasOpen.current) amsgEntryFocus.current?.focus({ preventScroll: true });
+      amsgWasOpen.current = Boolean(amsgPage);
+  }, [amsgPage]);
+  const openAmsgPage = (page: AmsgSettingsPage) => {
+      amsgEntryFocus.current = document.activeElement as HTMLElement | null;
+      if (page === 'config' || page === 'overview') trackEvent('打开主动消息2.0配置');
+      setAmsgPage(page);
+  };
+  useSettingsFocus('amsg2', () => openAmsgPage('config'));
+  const [amsgGlobalConfig, setAmsgGlobalConfig] = useState<{ workerUrl: string; enabled?: boolean; initializedAt?: number } | null>(null);
+  const [amsgGlobalToggling, setAmsgGlobalToggling] = useState(false);
+  const [amsgCloudCronPaused, setAmsgCloudCronPaused] = useState(false);
+
+  useEffect(() => {
+      if (entry && entry !== 'amsg2') return;
+      let alive = true;
+      void ActiveMsgStore.getGlobalConfig()
+          .then((cfg) => { if (alive) setAmsgGlobalConfig(cfg); })
+          .catch(() => {});
+      const onGlobalCfg = (ev: Event) => {
+          const detail = (ev as CustomEvent).detail;
+          if (detail) {
+              setAmsgGlobalConfig(detail);
+              // 总开关已落盘为暂停时，立即冲刷 800ms 防抖内的 MCP 改动——syncAmsgToolConfig 在暂停态下
+              // 仅写 localStorage 底账、零网络请求，这样重新开启后不会漏同步。
+              if (!isAmsg2GloballyEnabled(detail)) flushMcpToolConfigSync();
+          }
+      };
+      const onCronChanged = (ev: Event) => {
+          const detail = (ev as CustomEvent<{ enabled?: boolean }>).detail;
+          if (detail && typeof detail.enabled === 'boolean') {
+              setAmsgCloudCronPaused(!detail.enabled);
+          }
+      };
+      window.addEventListener(AMSG_GLOBAL_CONFIG_EVENT, onGlobalCfg);
+      window.addEventListener(AMSG_CRON_TRIGGER_EVENT, onCronChanged);
+      return () => {
+          alive = false;
+          window.removeEventListener(AMSG_GLOBAL_CONFIG_EVENT, onGlobalCfg);
+          window.removeEventListener(AMSG_CRON_TRIGGER_EVENT, onCronChanged);
+      };
+  }, [entry]);
+
+  useEffect(() => {
+      if (!amsgGlobalConfig?.initializedAt || !isAmsg2WorkerActive(amsgGlobalConfig)) {
+          setAmsgCloudCronPaused(false);
+          return;
+      }
+      let alive = true;
+      void ActiveMsgClient.getCronTriggerState().then((state) => {
+          if (alive) setAmsgCloudCronPaused(isCloudCronPaused(state));
+      });
+      return () => { alive = false; };
+  }, [amsgGlobalConfig?.workerUrl, amsgGlobalConfig?.initializedAt, amsgGlobalConfig?.enabled, amsgPage]);
+
+  const handleToggleAmsg2Global = async (next: boolean) => {
+      if (amsgGlobalToggling) return;
+      setAmsgGlobalToggling(true);
+      try {
+          const result = await setAmsg2GlobalEnabled(next, {
+              characters,
+              userProfile,
+              groups,
+              realtimeConfig,
+              apiConfig,
+          });
+          if (!result.ok) {
+              addToast(
+                  result.errorMessage || '网络波动，未成功开启主动消息 2.0，请稍后重试。',
+                  'error',
+              );
+              return;
+          }
+          if (!next) {
+              addToast(
+                  result.cronNotice || '已暂停主动消息 2.0，云端连接与角色配置均已保留。',
+                  result.cronNotice ? 'info' : 'success',
+              );
+          } else {
+              addToast(
+                  result.cronNotice || '已恢复主动消息 2.0。',
+                  result.cronNotice ? 'info' : 'success',
+              );
+          }
+      } finally {
+          setAmsgGlobalToggling(false);
+      }
+  };
   const [exportUserScope, setExportUserScope] = useState<'current' | 'all'>('current');
+  // 卡片内页签：备份默认打开已在用的那一侧
+  const [backupTab, setBackupTab] = useState<'local' | 'cloud'>(() => cloudBackupConfig.enabled ? 'cloud' : 'local');
+  const [apiTab, setApiTab] = useState<'chat' | 'vision' | 'logs'>(entry === 'vision' ? 'vision' : 'chat');
+  const [voiceTab, setVoiceTab] = useState<'voice' | 'song'>('voice');
+  const [extensionTab, setExtensionTab] = useState<'realtime' | 'mcp'>('realtime');
   /**
-   * 备份带不带主动消息 2.0 的后端连接（Worker 地址 + 密钥 + 用户 id），手动导出和云端备份共用。
+   * 文件导出带不带主动消息 2.0 的后端连接；个人云备份始终携带完整连接。
    *
    * 默认不带。备份是会被分享出去的，带上就等于把自己那台 Worker 的钥匙一起发了：
    * 对方的 App 会静默连上来，把 ta 的 API 凭据和聊天上下文写进你的 D1，而 ta 手里的
    * 主密钥能解开你那台机器上所有的密文。换设备恢复自己的备份才需要它。
    */
   const [exportBackendConnection, setExportBackendConnection] = useState(() => readBackupPreferences().includeBackendConnection);
-  const [showVapidModal, setShowVapidModal] = useState(false);
-  const [vapidReadyTick, setVapidReadyTick] = useState(0); // 关闭 VAPID 弹窗后刷新顶层徽标
 
   // 模型选择 Modal 的过滤 + 公共前缀（memo 掉，避免每次 Settings 重渲染都重算）
   const visionModelPickerView = useMemo(
@@ -801,6 +1070,13 @@ const Settings: React.FC = () => {
   // 用 ref 跟住当前的 object URL，关弹窗 / 重新导出 / 卸载时都能 revoke 到最新那个，
   // 不受 state 闭包过期影响。
   const downloadUrlRef = useRef<string>('');
+  // 这次导出还没记过备份时间：分享成功和点手动下载链接都从这里取，同一次导出只记一次。
+  const backupRecordPendingRef = useRef(false);
+  const recordBackupOnce = useCallback(() => {
+      if (!backupRecordPendingRef.current) return;
+      backupRecordPendingRef.current = false;
+      markBackupDone();
+  }, []);
   const revokeDownloadUrl = useCallback(() => {
       if (downloadUrlRef.current) {
           URL.revokeObjectURL(downloadUrlRef.current);
@@ -825,7 +1101,7 @@ const Settings: React.FC = () => {
           console.warn('[Settings] 读取模型备份清单失败', error);
       }
   }, []);
-  useEffect(() => { void refreshAvatarModelInventory(); }, [refreshAvatarModelInventory]);
+  useEffect(() => { if (!entry || entry === 'backup') void refreshAvatarModelInventory(); }, [entry, refreshAvatarModelInventory]);
 
   // 把已保存的配置同步进上面这些输入框。
   //
@@ -894,11 +1170,7 @@ const Settings: React.FC = () => {
    * 把一份配置真正切过去。保存按钮和点预设走的是同一条路——除了写进全局配置，
    * 还要把已排程的主动消息凭据一起换掉，否则聊天换了、后台任务还拿旧 Key 打请求。
    */
-  const commitApiConfig = (patch: PresetSwitchPatch | Partial<APIConfig>) => {
-    updateApiConfig(patch);
-    // 凭据行与存量任务统一从同步队列更新，失败自动重试并留底账供下次启动补传。
-    syncAmsgLlmCredentials({ ...apiConfig, ...patch });
-  };
+  const commitApiConfig = useCommitApiConfig();
 
   /**
    * 点预设 = 直接切过去并生效，没有「载入了但还没保存」的中间状态。
@@ -913,7 +1185,7 @@ const Settings: React.FC = () => {
   };
 
   const openEditPreset = (preset: typeof apiPresets[0]) => {
-      cancelPresetDeleteHold();
+      setCopyingPreset(false);
       const isActive = activePresetId === preset.id;
       setEditingPresetId(preset.id);
       setEditPresetName(preset.name);
@@ -953,6 +1225,13 @@ const Settings: React.FC = () => {
           temperature: editPresetTemperature,
           maxTokens: editPresetMaxTokens,
       };
+      if (copyingPreset) {
+          addApiPreset(name, nextConfig, editPresetGroup);
+          trackEvent('保存 API 预设副本');
+          setEditingPresetId(null);
+          addToast(`已保存副本「${name}」`, 'success');
+          return;
+      }
       // 「正在用的就是这条」要在改之前问，改完值就对不上了
       const wasActive = activePresetId === preset.id;
       updateApiPreset(preset.id, name, nextConfig, editPresetGroup);
@@ -962,48 +1241,28 @@ const Settings: React.FC = () => {
       addToast(wasActive ? `「${name}」已更新，当前配置同步生效` : `「${name}」已更新`, 'success');
   };
 
-  const cancelPresetDeleteHold = useCallback(() => {
-      if (presetDeleteTimerRef.current) {
-          clearTimeout(presetDeleteTimerRef.current);
-          presetDeleteTimerRef.current = null;
-      }
-      setHoldingDeletePresetId(null);
-  }, []);
-
-  useEffect(() => () => {
-      if (presetDeleteTimerRef.current) clearTimeout(presetDeleteTimerRef.current);
-  }, []);
-
-  // 删预设只是把这张「存档卡」扔掉：当前生效的配置是拷贝，不受影响。
-  const deleteApiPreset = (id: string, name: string) => {
-      cancelPresetDeleteHold();
-      const wasActive = activePresetId === id;
-      removeApiPreset(id);
-      setEditingPresetId(current => (current === id ? null : current));
-      addToast(
-          wasActive
-              ? `已删除预设: ${name}（当前生效配置未清空，如需停用请修改下方地址或密钥）`
-              : `已删除预设: ${name}`,
-          'success',
-      );
+  const copyEditedPreset = () => {
+      const base = (editPresetName.trim() || 'API 预设') + ' 副本';
+      const names = new Set(apiPresets.map(preset => preset.name));
+      let name = base;
+      for (let n = 2; names.has(name); n++) name = `${base} ${n}`;
+      setEditPresetName(name);
+      setCopyingPreset(true);
   };
 
-  const beginPresetDeleteHold = (id: string, name: string) => {
-      cancelPresetDeleteHold();
-      setHoldingDeletePresetId(id);
-      presetDeleteTimerRef.current = setTimeout(() => {
-          presetDeleteTimerRef.current = null;
-          setHoldingDeletePresetId(null);
-          const wasActive = activePresetId === id;
-          removeApiPreset(id);
-          setEditingPresetId(current => (current === id ? null : current));
-          addToast(
-              wasActive
-                  ? `已删除预设: ${name}（当前生效配置未清空，如需停用请修改下方地址或密钥）`
-                  : `已删除预设: ${name}`,
-              'success',
-          );
-      }, 700);
+  const deleteEditedPreset = async () => {
+      const preset = apiPresets.find(item => item.id === editingPresetId);
+      if (!preset) return;
+      const ok = await requestConfirm({
+          title: `确定删除预设「${preset.name}」？`,
+          message: '删除后需要重新填写配置才能加回。',
+          confirmText: '确认删除',
+      });
+      if (!ok) return;
+      removeApiPreset(preset.id);
+      trackEvent('删除 API 预设');
+      setEditingPresetId(null);
+      addToast(`已删除预设「${preset.name}」`, 'success');
   };
 
   const handleSavePreset = () => {
@@ -1107,15 +1366,18 @@ const Settings: React.FC = () => {
     const enabled = !localVisionEnabled;
     setLocalVisionEnabled(enabled);
     if (!enabled) {
-      // 关闭立即落盘；保留已保存的凭据，未保存的输入仍留在表单里。
       updateApiConfig({ visionApi: {
         baseUrl: '', apiKey: '', model: '', ...apiConfig.visionApi, enabled: false,
       } });
       setVisionStatusMsg('已关闭，沿用原有识图方式');
-    } else if (normalizeApiBaseUrl(localVisionUrl) && normalizeApiCredential(localVisionKey) && normalizeApiModel(localVisionModel)) {
-      handleSaveVisionApi(true);
+      setTimeout(() => setVisionStatusMsg(''), 2200);
+    } else if (apiConfig.visionApi?.baseUrl && apiConfig.visionApi?.model) {
+      updateApiConfig({ visionApi: { ...apiConfig.visionApi, enabled: true } });
+      setVisionStatusMsg('识图 API 已接入');
+      setTimeout(() => setVisionStatusMsg(''), 2200);
     } else {
-      setVisionStatusMsg('请填写 URL、Key 和 Model，保存后接入');
+      setVisionStatusMsg('请选择预设或填写完整的识图 API，自动保存后接入');
+      setTimeout(() => setVisionStatusMsg(''), 2600);
     }
   };
 
@@ -1223,8 +1485,6 @@ const Settings: React.FC = () => {
 
   const draftSttLookupConfig: Partial<APIConfig> = {
       ...apiConfig,
-      baseUrl: localUrl,
-      apiKey: localKey,
       minimaxApiKey: localMiniMaxKey,
       fishAudioApiKey: localFishKey,
       elevenLabsApiKey: localElevenLabsKey,
@@ -1232,14 +1492,64 @@ const Settings: React.FC = () => {
       sttProvider: localSttProvider,
   };
 
-  const handleSaveOtherApis = () => {
-    updateApiConfig(buildOtherApiConfig());
-    setOtherStatusMsg('已保存');
-    setTimeout(() => setOtherStatusMsg(''), 2000);
+  const voiceAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceDirtyRef = useRef(false);
+  const latestOtherBuilderRef = useRef(buildOtherApiConfig);
+  latestOtherBuilderRef.current = buildOtherApiConfig;
+
+  const commitOtherApisNow = (overrides: Partial<APIConfig> = {}) => {
+    if (voiceAutoSaveTimerRef.current) {
+      clearTimeout(voiceAutoSaveTimerRef.current);
+      voiceAutoSaveTimerRef.current = null;
+    }
+    voiceDirtyRef.current = false;
+    updateApiConfig(buildOtherApiConfig(overrides));
+    setOtherStatusMsg('已自动保存');
+    setTimeout(() => setOtherStatusMsg(''), 1800);
   };
 
+  const scheduleOtherApisAutoSave = (overrides: Partial<APIConfig> = {}) => {
+    voiceDirtyRef.current = true;
+    if (voiceAutoSaveTimerRef.current) clearTimeout(voiceAutoSaveTimerRef.current);
+    voiceAutoSaveTimerRef.current = setTimeout(() => {
+      voiceAutoSaveTimerRef.current = null;
+      voiceDirtyRef.current = false;
+      updateApiConfig(latestOtherBuilderRef.current(overrides));
+      setOtherStatusMsg('已自动保存');
+      setTimeout(() => setOtherStatusMsg(''), 1800);
+    }, 600);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (voiceAutoSaveTimerRef.current) {
+        clearTimeout(voiceAutoSaveTimerRef.current);
+        voiceAutoSaveTimerRef.current = null;
+      }
+      if (voiceDirtyRef.current) {
+        voiceDirtyRef.current = false;
+        updateApiConfig(latestOtherBuilderRef.current());
+      }
+    };
+  }, []);
+
+  const renderVoicePrompt = (
+    key: keyof NonNullable<APIConfig['voicePrompts']>, title: string, hint: string,
+    value: string, setValue: (text: string) => void, template: string,
+  ) => (
+    <VoicePromptEditor title={title} hint={hint} value={value} template={template}
+      onChange={text => { setValue(text); scheduleOtherApisAutoSave(); }}
+      onBlur={() => commitOtherApisNow()}
+      onApply={text => {
+        setValue(text);
+        commitOtherApisNow({ voicePrompts: { ...buildOtherApiConfig().voicePrompts, [key]: text || undefined } });
+      }} />
+  );
+
+  const handleSaveOtherApis = () => commitOtherApisNow();
+
   // 选「谁来做语音生成」立即落库——不需要再点下面的保存。
-  // 连同当前「其他 API」草稿一起提交（与保存按钮同一份 payload）：一是即时生效，
+  // 连同当前「语音与写歌」草稿一起提交（与保存按钮同一份 payload）：一是即时生效，
   // 二是避免 [apiConfig] 同步 effect 把刚填、还没保存的 Key 草稿冲掉。
   const selectTtsProvider = (provider: TtsProvider) => {
     setLocalTtsProvider(provider);
@@ -1279,6 +1589,7 @@ const Settings: React.FC = () => {
     setStatusMsg('正在连接...');
     try {
         const response = await fetchLlm(`${baseUrl}/models`, {
+            __sullySettingsModelBase: baseUrl,
             method: 'GET',
             headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' }
         });
@@ -1308,6 +1619,7 @@ const Settings: React.FC = () => {
   const [isCleaningResidue, setIsCleaningResidue] = useState(false);
   const handleCleanupResidue = async () => {
       if (isCleaningResidue) return;
+      trackEvent('一键清理表情包残留');
       setIsCleaningResidue(true);
       try {
           const validIds = (await DB.getAllCharacters()).map(c => c.id);
@@ -1321,7 +1633,18 @@ const Settings: React.FC = () => {
               scan.removedEmojiCount > 0 ? `• 删除 ${scan.removedEmojiCount} 个随分类失效/无主的表情` : '',
               scan.fixedCategories.length > 0 ? `• 修复 ${scan.fixedCategories.length} 个分类里指向已删角色的绑定：${scan.fixedCategories.map(c => `「${c.name}」`).join('、')}` : '',
           ].filter(Boolean).join('\n');
-          if (!window.confirm(`扫描到以下残留（角色已删除但表情包还在）：\n\n${lines}\n\n点「确定」清理，此操作不可撤销。`)) return;
+          const ok = await requestConfirm({
+              title: '清理无主表情分类？',
+              message: (
+                  <div className="space-y-2">
+                      <p>扫描到以下残留（角色已删除但表情包还在）：</p>
+                      <div className="whitespace-pre-line text-xs text-slate-600 bg-slate-50 rounded-xl p-2.5">{lines}</div>
+                      <p className="text-xs text-rose-500">此操作不可撤销。</p>
+                  </div>
+              ),
+              confirmText: '确认清理',
+          });
+          if (!ok) return;
           const report = await DB.cleanupEmojiResidue(validIds);
           addToast(`清理完成：删除 ${report.removedCategories.length} 个分类、${report.removedEmojiCount} 个表情${report.fixedCategories.length > 0 ? `，修复 ${report.fixedCategories.length} 处绑定` : ''}`, 'success');
       } catch (err) {
@@ -1337,29 +1660,45 @@ const Settings: React.FC = () => {
       try {
           // 二次确认：整包备份（full / text_only）本就包含你的 API 密钥等设置——这是预期行为，
           // 但绝不能发给别人。media_only 只有媒体、不含密钥，视为可分享。
-          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-              const includesSettings = mode !== 'media_only';
-              const includesBackend = includesSettings && exportBackendConnection;
-              const msg = includesBackend
-                  ? '该导出数据包含了明文密钥，以及主动消息 2.0 的后端连接（Worker 地址与主密钥）。拿到这个文件的人可以连上你那台 Worker，请不要发送给任何人'
-                  : includesSettings
-                  ? '该导出数据包含了明文密钥，请不要发送给任何人'
-                  : '该导出内容安全，可以用于分享';
-              if (!window.confirm(`${msg}\n\n点「确定」继续导出，「取消」中止。`)) {
-                  trackEvent('取消导出前的密钥确认', { mode });
-                  return;
-              }
+          const includesSettings = mode !== 'media_only';
+          const includesBackend = includesSettings && exportBackendConnection;
+          const msg = includesBackend
+              ? '该导出数据包含了明文密钥，以及主动消息 2.0 的后端连接（Worker 地址与主密钥）。拿到这个文件的人可以连上你那台 Worker，请不要发送给任何人'
+              : includesSettings
+              ? '该导出数据包含了明文密钥，请不要发送给任何人'
+              : '该导出内容安全，可以用于分享';
+          const ok = await requestConfirm({
+              title: includesSettings ? '导出前安全提醒' : '确认导出媒体包',
+              message: msg,
+              confirmText: '继续导出',
+              cancelText: '取消',
+              variant: includesSettings ? 'warning' : 'info',
+          });
+          if (!ok) {
+              trackEvent('取消导出前的密钥确认', { mode });
+              return;
           }
 
           // Trigger export (Context handles loading state UI)
           setExportMissingAssets([]);
-          const blob = await exportSystem(mode, { userScope: exportUserScope, onMissingAssets: setExportMissingAssets });
+          const controller = new AbortController();
+          backupClockStart.current = performance.now();
+          setExportController(controller);
+          let blob: Blob;
+          try {
+              blob = await exportSystem(mode, { userScope: exportUserScope, onMissingAssets: setExportMissingAssets, signal: controller.signal });
+          } finally {
+              backupClockStart.current = 0;
+              setExportController(null);
+          }
+          backupRecordPendingRef.current = true;
           
           const fileName = `Sully_Backup_${mode}_${new Date().toISOString().slice(0, 10)}.zip`;
           if (!Capacitor.isNativePlatform()) {
               // 网页额外保留一条手动下载链接，作为浏览器禁用文件分享/自动下载时的最终救援。
               if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
               const url = URL.createObjectURL(blob);
+              retainBrowserBackupDownload(blob);
               downloadUrlRef.current = url;
               setDownloadUrl(url);
               setDownloadFileName(fileName);
@@ -1371,8 +1710,12 @@ const Settings: React.FC = () => {
               shareTitle: 'Sully Backup',
               nativeChunked: true,
           });
+          if (Capacitor.isNativePlatform() && result !== 'downloaded') await releaseBackupBlob(blob);
           if (result === 'cancelled') return;
+          // 分享面板和浏览器下载都无从得知用户是否真的存下了文件，交出文件就算备份过。
+          recordBackupOnce();
       } catch (e: any) {
+          if (e?.name === 'AbortError') { addToast('已取消导出', 'info'); return; }
           // 只报导出档位，错误文案是动态串不能进属性
           trackEvent('导出备份失败', { mode });
           addToast(e.message, 'error');
@@ -1381,19 +1724,59 @@ const Settings: React.FC = () => {
 
   // 本地导入和云端恢复共用。备份里带着 Worker 后端连接时问一句：程序分不清这份文件是自己的
   // 还是别人的（换新设备时用户 id 本来就对不上），只有拿着文件的人知道，所以把话问出去。
-  const confirmBackendRestore = (workerUrl: string) => window.confirm(
-      `这份备份里带着一个主动消息 2.0 的后端连接：\n\n${workerUrl}\n\n`
-      + '如果这是你自己导出的备份，点「确定」连上它。\n\n'
-      + '如果是别人给你的，点「取消」——连上去的话，你的 API 密钥和聊天记录会被写进对方那台服务器。\n\n'
-      + '（不连也不影响其它数据导入，之后可以在设置里手动填。）',
-  );
+  const confirmBackendRestore = (workerUrl: string) => requestConfirm({
+      title: '连上备份里的主动消息后端？',
+      message: (
+          <div className="space-y-2">
+              <p>这份备份里带着一个主动消息 2.0 的后端连接：</p>
+              <p className="font-mono text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 break-all text-slate-700">{workerUrl}</p>
+              <p>如果这是你自己导出的备份，点「连上后端」。</p>
+              <p>如果是别人给你的，点「不连，仅导数据」——连上去的话，你的 API 密钥和聊天记录会被写进对方那台服务器。</p>
+              <p className="text-xs text-slate-400">（不连也不影响其它数据导入，之后可以在设置里手动填。）</p>
+          </div>
+      ),
+      confirmText: '连上后端',
+      cancelText: '不连，仅导数据',
+      variant: 'warning',
+  });
 
-  const handleImport = (e: React.ChangeEvent<HTMLInputElement>, asNewUsers = false) => {
+  const confirmCanaryRestore = () => requestConfirm({
+      title: '恢复来自 canary 的备份？',
+      message: (
+          <div className="space-y-2">
+              <p>这份备份导出自 <b>canary 测试通道</b>，而当前正在运行正式版。</p>
+              <p>如果备份里包含尚未合并进正式版的新功能字段，恢复后这些新字段可能暂时不显示或被忽略；确认不兼容的实验改动会在写入前自动拦截。</p>
+              <p className="text-xs text-slate-400">确定继续在正式版恢复这份备份吗？</p>
+          </div>
+      ),
+      confirmText: '继续恢复',
+      cancelText: '取消',
+      variant: 'warning',
+  });
+
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>, asNewUsers = false) => {
       const file = e.target.files?.[0];
+      if (importInputRef.current) importInputRef.current.value = '';
+      if (independentImportInputRef.current) independentImportInputRef.current.value = '';
       if (!file) return;
 
+      if (!asNewUsers) {
+          const ok = await requestConfirm({
+              title: '用备份文件覆盖当前数据？',
+              message: `将导入「${file.name}」并覆盖当前用户空间数据（主动消息 2.0 救援文件会自动迁入独立用户；如需保留现有数据，请取消并改用「从其他网址 / App 迁入独立用户」）。`,
+              confirmText: '确认覆盖',
+              variant: 'danger',
+          });
+          if (!ok) return;
+      }
+
       // Pass the File object directly to importSystem
-      importSystem(file, { asNewUsers, confirmBackendRestore }).catch(err => {
+      try {
+          backupClockStart.current = performance.now();
+          try { await importSystem(file, { asNewUsers, confirmBackendRestore, confirmCanaryRestore }); }
+          finally { backupClockStart.current = 0; }
+      } catch (err: any) {
+          if (isBackupImportCancelled(err)) return;
           console.error(err);
           // 只上报归类后的固定枚举：报错原文（可能含文件路径/内容片段）只留在 console
           const rawMessage = String(err?.message || '');
@@ -1406,17 +1789,15 @@ const Settings: React.FC = () => {
                   : /JSON 格式错误/.test(rawMessage) ? 'json_syntax'
                   : 'other',
           });
-          const details = err?.stack || err?.message || String(err || '未知错误');
+          const details = errorDetails(err);
           showError('导入失败', details);
           addToast('导入失败，错误信息已展开', 'error');
-      });
-      
-      if (importInputRef.current) importInputRef.current.value = '';
-      if (independentImportInputRef.current) independentImportInputRef.current.value = '';
+      }
   };
 
   const deliverStandaloneBackup = async (blob: Blob, fileName: string, shareTitle: string) => {
       setExportMissingAssets([]);
+      backupRecordPendingRef.current = false; // 模型备份不算系统备份
       if (!Capacitor.isNativePlatform()) {
           if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
           const url = URL.createObjectURL(blob);
@@ -1438,7 +1819,7 @@ const Settings: React.FC = () => {
           await deliverStandaloneBackup(blob, fileName, 'Sully 模型备份');
           addToast(`模型备份已生成（${formatBackupBytes(blob.size)}）`, 'success');
       } catch (error: any) {
-          const details = error?.stack || error?.message || String(error || '未知错误');
+          const details = errorDetails(error);
           showError('模型备份导出失败', details);
           addToast(error?.message || '模型备份导出失败', 'error');
       } finally {
@@ -1479,7 +1860,7 @@ const Settings: React.FC = () => {
               skipped > 0 ? 'info' : 'success',
           );
       } catch (error: any) {
-          const details = error?.stack || error?.message || String(error || '未知错误');
+          const details = errorDetails(error);
           showError('模型备份导入失败', details);
           addToast(restored > 0 ? `已恢复 ${restored} 个模型后中断` : '模型备份导入失败', 'error');
       } finally {
@@ -1505,9 +1886,9 @@ const Settings: React.FC = () => {
               trackEvent('测试 WebDAV 连接', {
                   result: '失败',
                   failure_kind:
-                      /认证失败/.test(m) ? 'auth_401'
-                      : /无法创建/.test(m) ? 'dir_missing_uncreatable'
-                      : /服务器返回/.test(m) ? 'http_status'
+                      /认证失败|权限不足/.test(m) ? 'auth_401'
+                      : /无法(?:自动)?创建/.test(m) ? 'dir_missing_uncreatable'
+                      : /服务器返回|网关异常|HTTP \d{3}/.test(m) ? 'http_status'
                       : 'network_error',
               });
           }
@@ -1617,16 +1998,24 @@ const Settings: React.FC = () => {
           addToast(file.statusMessage || '这个备份上传未完成，暂时不能恢复', 'error');
           return;
       }
+      const ok = await requestConfirm({
+          title: '用云端备份覆盖当前数据？',
+          message: `将下载并导入「${file.name}」，覆盖当前用户空间的聊天、角色与设置数据，完成后页面会自动刷新。`,
+          confirmText: '确认恢复',
+          variant: 'danger',
+      });
+      if (!ok) return;
       setShowCloudRestoreModal(false);
       try {
-          await cloudRestoreFromWebDAV(file, { confirmBackendRestore });
+          await cloudRestoreFromWebDAV(file, { confirmBackendRestore, confirmCanaryRestore });
       } catch (err: any) {
+          if (isBackupImportCancelled(err)) return;
           // 只区分「下载阶段」还是「导入阶段」，报错原文只进 showError / console
           trackEvent('从云端恢复失败', {
               provider: cloudBackupConfig.provider === 'github' ? 'github' : 'webdav',
               stage: /^恢复失败/.test(String(err?.message || '')) ? 'import' : 'download',
           });
-          const details = err?.stack || err?.message || String(err || '未知错误');
+          const details = errorDetails(err);
           showError('云端恢复失败', details);
       }
   };
@@ -1639,6 +2028,28 @@ const Settings: React.FC = () => {
           setGhTestResult('✗ 请先粘贴 Token');
           return;
       }
+      // 网页里直连 GitHub 传不了附件（GitHub 的附件服务器不回应网页的跨域请求，见 docs/backup-pipeline.md
+      // 「平台事实」），令牌测试却能通过。所以连接前先把中转问清楚：中转要用户点头才开，不点头就不连，连上也用不了。
+      if (!ghUseProxy && !Capacitor.isNativePlatform()) {
+          setGhRelayAsk(true);
+          return;
+      }
+      await connectGithub(ghUseProxy);
+  };
+
+  const acceptGithubRelay = () => {
+      setGhRelayAsk(false);
+      handleGithubProxyToggle(true);
+      void connectGithub(true);
+  };
+
+  const declineGithubRelay = () => {
+      setGhRelayAsk(false);
+      trackEvent('测试并连接 GitHub', { result: '失败', failure_stage: 'relay_declined' });
+      setGhTestResult('✗ 没有开启中转，网页里的 GitHub 备份无法运行，保持关闭');
+  };
+
+  const connectGithub = async (useProxy: boolean) => {
       setGhTesting(true);
       setGhTestResult('');
       try {
@@ -1647,8 +2058,8 @@ const Settings: React.FC = () => {
               ...cloudBackupConfig,
               githubToken: ghToken.trim(),
               githubRepo: ghRepo.trim() || 'sully-backup',
-              githubUseProxy: ghUseProxy,
-              githubProxyConsentVersion: ghUseProxy ? 1 : undefined,
+              githubUseProxy: useProxy,
+              githubProxyConsentVersion: useProxy ? 1 : undefined,
           });
           setGhTestResult(result.ok ? `✓ ${result.message}` : `✗ ${result.message}`);
           // 失败时只报卡在哪一步：token 校验没过 → 没有 login，仓库准备没过 → 有 login
@@ -1662,8 +2073,8 @@ const Settings: React.FC = () => {
                   githubToken: ghToken.trim(),
                   githubOwner: result.login,
                   githubRepo: ghRepo.trim() || 'sully-backup',
-                  githubUseProxy: ghUseProxy,
-                  githubProxyConsentVersion: ghUseProxy ? 1 : undefined,
+                  githubUseProxy: useProxy,
+                  githubProxyConsentVersion: useProxy ? 1 : undefined,
               });
           }
       } catch (e: any) {
@@ -1683,7 +2094,9 @@ const Settings: React.FC = () => {
       });
       trackEvent('切换 GitHub 备份线路', { route: enabled ? 'cloudflare_worker' : 'direct' });
       addToast(
-          enabled ? '已改用应用内 Cloudflare 中转，下次备份立即生效' : '已改为直连 GitHub 附件域名',
+          enabled ? '已改用应用内 Cloudflare 中转，下次备份立即生效'
+              : Capacitor.isNativePlatform() ? '已改为直连 GitHub 附件域名'
+              : '已关闭中转。网页里 GitHub 备份将无法运行，重新勾选即可恢复',
           'info',
       );
   };
@@ -1778,6 +2191,8 @@ const Settings: React.FC = () => {
           feishuAppSecret: rtFeishuAppSecret,
           feishuBaseId: rtFeishuBaseId,
           feishuTableId: rtFeishuTableId,
+          // iOS 包不带小红书：不写这两项，导入的小红书配置原样留在存储里（docs/ios-package.md）。
+          ...(packageHas('xiaohongshu') ? {
           xhsEnabled: rtXhsEnabled,
           xhsMcpConfig: {
               enabled: rtXhsMcpEnabled,
@@ -1789,6 +2204,7 @@ const Settings: React.FC = () => {
               loggedInUserId: rtXhsUserId || undefined,
               userXsecToken: realtimeConfig.xhsMcpConfig?.userXsecToken,
           }
+          } : {}),
       };
       updateRealtimeConfig(updates);
       RealtimeContextManager.clearCache();
@@ -1797,6 +2213,7 @@ const Settings: React.FC = () => {
       syncAmsgToolConfigAndPrompts(nextRealtimeConfig, { characters, userProfile, groups });
       addToast('实时感知配置已保存', 'success');
       setShowRealtimeModal(false);
+      if (entry === 'location') floating?.close();
   };
 
   // 测试Notion连接
@@ -1894,17 +2311,19 @@ const Settings: React.FC = () => {
       }
   };
 
-  // 麦当劳 MCP: 改 token / 启用态都即时落 localStorage; "测试连接"调 initialize+tools/list
+  // 麦当劳 MCP: 改 token / 启用态即时落 localStorage 并同步主动消息 2.0 云端工具配置
   const handleMcdTokenChange = (v: string) => {
       setMcdTokenState(v);
       saveMcdToken(v);
       resetMcdSession();
       setMcdTestStatus('');
+      scheduleMcpToolConfigSync(() => syncAmsgToolConfig(realtimeConfig));
   };
   const handleMcdEnabledChange = (v: boolean) => {
       setMcdEnabledState(v);
       saveMcdEnabled(v);
       if (!v) resetMcdSession();
+      syncAmsgToolConfig(realtimeConfig);
   };
   const testMcdApi = async () => {
       if (!mcdToken.trim()) { setMcdTestStatus('请先填写 MCP Token'); return; }
@@ -1934,11 +2353,13 @@ const Settings: React.FC = () => {
       saveLuckinToken(v);
       resetLuckinSession();
       setLuckinTestStatus('');
+      scheduleMcpToolConfigSync(() => syncAmsgToolConfig(realtimeConfig));
   };
   const handleLuckinEnabledChange = (v: boolean) => {
       setLuckinEnabledState(v);
       saveLuckinEnabled(v);
       if (!v) resetLuckinSession();
+      syncAmsgToolConfig(realtimeConfig);
   };
   const testLuckinApi = async () => {
       if (!luckinToken.trim()) { setLuckinTestStatus('请先填写 MCP Token'); return; }
@@ -1963,12 +2384,20 @@ const Settings: React.FC = () => {
   };
 
   return (
-    <div className="h-full w-full bg-[#f3f4f8] flex flex-col font-light relative isolate">
+    <div className="sully-system-ui h-full w-full bg-[#f3f4f8] flex flex-col font-light relative isolate">
 
       {/* GLOBAL PROGRESS OVERLAY */}
       {sysOperation.status === 'processing' && (
           <div className="absolute inset-0 z-50 bg-black/60 flex items-center justify-center animate-fade-in">
-              <div className="bg-white p-6 rounded-3xl shadow-2xl flex flex-col items-center gap-4 w-64">
+              {backupClockStart.current > 0 ? <BackupProgressDialog
+                  startedAt={backupClockStart.current} message={sysOperation.message} progress={sysOperation.progress}
+                  onCancel={exportController ? () => {
+                      trackEvent('取消正在打包的本地备份');
+                      exportController.abort();
+                      setExportController(null);
+                      addToast('正在停止导出…', 'info');
+                  } : undefined}
+              /> : <div className="relative bg-white px-6 pt-10 pb-6 rounded-3xl shadow-2xl flex flex-col items-center gap-4 w-64">
                   <div className="w-12 h-12 border-4 border-slate-200 border-t-primary rounded-full animate-spin"></div>
                   <div className="text-sm font-bold text-slate-700 text-center leading-relaxed whitespace-pre-wrap break-words max-w-full">{sysOperation.message}</div>
                   {sysOperation.progress > 0 && (
@@ -1976,12 +2405,14 @@ const Settings: React.FC = () => {
                           <div className="h-full bg-primary transition-all duration-300" style={{ width: `${sysOperation.progress}%` }}></div>
                       </div>
                   )}
-              </div>
+                  {/* 手机系统会挂起离开太久的页面并中止写库，恢复和导出都会因此失败 */}
+                  <div className="text-[10px] text-slate-400 text-center leading-relaxed">请停在这个页面，离开太久会被系统中断</div>
+              </div>}
           </div>
       )}
 
       {/* Header */}
-      <div className="bg-[#fffefe] border-b border-slate-200 shrink-0 z-10 sticky top-0" style={{ paddingTop: 'var(--safe-top)' }}>
+      {!floating && <div className="bg-[#fffefe] border-b border-slate-200 shrink-0 z-10 sticky top-0" style={{ paddingTop: 'var(--safe-top)' }} {...(showSupport || amsgPage || showRealtimeModal ? { inert: '' } : {})} aria-hidden={Boolean(showSupport || amsgPage || showRealtimeModal) || undefined}>
         <div className="flex items-center px-4 py-3">
         <div className="flex items-center gap-2 w-full">
             <button onClick={closeApp} className="p-2 -ml-2 rounded-full hover:bg-black/5 active:scale-90 transition-transform">
@@ -1992,13 +2423,13 @@ const Settings: React.FC = () => {
             <h1 className="text-xl font-medium text-slate-700 tracking-wide">系统设置</h1>
         </div>
         </div>
-      </div>
+      </div>}
 
-      <div className="flex-1 overflow-y-auto p-5 space-y-6 no-scrollbar pb-20">
+      <div className={floating ? 'flex-1 overflow-y-auto overscroll-contain p-2' : 'flex-1 overflow-y-auto p-5 space-y-6 no-scrollbar pb-20'} {...(showSupport || amsgPage || showRealtimeModal ? { inert: '' } : {})} aria-hidden={Boolean(showSupport || amsgPage || showRealtimeModal) || undefined}>
 
-        <NavigationBallSettings characters={characters} loadWorlds={() => DB.getWorlds()} />
+        {!floating && <NavigationBallSettings characters={characters} loadWorlds={() => DB.getWorlds()} />}
         {/* 外观救急入口统一放在设置顶部，无需进入已被错误 CSS 遮住的聊天或日记。 */}
-        <SettingsSection
+        {(!entry || section === 'appearance') && <SettingsSection
             title="外观急救"
             badge={hasJournalAppearanceOverride
                 ? <span className="text-[9px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-full font-bold shrink-0">日记美化已启用</span>
@@ -2023,7 +2454,7 @@ const Settings: React.FC = () => {
             <div className="mt-4 border-t border-slate-100 pt-4">
                 <p className="text-xs text-slate-500 leading-relaxed">聊天白框 CSS 导致界面异常、无法进入角色设置时，还原全局及全部角色的白框美化，其他聊天外观设置不受影响。</p>
                 <button type="button"
-                    onClick={() => { if (window.confirm('确定还原全部聊天白框美化？将清空「全局」以及「每个角色」的自定义 CSS（其它聊天外观设置不受影响）。')) resetAllChromeCss(); }}
+                    onClick={() => void resetAllChromeCss()}
                     className="mt-3 w-full rounded-xl bg-amber-600 px-4 py-3 text-xs font-bold text-white shadow-sm transition active:scale-[.98]">
                     一键还原全部聊天白框美化（救援）
                 </button>
@@ -2056,20 +2487,23 @@ const Settings: React.FC = () => {
                 )}
             </div>
 
-        </SettingsSection>
+        </SettingsSection>}
         
         {/* 数据备份区域 */}
-        <SettingsSection
-            title="备份与恢复 (ZIP)"
+        {(!entry || section === 'backup') && <SettingsSection
+            // 名字保持「备份与恢复」：提醒弹窗、文档和救援页（Worker 内）都写着「设置 → 备份与恢复」
+            title="备份与恢复"
+            onFocusRequest={() => setBackupTab('local')}
             icon={
                 <div className="p-2 bg-blue-100 rounded-xl text-blue-600">
                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" /></svg>
                 </div>
             }
         >
-            {listUserSpaces().length > 1 && <fieldset className="mb-4 p-3 bg-white border border-slate-200 rounded-xl"><legend className="text-xs font-bold">先选择导出范围</legend><div className="flex gap-4 text-sm">{(['current', 'all'] as const).map(scope => <label key={scope} className="flex gap-2 items-center"><input type="radio" name="user-export-scope" checked={exportUserScope === scope} onChange={() => setExportUserScope(scope)} />{scope === 'current' ? '当前用户' : '所有用户'}</label>)}</div><p className="text-xs text-slate-400 mt-2">再选择下面的导出样式。共享素材只打包一次。</p></fieldset>}
-            <StorageUsagePanel />
-            <WebCacheControl />
+            <SettingsTabs prefix="settings-backup" label="备份方式" selected={backupTab} onSelect={setBackupTab}
+                tabs={[{ id: 'local', label: '本地文件' }, { id: 'cloud', label: '云端' }]}>
+            {backupTab === 'local' ? <>
+            {listUserSpaces().length > 1 && <fieldset className="mb-4 p-3 bg-white border border-slate-200 rounded-xl"><legend className="text-xs font-bold">先选择导出范围</legend><div className="flex gap-4 text-sm">{(['current', 'all'] as const).map(scope => <label key={scope} className="flex gap-2 items-center"><input type="radio" name={floating ? "floating-user-export-scope" : "user-export-scope"} checked={exportUserScope === scope} onChange={() => setExportUserScope(scope)} />{scope === 'current' ? '当前用户' : '所有用户'}</label>)}</div><p className="text-xs text-slate-400 mt-2">再选择下面的导出样式。共享素材只打包一次。</p></fieldset>}
             <BackupMissingAssetsNotice items={exportMissingAssets} />
 
             <label className="mb-3 flex items-start gap-2 rounded-xl border border-slate-200 bg-white p-3 cursor-pointer">
@@ -2080,15 +2514,16 @@ const Settings: React.FC = () => {
                     className="mt-0.5 shrink-0"
                 />
                 <span className="text-[11px] leading-relaxed text-slate-600">
-                    <span className="font-bold">包含主动消息 2.0 的后端连接</span>
+                    <span className="font-bold">导出文件包含主动消息 2.0 的后端连接</span>
                     <span className="block text-slate-400">
-                        换设备恢复时勾上，导出和云端备份都会带上 Worker 地址和密钥。
+                        导出文件用于自己换机时勾上，会带上后台地址、密钥和原用户身份。云端备份会自动包含这些信息。
                         <span className="font-bold text-rose-500">勾着导出的备份不要分享给别人</span>
                         ——拿到文件的人能连上你那台 Worker，也能解开里面的聊天记录。
                     </span>
                 </span>
             </label>
 
+            <p className="mb-3 text-[11px] leading-relaxed text-slate-400">文字与完整备份也包含真实定位设置（地图 Key、隐藏地点、可见角色），以及字幕设置和已导入字体，请仅自己保管。设备实时位置不会导出。</p>
             <div className="mb-3">
                 <button onClick={() => handleExport('full')} className="w-full py-4 bg-gradient-to-r from-violet-500 to-purple-600 border border-violet-300 rounded-xl text-xs font-bold text-white shadow-sm active:scale-95 transition-all flex flex-col items-center gap-2 relative overflow-hidden mb-3">
                     <div className="absolute top-0 right-0 px-1.5 py-0.5 bg-white/20 text-[9px] text-white rounded-bl-lg font-bold">完整</div>
@@ -2111,10 +2546,10 @@ const Settings: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 gap-3 mb-4">
-                 <div onClick={() => importInputRef.current?.click()} className="py-4 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-sm active:scale-95 transition-all flex flex-col items-center gap-2 cursor-pointer hover:bg-emerald-50 hover:border-emerald-200">
+                 <button type="button" data-amsg-backup-restore onClick={() => importInputRef.current?.click()} className="py-4 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-sm active:scale-95 transition-all flex flex-col items-center gap-2 cursor-pointer hover:bg-emerald-50 hover:border-emerald-200">
                     <div className="p-2 bg-emerald-100 rounded-full text-emerald-600"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" /></svg></div>
                     <span>导入备份 (.zip / .json)</span>
-                </div>
+                </button>
                 <input type="file" ref={importInputRef} className="hidden" accept=".json,.zip" onChange={handleImport} />
                 <button onClick={() => independentImportInputRef.current?.click()} className="py-4 px-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-bold text-emerald-800 active:scale-95 transition-all">
                     从其他网址 / App 迁入独立用户
@@ -2128,8 +2563,8 @@ const Settings: React.FC = () => {
                 • <b>纯文字备份</b>: 包含所有聊天记录、角色设定、剧情数据。所有图片会被移除（减小体积）。<br/>
                 • <b>媒体与美化素材</b>: 导出相册、表情包、聊天图片、头像、主题气泡、壁纸、图标等图片资源和外观配置。<br/>
                 • <b>活动与哔哔</b>: 万圣节收集、装扮选择、恐龙箱庭、哔哔正文与设置、家园串门和秘密记录随纯文字/整合备份保存；哔哔上传配图随媒体/整合备份保存，补导媒体不覆盖正文或活动进度。<br/>
-                • <b>装扮与搭配</b>: 整合/媒体备份包含桌面主题、聊天装扮、搭配收藏、旧气泡及实际素材，并保留来源权限、角色搭配和投稿更新绑定。纯文字备份不能完整恢复美化。<br/>
-                • <b>作者搬家</b>: 整合备份还包含 Repo 状态、美化偏好和引导记录；已在作者页开启“记住作者身份”时，也携带作者码与密码。导入后恢复这些数据，不会自动登录或投稿。<br/>
+                • <b>装扮与搭配</b>: 整合/媒体备份包含桌面主题、聊天装扮、搭配收藏、旧气泡及实际素材，并保留来源权限{IS_IOS_PACKAGE ? '和角色搭配' : '、角色搭配和投稿更新绑定'}。纯文字备份不能完整恢复美化。<br/>
+                {!IS_IOS_PACKAGE && <>• <b>作者搬家</b>: 整合备份还包含 Repo 状态、美化偏好和引导记录；已在作者页开启“记住作者身份”时，也携带作者码与密码。导入后恢复这些数据，不会自动登录或投稿。<br/></>}
                 • <b>语音范围</b>: 整合/媒体备份仅包含已收藏语音，以及 Live2D 开机、触摸预设实际引用的语音；未收藏的聊天、通话等临时语音不会导出。<br/>
                 • 兼容旧版 JSON 备份文件的导入。
             </p>
@@ -2218,58 +2653,7 @@ const Settings: React.FC = () => {
                     </p>
                 )}
             </div>
-            {/* 备份提醒频率：糯米机数据只在本机，隔 N 天没导出会弹一次提醒 */}
-            <div className="mb-4 p-3.5 bg-gradient-to-br from-rose-50 to-orange-50 border border-rose-100 rounded-xl">
-                <div className="flex items-center justify-between mb-1">
-                    <span className="text-xs font-bold text-slate-600">备份提醒频率</span>
-                    <span className="text-xs font-bold text-rose-500">每 {backupReminderDays} 天</span>
-                </div>
-                <input
-                    type="range"
-                    min={BACKUP_REMINDER_MIN_DAYS}
-                    max={BACKUP_REMINDER_MAX_DAYS}
-                    step={1}
-                    value={backupReminderDays}
-                    onChange={e => {
-                        const v = parseInt(e.target.value, 10);
-                        setBackupReminderDays(v);
-                        setBackupReminderIntervalDays(v);
-                    }}
-                    className="w-full h-2 bg-rose-100 rounded-full appearance-none accent-rose-500"
-                />
-                <div className="flex justify-between text-[9px] text-slate-400 mt-1 px-0.5">
-                    <span>{BACKUP_REMINDER_MIN_DAYS} 天</span>
-                    <span>{BACKUP_REMINDER_MAX_DAYS} 天</span>
-                </div>
-                <p className="text-[10px] text-slate-400 mt-2 leading-relaxed">
-                    超过这个天数没有导出，就会弹窗提醒一次。
-                    {backupDaysAgo == null
-                        ? ' 你还没有导出过备份，记得留一份哦。'
-                        : ` 上次备份是在 ${backupDaysAgo} 天前。`}
-                </p>
-            </div>
-
-            <button onClick={handleCleanupResidue} disabled={isCleaningResidue} className="w-full py-3 mb-2 bg-amber-50 border border-amber-100 text-amber-600 rounded-xl text-xs font-bold flex items-center justify-center gap-2 active:scale-95 transition-all disabled:opacity-50">
-                {isCleaningResidue ? '正在扫描…' : '一键清理表情包残留'}
-            </button>
-            <p className="text-[10px] text-slate-400 px-1 mb-4 leading-relaxed">
-                清理已删除角色遗留的「幽灵表情包」：专属分类的角色没了之后，单聊表情面板看不到它、群聊面板却还冒出来。先扫描列出结果，确认后才会删除。
-            </p>
-
-            <button onClick={() => setShowResetConfirm(true)} className="w-full py-3 bg-red-50 border border-red-100 text-red-500 rounded-xl text-xs font-bold flex items-center justify-center gap-2">
-                格式化系统 (出厂设置)
-            </button>
-        </SettingsSection>
-
-        {/* 云端备份区域 */}
-        <SettingsSection
-            title="云端备份"
-            icon={
-                <div className="p-2 bg-sky-100 rounded-xl text-sky-600">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M2.25 15a4.5 4.5 0 004.5 4.5H18a3.75 3.75 0 001.332-7.257 3 3 0 00-3.758-3.848 5.25 5.25 0 00-10.233 2.33A4.502 4.502 0 002.25 15z" /></svg>
-                </div>
-            }
-        >
+            </> : <>
             {!cloudBackupConfig.enabled ? (
                 <div className="space-y-3 py-2">
                     <p className="text-[11px] text-slate-400 leading-relaxed text-center">
@@ -2361,6 +2745,9 @@ const Settings: React.FC = () => {
                         </p>
                     )}
 
+                    <p className="text-[11px] leading-relaxed text-slate-500" data-cloud-backup-amsg-note>
+                        个人云备份会包含主动消息 2.0 的后台连接、全局开关和角色设置，以及真实定位设置，无需额外勾选。恢复后，新设备的通知和定位权限仍需授权；备份请仅自己保管。
+                    </p>
                     <div className="grid grid-cols-2 gap-2">
                         <button
                             onClick={() => handleCloudBackup('text_only')}
@@ -2390,14 +2777,61 @@ const Settings: React.FC = () => {
                 </div>
             )}
 
-            <p className="text-[10px] text-slate-400 px-1 mt-3 leading-relaxed">
+            <p className="text-[10px] text-slate-400 px-1 mt-3 mb-4 leading-relaxed">
                 备份始终存放在你自己的 WebDAV 或 GitHub 账号中，项目不建立用户备份数据库。
-                网页 WebDAV 因跨域限制需要中转；GitHub 默认直连，网络受限时可自行开启中转。
+                网页里 WebDAV 和 GitHub 都因跨域限制需要中转；GitHub 的中转在连接时征求你的同意后才开启。
             </p>
-        </SettingsSection>
+            </>}
+            </SettingsTabs>
+            {/* 以下本地、云端共用：存储占用、网页缓存、提醒与维护 */}
+            <StorageUsagePanel />
+            <WebCacheControl />
+            {/* 备份提醒频率：糯米机数据只在本机，隔 N 天没导出会弹一次提醒 */}
+            <div className="mb-4 p-3.5 bg-gradient-to-br from-rose-50 to-orange-50 border border-rose-100 rounded-xl">
+                <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-bold text-slate-600">备份提醒频率</span>
+                    <span className="text-xs font-bold text-rose-500">每 {backupReminderDays} 天</span>
+                </div>
+                <input
+                    type="range"
+                    min={BACKUP_REMINDER_MIN_DAYS}
+                    max={BACKUP_REMINDER_MAX_DAYS}
+                    step={1}
+                    value={backupReminderDays}
+                    onChange={e => {
+                        const v = parseInt(e.target.value, 10);
+                        setBackupReminderDays(v);
+                        setBackupReminderIntervalDays(v);
+                    }}
+                    className="w-full h-2 bg-rose-100 rounded-full appearance-none accent-rose-500"
+                />
+                <div className="flex justify-between text-[9px] text-slate-400 mt-1 px-0.5">
+                    <span>{BACKUP_REMINDER_MIN_DAYS} 天</span>
+                    <span>{BACKUP_REMINDER_MAX_DAYS} 天</span>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-2 leading-relaxed">
+                    超过这个天数没有导出，就会弹窗提醒一次。
+                    {backupDaysAgo == null
+                        ? ' 你还没有导出过备份，记得留一份哦。'
+                        : ` 上次备份是在 ${backupDaysAgo} 天前。`}
+                </p>
+            </div>
+
+            <button onClick={handleCleanupResidue} disabled={isCleaningResidue} className="w-full py-3 mb-2 bg-amber-50 border border-amber-100 text-amber-600 rounded-xl text-xs font-bold flex items-center justify-center gap-2 active:scale-95 transition-all disabled:opacity-50">
+                {isCleaningResidue ? '正在扫描…' : '一键清理表情包残留'}
+            </button>
+            <p className="text-[10px] text-slate-400 px-1 mb-4 leading-relaxed">
+                清理已删除角色遗留的「幽灵表情包」：专属分类的角色没了之后，单聊表情面板看不到它、群聊面板却还冒出来。先扫描列出结果，确认后才会删除。
+            </p>
+
+            <button onClick={() => setShowResetConfirm(true)} className="w-full py-3 bg-red-50 border border-red-100 text-red-500 rounded-xl text-xs font-bold flex items-center justify-center gap-2">
+                格式化系统 (出厂设置)
+            </button>
+        </SettingsSection>}
+
 
         {/* AI 连接设置区域 */}
-        <SettingsSection
+        {(!entry || section === 'api') && <SettingsSection
             title="API 配置"
             sectionProps={{ 'data-guide': 'api' }}
             icon={
@@ -2407,322 +2841,116 @@ const Settings: React.FC = () => {
                     </svg>
                 </div>
             }
-            actions={
-                <button onClick={() => { setNewPresetName(''); setShowPresetModal(true); }} className="text-[10px] bg-slate-100 text-slate-600 px-3 py-1.5 rounded-full font-bold shadow-sm active:scale-95 transition-transform">
-                    新建预设
-                </button>
-            }
+            onFocusRequest={() => setApiTab('chat')}
         >
-            {/* Presets List */}
-            {apiPresets.length > 0 && (
-                <div className="mb-4">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block pl-1">我的预设 (Presets)</label>
-                    <ApiPresetGroups presets={apiPresets}>{preset => (
-                            <div key={preset.id} className={`flex items-center rounded-lg pl-3 pr-1 py-1 shadow-sm border transition-colors ${
-                                activePresetId === preset.id
-                                    ? 'bg-primary/5 border-primary/30'
-                                    : 'bg-white border-slate-200'
-                            }`}>
-                                <button type="button" onClick={() => applyPreset(preset)}
-                                    title={`切换到 ${preset.name}`}
-                                    className={`text-xs font-medium cursor-pointer mr-1.5 transition-colors ${
-                                        activePresetId === preset.id ? 'text-primary' : 'text-slate-600 hover:text-primary'
-                                    }`}>
-                                    {preset.name}
-                                    {activePresetId === preset.id && <span className="ml-1 text-[9px] font-bold">· 使用中</span>}
-                                </button>
-                                <button
-                                    type="button"
-                                    aria-label={`编辑预设 ${preset.name}`}
-                                    title="编辑这条预设"
-                                    onClick={(event) => { event.stopPropagation(); openEditPreset(preset); }}
-                                    className="p-1 rounded-full text-slate-300 hover:bg-primary/10 hover:text-primary transition-colors">
-                                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3 h-3"><path d="M13.586 3.586a2 2 0 1 1 2.828 2.828l-.793.793-2.828-2.828.793-.793ZM11.379 5.793 3 14.172V17h2.828l8.38-8.379-2.83-2.828Z" /></svg>
-                                </button>
-                                <button
-                                    type="button"
-                                    aria-label={`长按或双击删除预设 ${preset.name}`}
-                                    title="长按或双击删除"
-                                    onPointerDown={(event) => { event.stopPropagation(); beginPresetDeleteHold(preset.id, preset.name); }}
-                                    onPointerUp={cancelPresetDeleteHold}
-                                    onPointerCancel={cancelPresetDeleteHold}
-                                    onPointerLeave={cancelPresetDeleteHold}
-                                    onDoubleClick={(event) => { event.stopPropagation(); deleteApiPreset(preset.id, preset.name); }}
-                                    onContextMenu={(event) => event.preventDefault()}
-                                    className={`p-1 rounded-full transition-colors select-none touch-none ${
-                                        holdingDeletePresetId === preset.id
-                                            ? 'bg-red-100 text-red-500 scale-110'
-                                            : 'text-slate-300 hover:bg-red-50 hover:text-red-400'
-                                    }`}>
-                                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3 h-3"><path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" /></svg>
-                                </button>
-                            </div>
-                        )}</ApiPresetGroups>
-                    <p className="text-[9px] text-slate-300 mt-1.5 pl-1">点名称直接切换并生效；铅笔改这条预设的内容；长按或双击 × 才会删除。</p>
-                </div>
-            )}
-
-            <div className="space-y-4">
-                <DialogueApiFields
-                    value={{ baseUrl: localUrl, apiKey: localKey, model: localModel, stream: localStream, temperature: localTemperature, maxTokens: localMaxTokens, apiType: localApiType }}
-                    onChange={patch => {
-                        if (patch.apiType !== undefined) setLocalApiType(patch.apiType);
-                        if (patch.baseUrl !== undefined) setLocalUrl(patch.baseUrl);
-                        if (patch.apiKey !== undefined) setLocalKey(patch.apiKey);
-                        if (patch.stream !== undefined) setLocalStream(patch.stream);
-                        if (patch.temperature !== undefined) setLocalTemperature(patch.temperature);
-                        if ('maxTokens' in patch) setLocalMaxTokens(patch.maxTokens ?? 8000);
-                    }}
-                    fetchModels={fetchModels} isLoadingModels={isLoadingModels} openModelPicker={openModelPicker}
+            <SettingsTabs prefix="settings-api" label="API 类型" selected={apiTab} onSelect={setApiTab}
+                tabs={[{ id: 'chat', label: '对话' }, { id: 'vision', label: isVisionApiReady(apiConfig.visionApi) ? '识图 · 已接入' : '识图 · 未接入' }, { id: 'logs', label: 'API 调用记录' }]}>
+            {apiTab === 'chat' ? (
+              <div className="api-connection-compact">
+                <ApiSlotEditor
+                  slotName="主对话"
+                  allowFollow={false}
+                  showCreatePresetHeaderButton
+                  source="设置页"
+                  value={pickDialogueApi(apiConfig)}
+                  onCommit={(next) => {
+                    if (!next) return;
+                    commitApiConfig({
+                      ...next,
+                      presetId: next.presetId,
+                      presetFp: next.presetFp,
+                    });
+                  }}
+                  helperText="选择预设立即生效；修改预设会同时更新所有使用它的位置。"
+                  meta={{ appId: 'settings', appName: '设置' }}
                 />
-                <p className="text-xs text-slate-500 leading-relaxed break-words">
-                    当前使用独立模型的角色为：{characters.filter(c => c.dialogueApi).map(c => c.name).join('、') || '暂无'}
+                <p className="text-xs text-slate-500 leading-relaxed break-words pl-1">
+                  当前使用独立模型的角色为：{characters.filter(c => c.dialogueApi).map(c => c.name).join('、') || '暂无'}
                 </p>
-
-                <button onClick={() => handleSaveApi()} className="w-full py-3 rounded-2xl font-bold text-white shadow-lg shadow-primary/20 bg-primary active:scale-95 transition-all mt-2">
-                    {statusMsg || '保存配置'}
-                </button>
-                {apiPresets.length > 0 && (
-                    <p className="text-[9px] text-slate-300 px-1 leading-relaxed">
-                        这里改的是当前生效的配置。它原本来自某条预设的话，保存后会问你要不要一起存回那条预设。
-                    </p>
-                )}
-
-                <button
-                    onClick={async () => {
-                        if (!localUrl.trim() || !localKey.trim() || !localModel.trim()) return;
-                        setTestingApi(true);
-                        setTestApiResult(null);
-                        try {
-                            const res = await fetchLlm(`${normalizeLlmBaseUrl(localUrl, localApiType)}/chat/completions`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localKey.trim()}` },
-                                body: JSON.stringify({
-                                    model: localModel.trim(),
-                                    messages: [{ role: 'user', content: 'Hi' }],
-                                    max_tokens: 5,
-                                    stream: localStream,
-                                }),
-                                __sullyMeta: { appId: 'settings', appName: '设置', purpose: '测试连接' },
-                            } as RequestInit);
-                            if (res.ok) {
-                                // 走 safeResponseJson —— 它能透明把 SSE 流响应拼成普通 chat/completion 结构
-                                const data = await safeResponseJson(res);
-                                const reply = extractContent(data);
-                                setTestApiResult(`✅ 连接成功 — 模型回复: "${reply.slice(0, 30)}"`);
-                            } else {
-                                const text = await res.text().catch(() => '');
-                                setTestApiResult(`❌ HTTP ${res.status}: ${text.slice(0, 100)}`);
-                            }
-                        } catch (err: any) {
-                            setTestApiResult(`❌ 连接失败: ${err.message}`);
-                        } finally {
-                            setTestingApi(false);
-                        }
-                    }}
-                    disabled={testingApi || !localUrl.trim() || !localKey.trim() || !localModel.trim()}
-                    className={`w-full py-2.5 rounded-2xl font-bold text-sm border mt-2 active:scale-95 transition-all ${
-                        testingApi || !localUrl.trim() || !localKey.trim() || !localModel.trim()
-                            ? 'border-slate-200 text-slate-400 bg-slate-50'
-                            : 'border-primary/30 text-primary bg-primary/5 hover:bg-primary/10'
-                    }`}
-                >
-                    {testingApi ? '测试中...' : '🧪 测试连接'}
-                </button>
-
-                {testApiResult && (
-                    <div className={`mt-2 text-xs px-3 py-2 rounded-xl ${
-                        testApiResult.startsWith('✅') ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-600'
-                    }`}>
-                        {testApiResult}
-                    </div>
-                )}
-            </div>
-        </SettingsSection>
-
-        <ReplySuggestionsApiSettings config={apiConfig} onSave={updateApiConfig} />
-
-        {/* 独立识图 API：给不支持 image_url 的主模型补视觉能力；可手动从通用模型预设载入。 */}
-        <SettingsSection
-            title="识图 API"
-            badge={
-                <span className={`text-[9px] font-bold px-2 py-1 rounded-full ${
-                    apiConfig.visionApi?.enabled
-                        ? 'bg-violet-100 text-violet-600'
-                        : 'bg-slate-100 text-slate-400'
-                }`}>
-                    {apiConfig.visionApi?.enabled ? '已接入' : '未接入'}
-                </span>
-            }
-            icon={
-                <div className="p-2 bg-violet-100/60 rounded-xl text-violet-600">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12s3.75-6.75 9.75-6.75S21.75 12 21.75 12 18 18.75 12 18.75 2.25 12 2.25 12Z" />
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
-                    </svg>
-                </div>
-            }
-        >
-            <div className="space-y-4">
+              </div>
+            ) : apiTab === 'logs' ? <ApiCallLogModal embedded isOpen onClose={() => setApiTab('chat')} /> : (
+              <div className="api-connection-compact">
                 <div className="rounded-2xl border border-violet-100 bg-violet-50/60 p-3.5">
-                    <div className="flex items-center justify-between gap-3">
-                        <div>
-                            <div className="text-xs font-bold text-slate-600">接入独立识图 API</div>
-                            <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
-                                适合 DeepSeek 等不能直接看图的主模型。
-                            </p>
-                        </div>
-                        <button
-                            type="button"
-                            role="switch"
-                            aria-checked={localVisionEnabled}
-                            onClick={handleToggleVisionApi}
-                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${localVisionEnabled ? 'bg-violet-500' : 'bg-slate-200'}`}
-                        >
-                            <span className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${localVisionEnabled ? 'translate-x-5' : 'translate-x-0.5'}`} />
-                        </button>
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-bold text-slate-600">接入独立识图 API</div>
+                      <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
+                        适合 DeepSeek 等不能直接看图的主模型。
+                      </p>
                     </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={localVisionEnabled}
+                      onClick={handleToggleVisionApi}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${localVisionEnabled ? 'bg-violet-500' : 'bg-slate-200'}`}
+                    >
+                      <span className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${localVisionEnabled ? 'translate-x-5' : 'translate-x-0.5'}`} />
+                    </button>
+                  </div>
                 </div>
 
                 <p className="text-[10px] text-slate-400 leading-relaxed px-1">
-                    开启后，每张聊天图片只会先交给这里的视觉模型识别一次，并把结果写成
-                    <span className="font-semibold text-violet-600"> [图片：模型看到的内容] </span>
-                    再发给主 API；之后聊天和重 roll 都直接复用，不会重复识图扣费。关闭时完全沿用原来的图片发送逻辑。
+                  开启后，每张聊天图片只会先交给这里的视觉模型识别一次，并把结果写成
+                  <span className="font-semibold text-violet-600"> [图片：模型看到的内容] </span>
+                  再发给主 API；之后聊天和重 roll 都直接复用，不会重复识图扣费。关闭时完全沿用原来的图片发送逻辑。
                 </p>
 
-                <div className="rounded-2xl border border-violet-100 bg-white/70 p-3">
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                        <label className="text-[10px] font-bold text-violet-500 uppercase tracking-widest">从模型预设载入</label>
-                        <span className="text-[9px] text-slate-300">不会切换主 API</span>
-                    </div>
-                    {apiPresets.length > 0 ? (
-                        <div className="flex gap-2 flex-wrap">
-                            {apiPresets.map(preset => (
-                                <button
-                                    key={preset.id}
-                                    type="button"
-                                    onClick={() => loadVisionApiPreset(preset)}
-                                    className={`max-w-full px-3 py-1.5 rounded-lg border text-[11px] font-medium truncate transition-colors ${
-                                        selectedVisionPresetId === preset.id
-                                            ? 'bg-violet-100 border-violet-200 text-violet-700'
-                                            : 'bg-white border-slate-200 text-slate-500 hover:border-violet-200'
-                                    }`}
-                                    title={`${preset.name} · ${preset.config.model || '未配置模型'}`}
-                                >
-                                    {preset.name}
-                                </button>
-                            ))}
-                        </div>
-                    ) : (
-                        <p className="text-[10px] text-slate-400 leading-relaxed">还没有模型预设；可先在上方“API 配置”中保存预设，或直接手动填写。</p>
-                    )}
-                </div>
-
-                <div className={`space-y-3 transition-opacity ${localVisionEnabled ? 'opacity-100' : 'opacity-50'}`}>
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">URL</label>
-                        <input
-                            type="text"
-                            value={localVisionUrl}
-                            onChange={event => { setLocalVisionUrl(event.target.value); setSelectedVisionPresetId(null); setVisionTestResult(null); }}
-                            disabled={!localVisionEnabled}
-                            placeholder="https://.../v1"
-                            className="w-full bg-white/60 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all disabled:cursor-not-allowed"
-                        />
-                    </div>
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">Key</label>
-                        <input
-                            type="password"
-                            value={localVisionKey}
-                            onChange={event => { setLocalVisionKey(event.target.value); setSelectedVisionPresetId(null); setVisionTestResult(null); }}
-                            disabled={!localVisionEnabled}
-                            placeholder="sk-..."
-                            className="w-full bg-white/60 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all disabled:cursor-not-allowed"
-                        />
-                    </div>
-                    <div>
-                        <div className="flex justify-between items-center mb-1.5 pl-1">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Model</label>
-                            <button
-                                type="button"
-                                onClick={fetchVisionModels}
-                                disabled={!localVisionEnabled || isLoadingVisionModels}
-                                className="text-[10px] text-violet-600 font-bold disabled:text-slate-300"
-                            >
-                                {isLoadingVisionModels ? 'Fetching...' : '刷新模型列表'}
-                            </button>
-                        </div>
-                        <button
-                            type="button"
-                            onClick={() => setShowVisionModelModal(true)}
-                            disabled={!localVisionEnabled}
-                            title={localVisionModel || '选择或手动输入模型'}
-                            className="w-full bg-white/60 border border-slate-200/60 rounded-xl px-4 py-3 text-sm text-slate-700 flex justify-between items-center gap-2 active:bg-white transition-all shadow-sm disabled:cursor-not-allowed"
-                        >
-                            <span className="font-mono overflow-hidden whitespace-nowrap min-w-0 flex-1 text-left text-ellipsis">
-                                {localVisionModel || '选择或手动输入模型...'}
-                            </span>
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-slate-400 shrink-0"><path fillRule="evenodd" d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z" clipRule="evenodd" /></svg>
-                        </button>
-                    </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                    <button
-                        type="button"
-                        onClick={handleTestVisionApi}
-                        disabled={testingVisionApi || !localVisionEnabled || !localVisionUrl.trim() || !localVisionKey.trim() || !localVisionModel.trim()}
-                        className="py-3 rounded-2xl font-bold text-violet-600 border border-violet-200 bg-violet-50 active:scale-95 transition-all disabled:opacity-40"
-                    >
-                        {testingVisionApi ? '识图测试中…' : '🧪 测试识图'}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => handleSaveVisionApi()}
-                        disabled={isLoadingVisionModels || testingVisionApi}
-                        className="py-3 rounded-2xl font-bold text-white shadow-lg shadow-violet-500/20 bg-violet-500 active:scale-95 transition-all disabled:opacity-50"
-                    >
-                        保存识图 API
-                    </button>
+                <div className={localVisionEnabled ? 'opacity-100' : 'opacity-60'}>
+                  <ApiSlotEditor
+                    slotName="独立识图"
+                    allowFollow={false}
+                    source="设置页"
+                    value={apiConfig.visionApi ? pickDialogueApi(apiConfig.visionApi) : { baseUrl: '', apiKey: '', model: '' }}
+                    onCommit={(next) => {
+                      if (!next) return;
+                      setLocalVisionEnabled(true);
+                      updateApiConfig({
+                        visionApi: {
+                          enabled: true,
+                          apiType: next.apiType,
+                          baseUrl: next.baseUrl,
+                          apiKey: next.apiKey,
+                          model: next.model,
+                          stream: next.stream,
+                          presetId: next.presetId,
+                          presetFp: next.presetFp,
+                        },
+                      });
+                      setVisionStatusMsg('识图 API 已自动保存并接入');
+                      setTimeout(() => setVisionStatusMsg(''), 2200);
+                    }}
+                    customTestRunner={async (slot) => {
+                      const description = await describeImageWithVisionApi(
+                        VISION_API_TEST_IMAGE_DATA_URL,
+                        {
+                          enabled: true,
+                          apiType: slot.apiType,
+                          baseUrl: slot.baseUrl,
+                          apiKey: slot.apiKey,
+                          model: slot.model,
+                          stream: slot.stream,
+                        },
+                        { appId: 'settings', appName: '设置', purpose: '测试连接' },
+                      );
+                      trackEvent('测试识图 API', { result: '成功' });
+                      return `识图成功 — ${description.slice(0, 80)}`;
+                    }}
+                    helperText="测试连接会发送一张内置小图，验证模型确实具备看图能力。"
+                    meta={{ appId: 'settings', appName: '设置' }}
+                  />
                 </div>
                 {visionStatusMsg && (
-                    <div className="text-[11px] text-center text-violet-600 bg-violet-50 px-3 py-2 rounded-xl">{visionStatusMsg}</div>
+                  <div className="text-[11px] text-center text-violet-600 bg-violet-50 px-3 py-2 rounded-xl">{visionStatusMsg}</div>
                 )}
-                <p className="text-[9px] text-slate-300 px-1">测试会发送一张内置紫色圆点图，确认该模型真的能看图，并消耗一次极小请求。</p>
-                {visionTestResult && (
-                    <div className={`text-xs px-3 py-2 rounded-xl leading-relaxed ${
-                        visionTestResult.startsWith('✅') ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-600'
-                    }`}>
-                        {visionTestResult}
-                    </div>
-                )}
-            </div>
-        </SettingsSection>
+              </div>
+            )}
+            </SettingsTabs>
+        </SettingsSection>}
 
-        {/* API 调用记录入口 — 点开看最近 5 天各 App / 角色 / 用途的调用明细 */}
-        <button
-            type="button"
-            onClick={() => setShowApiCallLog(true)}
-            className="w-full bg-white/80 rounded-3xl p-5 shadow-sm border border-white/50 flex items-center gap-3 active:scale-[0.99] transition-transform text-left"
-        >
-            <div className="p-2 bg-sky-100/60 rounded-xl text-sky-600 shrink-0">
-                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25" />
-                </svg>
-            </div>
-            <div className="flex-1 min-w-0">
-                <h2 className="text-sm font-semibold text-slate-600 tracking-wider">API 调用记录</h2>
-                <p className="text-[11px] text-slate-400 mt-0.5">最近 5 天：时间 · 哪个 API · 哪个 App · 哪个角色 · 用途</p>
-            </div>
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-slate-300 shrink-0">
-                <path fillRule="evenodd" d="M7.21 14.77a.75.75 0 0 1 .02-1.06L11.168 10 7.23 6.29a.75.75 0 1 1 1.04-1.08l4.5 4.25a.75.75 0 0 1 0 1.08l-4.5 4.25a.75.75 0 0 1-1.06-.02Z" clipRule="evenodd" />
-            </svg>
-        </button>
-
-        {/* 其他 API 区域 — 非 LLM 类（语音、写歌等），不会跟随预设切换 */}
-        <SettingsSection
-            title="其他 API"
+        {/* 语音与写歌 — 非 LLM 类 API，不会跟随预设切换 */}
+        {(!entry || section === 'audio') && <SettingsSection
+            title="语音与写歌"
             icon={
                 <div className="p-2 bg-amber-100/50 rounded-xl text-amber-600">
                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
@@ -2735,179 +2963,157 @@ const Settings: React.FC = () => {
                 语音 / 写歌等非 LLM 类 API。这些设置 <span className="font-semibold text-slate-500">不会随预设切换</span>，通常只配置一次。
             </p>
 
+            <SettingsTabs prefix="settings-voice" label="语音与写歌" selected={voiceTab} onSelect={setVoiceTab}
+                tabs={[{ id: 'voice', label: '语音' }, { id: 'song', label: '写歌' }]}>
             <div className="space-y-4">
-                <p className="text-[11px] text-slate-400 -mt-1 pl-1 leading-relaxed">
-                    🎙️ 语音生成支持 <span className="font-semibold text-slate-500">MiniMax</span>、<span className="font-semibold text-slate-500">鱼声 Fish</span> 和 <span className="font-semibold text-slate-500">ElevenLabs</span>。三家的配置都会保留，最后在底部选择当前引擎。
-                </p>
+                {voiceTab === 'voice' ? <>
+                <VoiceProviderCards selected={localTtsProvider} onSelect={selectTtsProvider} panels={{
+                    fishaudio: (
+                        <div className="group">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">鱼声 Fish Audio Key</label>
+                            <ApiSecretInput name="fish-api-key" value={localFishKey} onApply={next => { setLocalFishKey(next); commitOtherApisNow({ fishAudioApiKey: next }); }} placeholder="Fish Audio API Key（fish.audio 控制台签发）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                            <p className="text-[11px] text-slate-400 mt-1 pl-1">在 <a href="https://fish.audio/zh-CN/developers/" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">fish.audio 开发者页</a> 拿 Key（<span className="text-amber-600 font-medium">需梯子</span>）。角色音色在「角色 → 语音」里填 reference_id。静态网页环境会在合成时通过网络 Worker 转发 Key 与待合成文字，项目不主动留存。</p>
 
-                <div className="group">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">MiniMax 服务器</label>
-                    <div className="flex bg-white/50 border border-slate-200/60 rounded-xl p-1 gap-1">
-                        <button
-                            type="button"
-                            onClick={() => setLocalMiniMaxRegion('domestic')}
-                            className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all ${localMiniMaxRegion === 'domestic' ? 'bg-primary text-white shadow-sm' : 'text-slate-600 active:bg-white/60'}`}
-                        >
-                            国服
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setLocalMiniMaxRegion('overseas')}
-                            className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all ${localMiniMaxRegion === 'overseas' ? 'bg-primary text-white shadow-sm' : 'text-slate-600 active:bg-white/60'}`}
-                        >
-                            海外
-                        </button>
-                    </div>
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">
-                        {localMiniMaxRegion === 'overseas'
-                            ? '海外站（api.minimax.io）— 请使用海外账号签发的 Key。'
-                            : '国服（api.minimaxi.com）— 默认，适配国内账号。'}
-                    </p>
-                </div>
-
-                <div className="group">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">MiniMax Key (可选)</label>
-                    <input type="password" name="minimax-api-secret" autoComplete="new-password" spellCheck={false} value={localMiniMaxKey} onChange={(e) => setLocalMiniMaxKey(e.target.value)} placeholder="MiniMax API Secret（留空则复用 Key）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">电话 / 音色查询优先使用这个 Key，空着时回退通用 Key。</p>
-                </div>
-
-                <div className="group">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">MiniMax Group ID (可选)</label>
-                    <input type="text" value={localMiniMaxGroupId} onChange={(e) => setLocalMiniMaxGroupId(e.target.value)} placeholder="group_id（部分账号/模型需要）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">如控制台给了 group_id，请填这里；会透传到 TTS 请求体和代理日志。</p>
-                </div>
-
-                {/* 鱼声 Fish Audio —— 与 MiniMax 对等的另一套语音系统，中性样式、不做视觉偏向 */}
-                <div className="group">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">鱼声 Fish Audio Key</label>
-                    <input type="password" name="fish-api-key" autoComplete="new-password" spellCheck={false} value={localFishKey} onChange={(e) => setLocalFishKey(e.target.value)} placeholder="Fish Audio API Key（fish.audio 控制台签发）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">在 <a href="https://fish.audio/zh-CN/developers/" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">fish.audio 开发者页</a> 拿 Key（<span className="text-amber-600 font-medium">需梯子</span>）。角色音色在「角色 → 语音」里填 reference_id。静态网页环境会在合成时通过网络 Worker 转发 Key 与待合成文字，项目不主动留存。</p>
-
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-3 mb-1.5 block pl-1">鱼声模型</label>
-                    <select
-                        value={localFishModel}
-                        onChange={(e) => selectFishModel(e.target.value)}
-                        className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-3 py-2.5 text-sm focus:bg-white transition-all"
-                    >
-                        <option value="s2.1-pro-free">s2.1-pro-free —— 免费（同款模型 $0，测试/个人首选）</option>
-                        <option value="s2.1-pro">s2.1-pro —— 付费，质量/延迟更优，生产推荐</option>
-                        <option value="s2-pro">s2-pro —— 上一代，多说话人 / 自然语言控制</option>
-                        <option value="s1">s1 —— 旧版，(圆括号) 情绪标签</option>
-                    </select>
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">
-                        {localFishModel === 's2.1-pro-free'
-                            ? '免费版：和 s2.1-pro 同一个模型、$0，但首字延迟和并发稳定性不作保证，适合自用测试。选了立即生效。'
-                            : '切换立即生效。角色也可在「角色 → 语音」单独覆盖模型（留空则用这里的全局默认）。'}
-                    </p>
-                </div>
-
-                {/* ElevenLabs —— Voice ID 在角色页配置，这里保存账号、全局模型和通用声音参数。 */}
-                <div className="group">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">ElevenLabs API Key</label>
-                    <input
-                        type="password"
-                        name="elevenlabs-api-key"
-                        autoComplete="new-password"
-                        spellCheck={false}
-                        value={localElevenLabsKey}
-                        onChange={(e) => setLocalElevenLabsKey(e.target.value)}
-                        placeholder="ElevenLabs API Key"
-                        className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all"
-                    />
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">
-                        在 <a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">ElevenLabs API Keys</a> 创建。角色音色在「角色 → 语音」填写 Voice ID；网页端合成会通过项目代理转发，不写入服务端存储。
-                    </p>
-
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-3 mb-1.5 block pl-1">ElevenLabs 模型</label>
-                    <select
-                        value={localElevenLabsModel}
-                        onChange={(e) => selectElevenLabsModel(e.target.value)}
-                        className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-3 py-2.5 text-sm focus:bg-white transition-all"
-                    >
-                        {ELEVENLABS_MODEL_OPTIONS.map((option) => (
-                            <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
-                    </select>
-                    <p className="text-[11px] text-slate-400 mt-1 pl-1">
-                        默认推荐 v4，音质与表现力优先；v4 Turbo 生成更快。两者都支持情绪、音效、节奏等 Audio Tags，内置语音指南随模型切换；已有自定义指南会保留。
-                    </p>
-                    {isElevenLabsV4Model(localElevenLabsModel) && (
-                        <p className="text-[11px] text-slate-500 mt-2 pl-1">
-                            v4 只支持稳定度与相似度；角色语速、风格强度、Speaker Boost 和 SSML 不生效，请用 Audio Tags 控制节奏与表演。当前播放需等待整段音频生成完成；跨语言时会采用目标语言的自然发音。
-                        </p>
-                    )}
-
-                    <details className="mt-3 rounded-xl border border-slate-200/60 bg-white/35 px-3 py-2">
-                        <summary className="cursor-pointer text-[11px] font-semibold text-slate-500 select-none">声音参数（高级）</summary>
-                        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            {([
-                                ['稳定度', localElevenLabsStability, setLocalElevenLabsStability],
-                                ['相似度', localElevenLabsSimilarityBoost, setLocalElevenLabsSimilarityBoost],
-                                ['风格强度', localElevenLabsStyle, setLocalElevenLabsStyle],
-                            ] as const).filter(([label]) => !isElevenLabsV4Model(localElevenLabsModel) || label !== '风格强度').map(([label, value, setter]) => (
-                                <label key={label} className="text-[11px] text-slate-500">
-                                    <span className="flex justify-between mb-1"><span>{label}</span><span className="font-mono">{value.toFixed(2)}</span></span>
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="1"
-                                        step="0.05"
-                                        value={value}
-                                        onChange={(e) => setter(Number(e.target.value))}
-                                        className="w-full accent-primary"
-                                    />
-                                </label>
-                            ))}
-                            {!isElevenLabsV4Model(localElevenLabsModel) && <label className="flex items-center justify-between gap-3 text-[11px] text-slate-500 sm:col-span-2">
-                                <span>Speaker Boost（更贴近原音色，可能增加少量延迟）</span>
-                                <input
-                                    type="checkbox"
-                                    checked={localElevenLabsUseSpeakerBoost}
-                                    onChange={(e) => setLocalElevenLabsUseSpeakerBoost(e.target.checked)}
-                                    className="w-4 h-4 accent-primary"
-                                />
-                            </label>}
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-3 mb-1.5 block pl-1">鱼声模型</label>
+                            <select
+                                value={localFishModel}
+                                onChange={(e) => selectFishModel(e.target.value)}
+                                className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-3 py-2.5 text-sm focus:bg-white transition-all"
+                            >
+                                <option value="s2.1-pro-free">s2.1-pro-free —— 免费（同款模型 $0，测试/个人首选）</option>
+                                <option value="s2.1-pro">s2.1-pro —— 付费，质量/延迟更优，生产推荐</option>
+                                <option value="s2-pro">s2-pro —— 上一代，多说话人 / 自然语言控制</option>
+                                <option value="s1">s1 —— 旧版，(圆括号) 情绪标签</option>
+                            </select>
+                            <p className="text-[11px] text-slate-400 mt-1 pl-1">
+                                {localFishModel === 's2.1-pro-free'
+                                    ? '免费版：和 s2.1-pro 同一个模型、$0，但首字延迟和并发稳定性不作保证，适合自用测试。选了立即生效。'
+                                    : '切换立即生效。角色也可在「角色 → 语音」单独覆盖模型（留空则用这里的全局默认）。'}
+                            </p>
+                            <div className="mt-3">{renderVoicePrompt('fishaudio', '鱼声语音提示词', '聊天和电话使用鱼声时的语音表演指南。',
+                                localVoicePromptFish, setLocalVoicePromptFish, FISH_VOICE_ACTING_GUIDE)}</div>
                         </div>
-                    </details>
-                </div>
+                    ),
+                    minimax: (
+                        <>
+                            <div className="group">
+                                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">MiniMax 服务器</label>
+                                <div className="flex bg-white/50 border border-slate-200/60 rounded-xl p-1 gap-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => { setLocalMiniMaxRegion('domestic'); commitOtherApisNow({ minimaxRegion: 'domestic' }); }}
+                                        className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all ${localMiniMaxRegion === 'domestic' ? 'bg-primary text-white shadow-sm' : 'text-slate-600 active:bg-white/60'}`}
+                                    >
+                                        国服
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => { setLocalMiniMaxRegion('overseas'); commitOtherApisNow({ minimaxRegion: 'overseas' }); }}
+                                        className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all ${localMiniMaxRegion === 'overseas' ? 'bg-primary text-white shadow-sm' : 'text-slate-600 active:bg-white/60'}`}
+                                    >
+                                        海外
+                                    </button>
+                                </div>
+                                <p className="text-[11px] text-slate-400 mt-1 pl-1">
+                                    {localMiniMaxRegion === 'overseas'
+                                        ? '海外站（api.minimax.io）— 请使用海外账号签发的 Key。'
+                                        : '国服（api.minimaxi.com）— 默认，适配国内账号。'}
+                                </p>
+                            </div>
 
-                {/* 底部：当前语音引擎三选一 —— radio 样式（配置都在上面，这里只挑用哪家） */}
-                <div className="group rounded-2xl border border-slate-200/70 bg-slate-50/60 p-3">
-                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-0.5 block">当前语音引擎（三选一）</label>
-                    <p className="text-[11px] text-slate-400 mb-2.5">聊天语音条 / 约会 / 电话里角色开口用哪一家。上面三家的配置都会保留，这里只切换当前生效的。</p>
-                    <div className="space-y-2">
-                        {([
-                            ['minimax', 'MiniMax', '国内可直连，默认推荐'],
-                            ['fishaudio', '鱼声 Fish', '需科学上网（梯子 / 魔法），否则一直合成失败'],
-                            ['elevenlabs', 'ElevenLabs', '多语言音色丰富；需可访问 ElevenLabs API'],
-                        ] as const).map(([key, name, desc]) => {
-                            const active = localTtsProvider === key;
-                            return (
-                                <button
-                                    key={key}
-                                    type="button"
-                                    onClick={() => selectTtsProvider(key)}
-                                    className={`w-full flex items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-all ${active ? 'border-primary bg-primary/5 shadow-sm' : 'border-slate-200 bg-white/70 active:bg-white'}`}
-                                >
-                                    <span className={`shrink-0 w-4 h-4 rounded-full border-2 flex items-center justify-center ${active ? 'border-primary' : 'border-slate-300'}`}>
-                                        {active && <span className="w-2 h-2 rounded-full bg-primary" />}
-                                    </span>
-                                    <span className="flex-1 min-w-0">
-                                        <span className={`text-sm font-semibold ${active ? 'text-primary' : 'text-slate-700'}`}>{name}</span>
-                                        <span className="block text-[11px] text-slate-400 mt-0.5">{desc}</span>
-                                    </span>
-                                    {active && <span className="text-[10px] font-bold text-primary shrink-0">使用中</span>}
-                                </button>
-                            );
-                        })}
-                    </div>
-                </div>
+                            <div className="group">
+                                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">MiniMax Key (可选)</label>
+                                <ApiSecretInput name="minimax-api-secret" value={localMiniMaxKey} onApply={next => { setLocalMiniMaxKey(next); commitOtherApisNow({ minimaxApiKey: next }); }} placeholder="MiniMax API Secret（留空且主 API 为 MiniMax 官方时自动复用）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                                <p className="text-[11px] text-slate-400 mt-1 pl-1">电话 / 音色查询优先使用这个 Key，留空时仅在主对话地址也是 MiniMax 官方域名时复用主 Key。</p>
+                            </div>
 
-                {/* 通话语音转文字（你开口说话 → 转文字）四选一 —— 可与角色发声平台自由搭配，填了 Key 才能选对应平台 */}
-                <div className="group rounded-2xl border border-slate-200/70 bg-slate-50/60 p-3">
-                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-0.5 block">语音转文字 · 通话麦克风（四选一）</label>
+                            <div className="group">
+                                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">MiniMax Group ID (可选)</label>
+                                <ApiInput type="text" value={localMiniMaxGroupId} onChange={(e) => { setLocalMiniMaxGroupId(e.target.value); scheduleOtherApisAutoSave({ minimaxGroupId: e.target.value }); }} onBlur={() => commitOtherApisNow()} placeholder="group_id（部分账号/模型需要）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                                <p className="text-[11px] text-slate-400 mt-1 pl-1">如控制台给了 group_id，请填这里；会透传到 TTS 请求体和代理日志。</p>
+                            </div>
+                            {renderVoicePrompt('minimax', 'MiniMax 语音提示词', '聊天和电话使用 MiniMax 时的语音表演指南。',
+                                localVoicePromptMinimax, setLocalVoicePromptMinimax, VOICE_ACTING_GUIDE)}
+                        </>
+                    ),
+                    elevenlabs: (
+                        <div className="group">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">ElevenLabs API Key</label>
+                            <ApiSecretInput
+                                name="elevenlabs-api-key"
+                                value={localElevenLabsKey}
+                                onApply={next => { setLocalElevenLabsKey(next); commitOtherApisNow({ elevenLabsApiKey: next }); }}
+                                placeholder="ElevenLabs API Key"
+                                className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all"
+                            />
+                            <p className="text-[11px] text-slate-400 mt-1 pl-1">
+                                在 <a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-semibold">ElevenLabs API Keys</a> 创建。角色音色在「角色 → 语音」填写 Voice ID；网页端合成会通过项目代理转发，不写入服务端存储。
+                            </p>
+
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-3 mb-1.5 block pl-1">ElevenLabs 模型</label>
+                            <select
+                                value={localElevenLabsModel}
+                                onChange={(e) => selectElevenLabsModel(e.target.value)}
+                                className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-3 py-2.5 text-sm focus:bg-white transition-all"
+                            >
+                                {ELEVENLABS_MODEL_OPTIONS.map((option) => (
+                                    <option key={option.value} value={option.value}>{option.label}</option>
+                                ))}
+                            </select>
+                            <p className="text-[11px] text-slate-400 mt-1 pl-1">
+                                默认推荐 v4，音质与表现力优先；v4 Turbo 生成更快。两者都支持情绪、音效、节奏等 Audio Tags，内置语音指南随模型切换；已有自定义指南会保留。
+                            </p>
+                            {isElevenLabsV4Model(localElevenLabsModel) && (
+                                <p className="text-[11px] text-slate-500 mt-2 pl-1">
+                                    v4 只支持稳定度与相似度；角色语速、风格强度、Speaker Boost 和 SSML 不生效，请用 Audio Tags 控制节奏与表演。当前播放需等待整段音频生成完成；跨语言时会采用目标语言的自然发音。
+                                </p>
+                            )}
+
+                            <details className="mt-3 rounded-xl border border-slate-200/60 bg-white/35 px-3 py-2">
+                                <summary className="cursor-pointer text-[11px] font-semibold text-slate-500 select-none">声音参数（高级）</summary>
+                                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    {([
+                                        ['稳定度', localElevenLabsStability, setLocalElevenLabsStability],
+                                        ['相似度', localElevenLabsSimilarityBoost, setLocalElevenLabsSimilarityBoost],
+                                        ['风格强度', localElevenLabsStyle, setLocalElevenLabsStyle],
+                                    ] as const).filter(([label]) => !isElevenLabsV4Model(localElevenLabsModel) || label !== '风格强度').map(([label, value, setter]) => (
+                                        <label key={label} className="text-[11px] text-slate-500">
+                                            <span className="flex justify-between mb-1"><span>{label}</span><span className="font-mono">{value.toFixed(2)}</span></span>
+                                            <input
+                                                type="range"
+                                                min="0"
+                                                max="1"
+                                                step="0.05"
+                                                value={value}
+                                                onChange={(e) => { setter(Number(e.target.value)); scheduleOtherApisAutoSave(); }}
+                                                onMouseUp={() => commitOtherApisNow()}
+                                                onTouchEnd={() => commitOtherApisNow()}
+                                                className="w-full accent-primary"
+                                            />
+                                        </label>
+                                    ))}
+                                    {!isElevenLabsV4Model(localElevenLabsModel) && <label className="flex items-center justify-between gap-3 text-[11px] text-slate-500 sm:col-span-2">
+                                        <span>Speaker Boost（更贴近原音色，可能增加少量延迟）</span>
+                                        <input
+                                            type="checkbox"
+                                            checked={localElevenLabsUseSpeakerBoost}
+                                            onChange={(e) => { setLocalElevenLabsUseSpeakerBoost(e.target.checked); commitOtherApisNow({ elevenLabsUseSpeakerBoost: e.target.checked }); }}
+                                            className="w-4 h-4 accent-primary"
+                                        />
+                                    </label>}
+                                </div>
+                            </details>
+                            <div className="mt-3">{renderVoicePrompt('elevenlabs', 'ElevenLabs 语音提示词', '聊天和电话使用 ElevenLabs 时的语音表演指南。内置模板随模型切换。',
+                                localVoicePromptElevenLabs, setLocalVoicePromptElevenLabs, getElevenLabsVoiceActingGuide(localElevenLabsModel))}</div>
+                        </div>
+                    ),
+                }} />
+
+                {/* 通话语音转文字（你开口说话 → 转文字）三选一 —— 可与角色发声平台自由搭配，填了 Key 才能选对应平台 */}
+                <div data-stt-settings className="group rounded-2xl border border-slate-200/70 bg-slate-50/60 p-3">
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-0.5 block">语音转文字 · 通话麦克风</label>
                     <p className="text-[11px] text-slate-400 mb-2.5">
-                        电话里点麦克风说话走哪条路转成文字。可与上方角色发声平台分开搭配（比如语音用 MiniMax、识别用 ElevenLabs 或鱼声）；填好对应官方 Key 后即可切换。
+                        先在上方对应平台的「配置」里填好 Key，再点选下方的识别平台。通话麦克风和角色发声可以各用一家。
                     </p>
                     <div className="space-y-2">
                         {STT_PROVIDER_OPTIONS.map((opt) => {
@@ -2918,6 +3124,7 @@ const Settings: React.FC = () => {
                                 <button
                                     key={opt.id}
                                     type="button"
+                                    aria-pressed={active}
                                     onClick={() => selectSttProvider(opt.id)}
                                     className={`w-full flex items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-all ${
                                         active
@@ -2949,81 +3156,10 @@ const Settings: React.FC = () => {
                     </div>
                 </div>
 
-                {/* 语音提示词（高级）—— 自定义注入角色 system prompt 的「语音表演指南」，按服务商分别保存 */}
-                <div className="group rounded-2xl border border-slate-200/70 bg-slate-50/60 p-3">
-                    <button
-                        type="button"
-                        onClick={() => setShowVoicePrompts(v => !v)}
-                        className="w-full flex items-center justify-between text-left"
-                    >
-                        <span>
-                            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest block">语音提示词（高级 · 可自定义）</span>
-                            <span className="block text-[11px] text-slate-400 mt-0.5">教模型怎么写出有情绪、有停顿的语音台词（聊天 / 电话 / 见面三处）。留空则用内置默认。</span>
-                        </span>
-                        <span className={`shrink-0 ml-2 text-slate-400 transition-transform ${showVoicePrompts ? 'rotate-180' : ''}`}>▾</span>
-                    </button>
+                {renderVoicePrompt('dateVoice', '见面（约会）语音提示词', '所有引擎共用这份见面指南。留空时按当前引擎和模型使用内置模板。',
+                    localVoicePromptDate, setLocalVoicePromptDate, getDateVoiceGuide(localTtsProvider, localElevenLabsModel))}
 
-                    {showVoicePrompts && (
-                        <div className="mt-3 space-y-4">
-                            <p className="text-[11px] text-amber-600 leading-relaxed pl-0.5">
-                                ⚠️ 这是给模型的格式说明（停顿标记 / 情绪标签 / 动作词等），不是角色人设。改坏了可能导致语音标记解析失败——拿不准就点「清空」回到默认。改完记得点下面的「保存」。
-                            </p>
-
-                            {([
-                                ['minimax', 'MiniMax 语音指南', localVoicePromptMinimax, setLocalVoicePromptMinimax, VOICE_ACTING_GUIDE, '聊天 + 电话 · MiniMax 引擎时生效'] as const,
-                                ['fishaudio', '鱼声 Fish 语音指南', localVoicePromptFish, setLocalVoicePromptFish, FISH_VOICE_ACTING_GUIDE, '聊天 + 电话 · 鱼声引擎时生效'] as const,
-                                ['elevenlabs', 'ElevenLabs 语音指南', localVoicePromptElevenLabs, setLocalVoicePromptElevenLabs, getElevenLabsVoiceActingGuide(localElevenLabsModel), '聊天 + 电话 · ElevenLabs 引擎时生效；默认模板随模型变化'] as const,
-                                ['dateVoice', '见面（约会）语音情绪', localVoicePromptDate, setLocalVoicePromptDate, getDateVoiceGuide(localTtsProvider, localElevenLabsModel), '见面专用 [v:xxx] 规则 · v4 默认支持台词内 Audio Tags'] as const,
-                            ]).map(([key, title, value, setValue, def, hint]) => {
-                                const active = localTtsProvider === key;
-                                const usingDefault = !value.trim();
-                                return (
-                                    <div key={key}>
-                                        <div className="flex items-center justify-between mb-1 pl-0.5">
-                                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                                                {title}
-                                                {active && <span className="ml-1.5 text-[9px] font-bold text-primary normal-case tracking-normal">· 当前引擎</span>}
-                                            </label>
-                                            <span className={`text-[10px] font-medium ${usingDefault ? 'text-slate-400' : 'text-primary'}`}>
-                                                {usingDefault ? '使用内置默认' : '已自定义'}
-                                            </span>
-                                        </div>
-                                        <p className="text-[10px] text-slate-400 mb-1.5 pl-0.5">{hint}</p>
-                                        <textarea
-                                            value={value}
-                                            onChange={(e) => setValue(e.target.value)}
-                                            placeholder="留空 → 使用内置默认。点下方「载入默认模板」可把内置文案填进来再改。"
-                                            rows={6}
-                                            spellCheck={false}
-                                            className="w-full bg-white/60 border border-slate-200/60 rounded-xl px-3 py-2.5 text-xs font-mono leading-relaxed focus:bg-white transition-all resize-y"
-                                        />
-                                        <div className="flex items-center justify-between mt-1.5 pl-0.5">
-                                            <span className="text-[10px] text-slate-400">{value.length} 字</span>
-                                            <span className="flex gap-3">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setValue(def)}
-                                                    className="text-[11px] font-semibold text-slate-500 hover:text-primary active:scale-95 transition-all"
-                                                >
-                                                    载入默认模板
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setValue('')}
-                                                    disabled={usingDefault}
-                                                    className="text-[11px] font-semibold text-rose-500 hover:text-rose-600 active:scale-95 transition-all disabled:opacity-30 disabled:pointer-events-none"
-                                                >
-                                                    清空（恢复默认）
-                                                </button>
-                                            </span>
-                                        </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    )}
-                </div>
-
+                </> : <>
                 <div className="group">
                     <div className="flex items-center justify-between mb-1.5 pl-1">
                         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">写歌 · Replicate Token (可选)</label>
@@ -3038,7 +3174,7 @@ const Settings: React.FC = () => {
                             </svg>
                         </button>
                     </div>
-                    <input type="password" name="ace-step-api-token" autoComplete="new-password" spellCheck={false} value={localAceStepKey} onChange={(e) => setLocalAceStepKey(e.target.value)} placeholder="r8_xxx（写歌 App 调 ACE-Step 出整首歌用）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                    <ApiSecretInput name="ace-step-api-token" value={localAceStepKey} onApply={next => { setLocalAceStepKey(next); commitOtherApisNow({ aceStepApiKey: next }); }} placeholder="r8_xxx（写歌 App 调 ACE-Step 出整首歌用）" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
                     <p className="text-[11px] text-slate-400 mt-1 pl-1">填了之后，写歌 App 的歌词页可以一键调用 ACE-Step 生成真人声整首歌（约 ¥0.1/首）。生成时 Token、歌词与风格参数会通过网络 Worker 转发给 Replicate，项目不主动留存。</p>
 
                     {showAceStepGuide && (
@@ -3046,7 +3182,7 @@ const Settings: React.FC = () => {
                             <div className="px-4 pt-3.5 pb-2 flex items-center gap-2 border-b border-rose-200/40">
                                 <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-rose-500 to-orange-500 text-white flex items-center justify-center text-base shadow-sm shadow-rose-500/30">🎤</div>
                                 <div className="flex-1">
-                                    <div className="text-[12px] font-bold text-stone-700">3 步搞定 Replicate Token</div>
+                                    <div className="text-[12px] font-bold text-stone-700">2 步搞定 Replicate Token</div>
                                     <div className="text-[10px] text-stone-500">让 ACE-Step 帮你把歌唱出来</div>
                                 </div>
                             </div>
@@ -3081,13 +3217,6 @@ const Settings: React.FC = () => {
                                         </a>
                                     </div>
                                 </div>
-                                <div className="flex gap-2.5">
-                                    <span className="shrink-0 w-5 h-5 rounded-full bg-amber-500 text-white text-[11px] font-bold flex items-center justify-center mt-0.5">3</span>
-                                    <div className="flex-1 min-w-0">
-                                        <div className="text-[12px] text-stone-700 font-medium">绑卡充值（必须）</div>
-                                        <p className="text-[11px] text-stone-500 leading-relaxed mt-0.5">Replicate 没有免费试用额度，需先绑信用卡。<span className="text-rose-600 font-semibold">国内卡基本不行</span>，建议 Visa / MC 美区卡。最低充 $1（约 ¥7.3）≈ 50-100 首歌。</p>
-                                    </div>
-                                </div>
                                 <div className="mt-2 pt-2.5 border-t border-rose-200/40 flex gap-2 items-start">
                                     <span className="text-rose-500 text-sm leading-none mt-0.5">💡</span>
                                     <p className="text-[11px] text-stone-500 leading-relaxed">
@@ -3098,16 +3227,19 @@ const Settings: React.FC = () => {
                         </div>
                     )}
                 </div>
-
-                <button onClick={handleSaveOtherApis} className="w-full py-3 rounded-2xl font-bold text-white shadow-lg shadow-amber-500/20 bg-amber-500 active:scale-95 transition-all mt-2">
-                    {otherStatusMsg || '保存其他 API'}
-                </button>
+                </>}
             </div>
-        </SettingsSection>
+            </SettingsTabs>
 
-        {/* 实时感知配置区域 */}
-        <SettingsSection
-            title="实时感知"
+            <div className="mt-4 text-[11px] text-slate-400 pl-1 flex items-center justify-between">
+                <span>语音与写歌各项修改自动保存生效</span>
+                {otherStatusMsg && <span className="text-emerald-600 font-semibold">{otherStatusMsg}</span>}
+            </div>
+        </SettingsSection>}
+
+        {/* 扩展连接：实时感知（天气、热点等真实世界信息）和 MCP（外部工具服务器）都是把外部信息接进对话，合在一张卡片里用页签切换 */}
+        {(!entry || section === 'extensions') && <SettingsSection
+            title="扩展连接"
             icon={
                 <div className="p-2 bg-violet-100/50 rounded-xl text-violet-600">
                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
@@ -3115,62 +3247,40 @@ const Settings: React.FC = () => {
                     </svg>
                 </div>
             }
-            actions={
-                <button onClick={() => { trackEvent('打开实时感知配置'); setShowRealtimeModal(true); }} className="text-[10px] bg-violet-100 text-violet-600 px-3 py-1.5 rounded-full font-bold shadow-sm active:scale-95 transition-transform">
-                    配置
-                </button>
-            }
         >
+            <SettingsTabs prefix="settings-extension" label="扩展连接" selected={extensionTab} onSelect={setExtensionTab}
+                tabs={[{ id: 'realtime', label: '实时感知' }, { id: 'mcp', label: 'MCP' }]}>
+            {extensionTab === 'realtime' ? <>
             <p className="text-xs text-slate-500 mb-3 leading-relaxed">
                 让AI角色感知真实世界：天气、新闻热点、当前时间。角色可以根据天气关心你、聊聊最近的热点话题。
             </p>
 
-            <div className="grid grid-cols-5 gap-2 text-center">
-                <div className={`py-3 rounded-xl text-xs font-bold ${rtWeatherEnabled ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-50 text-slate-400'}`}>
-                    <div className="text-lg mb-1">{rtWeatherEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/2600.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f32b.png" className="w-5 h-5 inline" alt="" />}</div>
+            <div className={`grid ${packageHas('xiaohongshu') ? 'grid-cols-5' : 'grid-cols-4'} gap-2 text-center`}>
+                <div className={`py-3 rounded-xl text-xs font-bold ${realtimeConfig.weatherEnabled ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-50 text-slate-400'}`}>
+                    <div className="text-lg mb-1">{realtimeConfig.weatherEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/2600.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f32b.png" className="w-5 h-5 inline" alt="" />}</div>
                     天气
                 </div>
-                <div className={`py-3 rounded-xl text-xs font-bold ${rtNewsEnabled ? 'bg-blue-50 text-blue-600' : 'bg-slate-50 text-slate-400'}`}>
-                    <div className="text-lg mb-1">{rtNewsEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4f0.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4c4.png" className="w-5 h-5 inline" alt="" />}</div>
+                <div className={`py-3 rounded-xl text-xs font-bold ${realtimeConfig.newsEnabled ? 'bg-blue-50 text-blue-600' : 'bg-slate-50 text-slate-400'}`}>
+                    <div className="text-lg mb-1">{realtimeConfig.newsEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4f0.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4c4.png" className="w-5 h-5 inline" alt="" />}</div>
                     新闻
                 </div>
-                <div className={`py-3 rounded-xl text-xs font-bold ${rtNotionEnabled ? 'bg-orange-50 text-orange-600' : 'bg-slate-50 text-slate-400'}`}>
-                    <div className="text-lg mb-1">{rtNotionEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4cb.png" className="w-5 h-5 inline" alt="" />}</div>
+                <div className={`py-3 rounded-xl text-xs font-bold ${realtimeConfig.notionEnabled ? 'bg-orange-50 text-orange-600' : 'bg-slate-50 text-slate-400'}`}>
+                    <div className="text-lg mb-1">{realtimeConfig.notionEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4cb.png" className="w-5 h-5 inline" alt="" />}</div>
                     Notion
                 </div>
-                <div className={`py-3 rounded-xl text-xs font-bold ${rtFeishuEnabled ? 'bg-indigo-50 text-indigo-600' : 'bg-slate-50 text-slate-400'}`}>
-                    <div className="text-lg mb-1">{rtFeishuEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4d2.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4cb.png" className="w-5 h-5 inline" alt="" />}</div>
+                <div className={`py-3 rounded-xl text-xs font-bold ${realtimeConfig.feishuEnabled ? 'bg-indigo-50 text-indigo-600' : 'bg-slate-50 text-slate-400'}`}>
+                    <div className="text-lg mb-1">{realtimeConfig.feishuEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4d2.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4cb.png" className="w-5 h-5 inline" alt="" />}</div>
                     飞书
                 </div>
-                <div className={`py-3 rounded-xl text-xs font-bold ${rtXhsEnabled ? 'bg-red-50 text-red-600' : 'bg-slate-50 text-slate-400'}`}>
-                    <div className="text-lg mb-1">{rtXhsEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4d5.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4cb.png" className="w-5 h-5 inline" alt="" />}</div>
+                {packageHas('xiaohongshu') && <div className={`py-3 rounded-xl text-xs font-bold ${realtimeConfig.xhsEnabled ? 'bg-red-50 text-red-600' : 'bg-slate-50 text-slate-400'}`}>
+                    <div className="text-lg mb-1">{realtimeConfig.xhsEnabled ? <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4d5.png" className="w-5 h-5 inline" alt="" /> : <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4cb.png" className="w-5 h-5 inline" alt="" />}</div>
                     小红书
-                </div>
+                </div>}
             </div>
-        </SettingsSection>
-
-        {/* 通用 MCP，独立于实时感知 */}
-        <SettingsSection
-            title="MCP"
-            badge={<span className="text-[9px] bg-violet-100 text-violet-600 px-1.5 py-0.5 rounded-full font-bold shrink-0">本机配置</span>}
-            icon={
-                <div className="p-2 bg-violet-100/60 rounded-xl text-violet-600">
-                    <PlugsConnected size={16} weight="fill" />
-                </div>
-            }
-            actions={
-                <>
-                    <button
-                        onClick={() => { trackEvent('打开「MCP 是什么」说明弹窗'); setShowMcpHelp(true); }}
-                        aria-label="MCP 是什么？"
-                        className="w-7 h-7 rounded-full border border-slate-200 bg-white text-[12px] font-bold text-slate-400 active:scale-90 transition-all"
-                    >?</button>
-                    <button onClick={() => { trackEvent('打开MCP工具服务器配置'); setShowMcpModal(true); }} className="text-[10px] bg-violet-100 text-violet-600 px-3 py-1.5 rounded-full font-bold shadow-sm active:scale-95 transition-transform">
-                        管理
-                    </button>
-                </>
-            }
-        >
+            <button onClick={() => { trackEvent('打开实时感知配置'); setRtUserLocationPage('location'); setShowRealtimeModal(true); }} className="mt-4 w-full py-3 bg-violet-100 text-violet-600 rounded-xl text-xs font-bold active:scale-95 transition-transform">
+                配置实时感知
+            </button>
+            </> : <>
             <p className="text-xs text-slate-500 leading-relaxed">
                 连接标准 MCP 服务器，让聊天可以调用资料库、搜索、笔记或智能家居等工具。
             </p>
@@ -3188,79 +3298,22 @@ const Settings: React.FC = () => {
                     </p>
                 );
             })()}
-        </SettingsSection>
-
-        {/* ───────── 推送凭据 (VAPID) ───────── */}
-        {/* VAPID 公私钥：主动消息 2.0 部署 Worker 时用的就是这一对（一键部署自动沿用，手动部署照着填 env）。 */}
-        {/* vapidReadyTick: VAPID 弹窗关闭后 +1, 让本节点 re-render 重读 isPushVapidReady(). */}
-        <SettingsSection
-            title="推送凭据 (VAPID)"
-            sectionProps={{ 'data-vapid-tick': vapidReadyTick }}
-            icon={
-                <div className="p-2 bg-violet-100/60 rounded-xl text-violet-600">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z" />
-                    </svg>
-                </div>
-            }
-            actions={
-                <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${isPushVapidReady() ? 'bg-violet-100 text-violet-600' : 'bg-rose-100 text-rose-600'}`}>
-                    {isPushVapidReady() ? '已配置' : '未配置'}
-                </span>
-            }
-        >
-            <p className="text-xs text-slate-500 mb-3 leading-relaxed">
-                主动消息 2.0 的 Worker 用这对密钥签推送：一键部署会自动沿用，手动部署时把它们填进 Worker 的环境变量。重新生成之后要重新部署 Worker 才能生效。
-            </p>
-            <button
-                type="button"
-                onClick={() => setShowVapidModal(true)}
-                className={`w-full py-2.5 rounded-xl text-xs font-bold ${isPushVapidReady() ? 'bg-white text-violet-700 border border-violet-200 hover:bg-violet-50' : 'bg-violet-500 text-white hover:bg-violet-600 shadow-md shadow-violet-200'}`}
-            >
-                {isPushVapidReady() ? '查看 / 重新生成' : '生成 VAPID 密钥对 →'}
-            </button>
-        </SettingsSection>
-
-        {/* ───────── 推送订阅状态（诊断 + 重置） ───────── */}
-        <SettingsSection
-            title="推送订阅状态"
-            icon={
-                <div className="p-2 bg-sky-100/60 rounded-xl text-sky-600">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12c0 1.268-.63 2.39-1.593 3.068a3.745 3.745 0 0 1-1.043 3.296 3.745 3.745 0 0 1-3.296 1.043A3.745 3.745 0 0 1 12 21c-1.268 0-2.39-.63-3.068-1.593a3.746 3.746 0 0 1-3.296-1.043 3.745 3.745 0 0 1-1.043-3.296A3.745 3.745 0 0 1 3 12c0-1.268.63-2.39 1.593-3.068a3.745 3.745 0 0 1 1.043-3.296 3.746 3.746 0 0 1 3.296-1.043A3.746 3.746 0 0 1 12 3c1.268 0 2.39.63 3.068 1.593a3.746 3.746 0 0 1 3.296 1.043 3.746 3.746 0 0 1 1.043 3.296A3.745 3.745 0 0 1 21 12Z" />
-                    </svg>
-                </div>
-            }
-        >
-            <PushSubscriptionPanel addToast={addToast} />
-        </SettingsSection>
-
-        {/* ───────── 主动消息 2.0（定时推送） ───────── */}
-        <section className="bg-white/80 rounded-3xl p-5 shadow-sm border border-white/50">
-            <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
-                    <div className="p-2 bg-violet-100/60 rounded-xl text-violet-600">
-                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
-                            <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
-                        </svg>
-                    </div>
-                    <h2 className="text-sm font-semibold text-slate-600 tracking-wider">主动消息 2.0</h2>
-                </div>
+            <div className="mt-4 flex gap-2">
                 <button
-                    onClick={() => { trackEvent('打开主动消息2.0配置'); setShowAmsg2Modal(true); }}
-                    className="text-[10px] bg-violet-100 text-violet-600 px-3 py-1.5 rounded-full font-bold shadow-sm active:scale-95 transition-transform"
-                >
-                    配置
+                    onClick={() => { trackEvent('打开「MCP 是什么」说明弹窗'); setShowMcpHelp(true); }}
+                    className="flex-1 py-3 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-500 active:scale-95 transition-transform"
+                >MCP 是什么？</button>
+                <button onClick={() => { trackEvent('打开MCP工具服务器配置'); setShowMcpModal(true); }} className="flex-1 py-3 bg-violet-100 text-violet-600 rounded-xl text-xs font-bold active:scale-95 transition-transform">
+                    管理服务器
                 </button>
             </div>
-            <p className="text-xs text-slate-500 leading-relaxed">
-                角色到点自动给你发消息，App 关着也能收。需要一个属于你自己的 Cloudflare Worker（自带 D1 数据库 + 定时触发），在配置里粘一枚 Token 就能一键部署。聊天上云（即时对话）与定时主动消息都由它承担。
-            </p>
-            <button type="button" onClick={() => setShowAmsgCloudData(true)} className="mt-3 w-full rounded-2xl border border-violet-100 bg-violet-50/60 px-4 py-3 text-left text-xs text-violet-700">
-                <span className="block font-semibold">云端数据管理</span>
-                <span className="mt-1 block text-[11px] text-slate-500">查看 Worker 实际保存的数据，按项清理或彻底移除角色。</span>
-            </button>
-        </section>
+            </>}
+            </SettingsTabs>
+        </SettingsSection>}
+
+        {!floating && <>
+        <ActiveMsgSettingsEntry onOpen={openAmsgPage} connected={Boolean(amsgGlobalConfig?.initializedAt && amsgGlobalConfig.workerUrl?.trim())} enabled={amsgGlobalConfig?.workerUrl?.trim() ? isAmsg2GloballyEnabled(amsgGlobalConfig) : undefined} cronPaused={amsgCloudCronPaused} toggling={amsgGlobalToggling} onToggle={next => void handleToggleAmsg2Global(next)} />
+        {packageHas('tipping') && <SullySupportEntry ref={supportEntryRef} onOpen={() => { trackEvent('打开打赏 Sully', { 入口: '设置' }); setSupportLanding(undefined); setShowSupport(true); }} />}
 
         {/* 自定义网络代理 — 刻意低调的高级入口。默认折叠，不主动指引基本发现不了。
             普通用户无需配置：默认走作者部署的公共 Worker，所有功能开箱即用。 */}
@@ -3293,14 +3346,11 @@ const Settings: React.FC = () => {
                     </ol>
                 </div>
 
-                <input
+                <ApiInput
                     type="text"
                     value={proxyWorkerInput}
                     onChange={(e) => setProxyWorkerInput(e.target.value)}
                     placeholder={DEFAULT_PROXY_WORKER}
-                    spellCheck={false}
-                    autoCapitalize="none"
-                    autoCorrect="off"
                     className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-slate-200 mb-2"
                 />
 
@@ -3315,11 +3365,41 @@ const Settings: React.FC = () => {
 
                 <p className="text-[10px] text-slate-400 px-1 mt-2 leading-relaxed">
                     只填到域名（如 <b>{DEFAULT_PROXY_WORKER}</b>），不要带 /search、/webdav、/api 等路径。
-                    联网搜索 / 备份代理 / Notion / 飞书 / 点单 / 网页抓取 / 出图 / 小红书 Lite / 音乐 都会切到这里填的 Worker。
+                    联网搜索 / 备份代理 / Notion / 飞书 / 点单 / 网页抓取{packageHas('xiaohongshu') ? ' / 小红书 Lite' : ''} / 音乐 都会切到这里填的 Worker。
                     （音乐播放器里还留了一个独立地址框，单独填了就以那个为准。）
                 </p>
             </section>
         )}
+
+        {/* 连续使用提醒只在 iOS 安装包里有，见 docs/in-use-notices.md */}
+        {IS_IOS_PACKAGE && <SettingsSection
+            title="使用提醒"
+            icon={
+                <div className="p-2 bg-slate-100/60 rounded-xl text-slate-500">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" /></svg>
+                </div>
+            }
+        >
+            <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                    <span className="text-sm font-bold text-slate-600">连续使用提醒</span>
+                    <p className="text-xs text-slate-500 leading-relaxed mt-1">连续使用每满 2 小时提醒一次</p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                        type="checkbox"
+                        aria-label="连续使用提醒"
+                        checked={usageReminderOn}
+                        onChange={e => {
+                            setUsageReminderOn(e.target.checked);
+                            setUsageReminderEnabled(e.target.checked);
+                        }}
+                        className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-slate-500"></div>
+                </label>
+            </div>
+        </SettingsSection>}
 
         {/* ───────── 使用统计 ─────────
             只在配了统计环境变量的构建里显示。自部署实例本来就一个统计请求都不发，
@@ -3352,8 +3432,8 @@ const Settings: React.FC = () => {
                     </label>
                 </div>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                    只数「哪个页面被打开了、哪个功能被用了一次」，记忆条数 / 角色数落在哪个区间，
-                    以及你这台设备打开页面花了多久（浏览器自己测的毫秒数）。
+                    只数「哪个页面被打开了、哪个功能被用了一次」，以及记忆条数 / 角色数落在哪个区间。
+                    网页版另外会记你这台设备打开页面花了多久（浏览器自己测的毫秒数），安装包不记这一项。
                     不碰你和角色的任何对话、记忆、设定，不碰你输入的任何文字，不碰 API 和 MCP 配置。
                 </p>
                 <p className="text-xs text-slate-500 leading-relaxed">
@@ -3362,17 +3442,35 @@ const Settings: React.FC = () => {
                     不想参与就关掉，功能一点不受影响。
                 </p>
                 <p className="text-[10px] text-slate-400 leading-relaxed">
-                    浏览器开了 Do Not Track 的话，不用动这个开关也会自动跳过。
-                    关掉之后当场就不再发，下次启动连统计脚本都不会加载。想自己核实的话，按 F12 打开 Network 面板，
-                    这个页面发出的每一个请求装了什么都在你自己的浏览器里。
+                    开了 Do Not Track 的话，不用动这个开关也会自动跳过。
+                    关掉之后当场就不再发，下次启动起也不会再连统计服务器。想自己核实的话，用网页版按 F12 打开 Network 面板，
+                    每一个请求装了什么都在{IS_IOS_PACKAGE ? '这台设备上' : '你自己的浏览器里'}；安装包发的是同一套事件。
                 </p>
             </div>
         </SettingsSection>
         )}
 
+        <SettingsSection
+            title="关于"
+            icon={
+                <div className="p-2 bg-slate-100/60 rounded-xl text-slate-500">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="m11.25 11.25.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-3.75h.008v.008H12V8.25Z" /></svg>
+                </div>
+            }
+        >
+            <LegalAboutLinks />
+        </SettingsSection>
+
         <VersionInfo />
+        </>}
 
       </div>
+
+      {showSupport && packageHas('tipping') && <React.Suspense fallback={
+          <section className="sully-support support-page" aria-label="打赏 Sully" onKeyDown={event => {
+              if (event.key === 'Escape') { event.stopPropagation(); setShowSupport(false); }
+          }}><div className="support-loading"><header className="support-header"><button autoFocus className="header-back" type="button" onClick={() => setShowSupport(false)} aria-label="返回设置"><SupportIcon name="back" /></button><h1>打赏 Sully</h1><span /></header><p role="status">猫猫正在准备小票…</p></div></section>
+      }><SullySupportPage key={supportLanding} initialReport={supportLanding === 'report'} initialPayment={supportLanding === 'payment'} characterGroups={characterGroups} characters={characters} userProfile={userProfile} onClose={() => setShowSupport(false)} /></React.Suspense>}
 
       {/* Cloud Config Modal */}
       <Modal isOpen={showCloudModal} title="云端备份配置" onClose={() => setShowCloudModal(false)}>
@@ -3400,21 +3498,21 @@ const Settings: React.FC = () => {
               </div>
               <div>
                   <label className="text-[11px] text-slate-500 font-medium mb-1 block">WebDAV 地址</label>
-                  <input type="url" value={cbUrl} onChange={(e) => setCbUrl(e.target.value)} placeholder="https://xxx.infini-cloud.net/dav/" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
+                  <ApiInput type="url" value={cbUrl} onChange={(e) => setCbUrl(e.target.value)} placeholder="https://xxx.infini-cloud.net/dav/" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
               </div>
               <div className="grid grid-cols-2 gap-3">
                   <div>
                       <label className="text-[11px] text-slate-500 font-medium mb-1 block">用户名</label>
-                      <input type="text" value={cbUsername} onChange={(e) => setCbUsername(e.target.value)} placeholder="邮箱或用户名" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
+                      <ApiInput type="text" value={cbUsername} onChange={(e) => setCbUsername(e.target.value)} placeholder="邮箱或用户名" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
                   </div>
                   <div>
                       <label className="text-[11px] text-slate-500 font-medium mb-1 block">密码</label>
-                      <input type="password" value={cbPassword} onChange={(e) => setCbPassword(e.target.value)} placeholder="应用专用密码" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
+                      <ApiSecretInput value={cbPassword} onApply={next => setCbPassword(next)} placeholder="应用专用密码" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
                   </div>
               </div>
               <div>
                   <label className="text-[11px] text-slate-500 font-medium mb-1 block">备份目录</label>
-                  <input type="text" value={cbPath} onChange={(e) => setCbPath(e.target.value)} placeholder="/SullyBackup/" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
+                  <ApiInput type="text" value={cbPath} onChange={(e) => setCbPath(e.target.value)} placeholder="/SullyBackup/" className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 focus:border-sky-400 focus:ring-1 focus:ring-sky-200 outline-none" />
               </div>
               <button onClick={handleTestCloudConnection} disabled={cloudTesting || !cbUrl || !cbUsername || !cbPassword} className="w-full py-2.5 bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 disabled:opacity-40">
                   {cloudTesting ? '测试中...' : '测试连接'}
@@ -3448,7 +3546,7 @@ const Settings: React.FC = () => {
                       <code className="mx-0.5 bg-white px-1 rounded">github.com</code>、
                       <code className="mx-0.5 bg-white px-1 rounded">api.github.com</code>、
                       <code className="mx-0.5 bg-white px-1 rounded">uploads.github.com</code>。
-                      不同网络、梯子分流和 iOS PWA 可能只接管其中一部分，所以会出现“网页能进但上传失败”或“开着梯子反而不通”。
+                      {IS_IOS_PACKAGE ? '不同网络和梯子分流可能只接管其中一部分，所以会出现“别的能用但上传失败”或“开着梯子反而不通”。' : '不同网络、梯子分流和 iOS PWA 可能只接管其中一部分，所以会出现“网页能进但上传失败”或“开着梯子反而不通”。'}
                   </p>
               </div>
 
@@ -3473,15 +3571,14 @@ const Settings: React.FC = () => {
 
               <div>
                   <label className="text-[11px] text-slate-500 font-medium mb-1 block">② Personal Access Token</label>
-                  <input
-                      type="password"
+                  <ApiSecretInput
                       value={ghToken}
-                      onChange={(e) => setGhToken(e.target.value)}
+                      onApply={next => setGhToken(next)}
                       placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
                       className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 font-mono focus:border-slate-500 focus:ring-1 focus:ring-slate-300 outline-none"
                   />
                   <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
-                      Token 保存在本机配置中。GitHub 默认直连；如果附件域名不通，可在下方高级选项开启应用内中转。
+                      Token 保存在本机配置中。GitHub 默认直连；在网页里备份和恢复都需要在下方高级选项开启应用内中转（GitHub 的附件服务器不允许网页直接上传和下载，和梯子无关）。中转本身也要你的网络连得上，开了仍然传不动时请开梯子再试。
                       仅在你手动开启后，Token 才会随 GitHub 请求经过所选 Worker，项目不会主动留存。
                   </p>
               </div>
@@ -3526,7 +3623,7 @@ const Settings: React.FC = () => {
                   <div className="space-y-3 bg-slate-50 rounded-xl p-3">
                       <div>
                           <label className="text-[11px] text-slate-500 font-medium mb-1 block">备份仓库名</label>
-                          <input
+                          <ApiInput
                               type="text"
                               value={ghRepo}
                               onChange={(e) => setGhRepo(e.target.value)}
@@ -3545,8 +3642,8 @@ const Settings: React.FC = () => {
                           <span>应用内 Cloudflare 中转（与手机 / 电脑的梯子是两回事）</span>
                       </label>
                       <p className="text-[10px] text-slate-500 leading-relaxed pl-5">
-                          <b>{ghUseProxy ? '当前线路：浏览器 → Cloudflare Worker → GitHub。' : '当前线路：浏览器 → GitHub 直连。'}</b>
-                          勾选状态会立即保存，不必重新连接。系统梯子可能因规则分流、节点或 PWA 未接管而漏掉
+                          <b>{`当前线路：${IS_IOS_PACKAGE ? 'App' : '浏览器'} → ${ghUseProxy ? 'Cloudflare Worker → GitHub。' : 'GitHub 直连。'}`}</b>
+                          勾选状态会立即保存，不必重新连接。系统梯子可能因{IS_IOS_PACKAGE ? '规则分流或节点' : '规则分流、节点或 PWA 未接管'}而漏掉
                           <code className="mx-0.5 bg-white px-1 rounded">uploads.github.com</code>；应用内中转是另一条独立线路，也可能被某些网络拦截。
                       </p>
                       <p className="text-[10px] text-slate-400 leading-relaxed pl-5">
@@ -3574,6 +3671,25 @@ const Settings: React.FC = () => {
       </Modal>
 
       {/* Cloud Restore Modal */}
+      <Modal
+          isOpen={ghRelayAsk}
+          title="需要开启应用内中转"
+          onClose={declineGithubRelay}
+          footer={
+              <div className="flex gap-2 w-full">
+                  <button onClick={declineGithubRelay} className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl">取消</button>
+                  <button onClick={acceptGithubRelay} className="flex-1 py-3 bg-primary text-white font-bold rounded-2xl">开启中转并连接</button>
+              </div>
+          }
+      >
+          <div className="space-y-3 text-sm text-slate-600 leading-relaxed">
+              <p>在网页里，GitHub 备份要经过应用内的 Cloudflare 中转才能运行。GitHub 存放附件的服务器不允许网页直接上传和下载，和网络、梯子无关。</p>
+              <p>开启后，Token 和备份文件会经过所选 Worker 转发，项目不会主动留存。</p>
+              <p>中转只是让网页能传，能不能传成功还要看你的网络连不连得上中转；传不动时请开梯子再试。</p>
+              <p className="text-xs text-slate-400">不开启的话，这个功能无法运行，将保持关闭。</p>
+          </div>
+      </Modal>
+
       <Modal isOpen={showCloudRestoreModal} title="从云端恢复" onClose={() => setShowCloudRestoreModal(false)}>
           <div className="space-y-2 p-1">
               {cloudBackupListState === 'loading' ? (
@@ -3623,224 +3739,7 @@ const Settings: React.FC = () => {
           </div>
       </Modal>
 
-      {/* 模型选择 Modal */}
-      <Modal keyboardAware isOpen={showModelModal} title="选择模型" onClose={cancelModelPicker}>
-        <ModelPicker availableModels={availableModels} localModel={localModel} setLocalModel={setLocalModel} confirmModelPicker={confirmModelPicker} />
-      </Modal>
-
-      {/* 识图 API 使用独立模型列表，避免覆盖主 API 的模型选择。 */}
-      <Modal keyboardAware isOpen={showVisionModelModal} title="选择识图模型" onClose={() => setShowVisionModelModal(false)}>
-        {(() => {
-            const { filtered, commonPrefix } = visionModelPickerView;
-            return (
-                <div className="space-y-3 p-1">
-                    <div className="flex gap-2">
-                        <input
-                            type="text"
-                            value={localVisionModel}
-                            onChange={(event) => {
-                                setLocalVisionModel(event.target.value);
-                                setSelectedVisionPresetId(null);
-                                setVisionTestResult(null);
-                            }}
-                            placeholder="手动输入视觉模型名称..."
-                            className="flex-1 min-w-0 bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-violet-500 focus:bg-white transition-all"
-                        />
-                        <button
-                            onClick={() => setShowVisionModelModal(false)}
-                            className="px-4 py-2.5 bg-violet-500 text-white text-sm font-bold rounded-xl active:scale-95 transition-all"
-                        >
-                            确定
-                        </button>
-                    </div>
-                    {availableVisionModels.length > 0 && (
-                        <div className="relative">
-                            <input
-                                type="text"
-                                value={visionModelFilter}
-                                onChange={(event) => setVisionModelFilter(event.target.value)}
-                                placeholder={`🔍 搜索 ${availableVisionModels.length} 个识图模型...`}
-                                className="w-full bg-slate-50 border border-slate-200/60 rounded-xl px-4 py-2 text-xs focus:outline-violet-500 focus:bg-white transition-all"
-                            />
-                            {visionModelFilter && (
-                                <button
-                                    onClick={() => setVisionModelFilter('')}
-                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 text-xs px-2"
-                                >×</button>
-                            )}
-                        </div>
-                    )}
-                    {commonPrefix && (
-                        <div className="text-[10px] text-slate-400 px-1 flex items-center gap-1 flex-wrap">
-                            <span>共同前缀:</span>
-                            <code className="font-mono bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded break-all">{commonPrefix}</code>
-                            <span className="text-slate-300">(下方已弱化显示)</span>
-                        </div>
-                    )}
-                    <div className="max-h-[40vh] overflow-y-auto no-scrollbar space-y-2">
-                        {filtered.length > 0 ? filtered.map(model => {
-                            const suffix = commonPrefix && model.startsWith(commonPrefix) ? model.slice(commonPrefix.length) : model;
-                            const selected = model === localVisionModel;
-                            return (
-                                <button
-                                    key={model}
-                                    onClick={() => {
-                                        setLocalVisionModel(model);
-                                        setSelectedVisionPresetId(null);
-                                        setVisionTestResult(null);
-                                        setShowVisionModelModal(false);
-                                    }}
-                                    title={model}
-                                    className={`w-full text-left px-4 py-3 rounded-xl text-sm font-mono flex justify-between items-start gap-2 ${selected ? 'bg-violet-100 text-violet-700 font-bold ring-1 ring-violet-200' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
-                                >
-                                    <span className="break-all min-w-0 flex-1 leading-relaxed">
-                                        {commonPrefix && suffix !== model && (
-                                            <span className={selected ? 'text-violet-400 font-normal' : 'text-slate-400 font-normal'}>{commonPrefix}</span>
-                                        )}
-                                        <span>{suffix}</span>
-                                    </span>
-                                    {selected && <div className="w-2 h-2 rounded-full bg-violet-500 mt-1.5 shrink-0" />}
-                                </button>
-                            );
-                        }) : (
-                            <div className="text-center text-slate-400 py-8 text-xs">
-                                {availableVisionModels.length === 0
-                                    ? '列表为空，可手动输入或点击“刷新模型列表”拉取'
-                                    : `没有匹配 "${visionModelFilter}" 的模型`}
-                            </div>
-                        )}
-                    </div>
-                </div>
-            );
-        })()}
-      </Modal>
-
       {/* API 调用记录页面 */}
-      <ApiCallLogModal isOpen={showApiCallLog} onClose={() => setShowApiCallLog(false)} />
-
-      {/* Preset Name Modal */}
-      <Modal isOpen={showPresetModal} title="新建预设" onClose={() => setShowPresetModal(false)} footer={<button onClick={handleSavePreset} className="w-full py-3 bg-primary text-white font-bold rounded-2xl">新建</button>}>
-          <div className="space-y-2">
-              <label className="text-[10px] font-bold text-slate-400 uppercase">预设名称 (例如: DeepSeek)</label>
-              <input value={newPresetName} onChange={e => setNewPresetName(e.target.value)} className="w-full bg-slate-100 rounded-xl px-4 py-3 text-sm focus:outline-primary" autoFocus placeholder="Name..." />
-              <label className="text-[10px] font-bold text-slate-400 block">API 预设分组（选填）</label>
-              <input aria-label="API 预设分组" value={newPresetGroup} onChange={e => setNewPresetGroup(e.target.value)} list="newPresetGroup-options" placeholder="例如：日常聊天 / 写作" className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm focus:outline-primary" />
-              <datalist id="newPresetGroup-options">{[...new Set(apiPresets.map(p => p.group).filter(Boolean))].map(group => <option key={group} value={group} />)}</datalist>
-              <p className="text-[10px] text-slate-400 leading-relaxed pt-1">会保存上面表单里的 URL / Key / Model，以及高级设置中的流式与温度。</p>
-          </div>
-      </Modal>
-
-      {/* 编辑预设：只改这条预设本身；正在用它的话，当前配置一并跟着走 */}
-      <Modal
-          isOpen={!!editingPresetId}
-          title="编辑预设"
-          onClose={() => setEditingPresetId(null)}
-          footer={<button onClick={handleUpdatePreset} className="w-full py-3 bg-primary text-white font-bold rounded-2xl">保存</button>}
-      >
-          <div className="space-y-3">
-              <div className="space-y-1.5">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">名称</label>
-                  <input value={editPresetName} onChange={e => setEditPresetName(e.target.value)} placeholder="预设名称" className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm focus:outline-primary" />
-                  <label className="text-[10px] font-bold text-slate-400 block">API 预设分组（选填）</label>
-              <input aria-label="API 预设分组" value={editPresetGroup} onChange={e => setEditPresetGroup(e.target.value)} list="editPresetGroup-options" placeholder="例如：日常聊天 / 写作" className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm focus:outline-primary" />
-              <datalist id="editPresetGroup-options">{[...new Set(apiPresets.map(p => p.group).filter(Boolean))].map(group => <option key={group} value={group} />)}</datalist>
-              </div>
-              <div className="space-y-1.5">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">URL</label>
-                  <select aria-label="预设接口类型" value={editPresetApiType} onChange={e => setEditPresetApiType(e.target.value as LlmApiType)} className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic 原生 Messages</option></select>
-                  <input value={editPresetUrl} onChange={e => setEditPresetUrl(e.target.value)} placeholder="https://..." className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-primary" />
-              </div>
-              <div className="space-y-1.5">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Key</label>
-                  <input type="password" value={editPresetKey} onChange={e => setEditPresetKey(e.target.value)} placeholder="sk-..." className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-primary" />
-              </div>
-              <div className="space-y-1.5">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Model</label>
-                  <input value={editPresetModel} onChange={e => setEditPresetModel(e.target.value)} placeholder="模型名称" className="w-full bg-slate-100 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-primary" />
-              </div>
-              <div className="rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-3 space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                      <div>
-                          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">流式输出 (Stream)</p>
-                          <p className="text-[9px] text-slate-300 mt-0.5">随这条预设独立保存</p>
-                      </div>
-                      <button
-                          type="button"
-                          aria-label="预设流式输出"
-                          aria-pressed={editPresetStream}
-                          onClick={() => setEditPresetStream(value => !value)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${editPresetStream ? 'bg-primary' : 'bg-slate-200'}`}
-                      >
-                          <span className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${editPresetStream ? 'translate-x-4' : 'translate-x-0.5'}`} />
-                      </button>
-                  </div>
-                  <div>
-                      <div className="flex items-center justify-between">
-                          <label htmlFor="edit-preset-temperature" className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">温度 (Temperature)</label>
-                          <span className="text-[10px] font-mono text-slate-400">{editPresetTemperature.toFixed(2)}</span>
-                      </div>
-                      <input
-                          id="edit-preset-temperature"
-                          type="range"
-                          min="0"
-                          max="2"
-                          step="0.05"
-                          value={editPresetTemperature}
-                          onChange={event => setEditPresetTemperature(parseFloat(event.target.value))}
-                          className="w-full accent-primary mt-1"
-                      />
-                  </div>
-                  <label className="block text-[10px] text-slate-400">私聊最大生成 Token
-                      <input type="number" min={1} step={1} value={editPresetMaxTokens} aria-label="预设最大生成 Token"
-                          onChange={event => { const n = Number(event.target.value); if (Number.isSafeInteger(n) && n > 0) setEditPresetMaxTokens(n); }}
-                          className="mt-1 w-full bg-white rounded-xl px-3 py-2 text-sm" />
-                  </label>
-              </div>
-              <button
-                  type="button"
-                  onClick={() => {
-                      setEditPresetUrl(localUrl);
-                      setEditPresetApiType(localApiType);
-                      setEditPresetKey(localKey);
-                      setEditPresetModel(localModel);
-                      setEditPresetStream(localStream);
-                      setEditPresetTemperature(localTemperature);
-                      setEditPresetMaxTokens(localMaxTokens);
-                      addToast('已填入当前配置', 'info');
-                  }}
-                  className="w-full py-2 bg-slate-100 text-slate-500 text-xs font-bold rounded-xl active:scale-95 transition-transform"
-              >
-                  用当前完整配置填入
-              </button>
-              <p className="text-[10px] text-slate-400 leading-relaxed">
-                  {editingPresetId && activePresetId === editingPresetId
-                      ? '这条正在使用中，保存后当前配置会一起换成新的值。'
-                      : '只改这条预设，当前生效的配置不受影响。'}
-              </p>
-          </div>
-      </Modal>
-
-      {/* 保存后问要不要存回预设 */}
-      <Modal
-          isOpen={!!presetWriteback}
-          title="存回预设？"
-          onClose={() => setPresetWriteback(null)}
-          footer={
-              <>
-                  <button onClick={() => setPresetWriteback(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl active:scale-95 transition-transform">不保存</button>
-                  <button onClick={confirmPresetWriteback} className="flex-1 py-3 bg-primary text-white font-bold rounded-2xl active:scale-95 transition-transform">保存</button>
-              </>
-          }
-      >
-          <div className="space-y-2 text-sm text-slate-600 leading-relaxed">
-              <p>
-                  当前配置已经和预设「{apiPresets.find(item => item.id === presetWriteback?.presetId)?.name ?? ''}」不一样了。
-              </p>
-              <p className="text-xs text-slate-400">
-                  若不保存，当前配置为临时配置，切换预设后消失。若保存，则用当前配置覆盖这条预设原来的内容。
-              </p>
-          </div>
-      </Modal>
 
       {/* 强制导出 Modal */}
       <Modal isOpen={showExportModal} title="备份下载" onClose={() => { revokeDownloadUrl(); setShowExportModal(false); }} footer={
@@ -3854,45 +3753,55 @@ const Settings: React.FC = () => {
               </div>
               <p className="text-sm font-bold text-slate-700">备份文件已生成！</p>
               <div className="text-left"><BackupMissingAssetsNotice items={exportMissingAssets} /></div>
-              <p className="text-xs text-slate-500">如果浏览器没有自动下载，请点击下方链接。</p>
-              {downloadUrl && <a href={downloadUrl} download={downloadFileName} className="text-primary text-sm underline block py-2">点击手动下载 .zip</a>}
+              <p className="text-xs text-slate-500">{IS_IOS_PACKAGE ? '如果没有自动保存，请点击下方链接。' : '如果浏览器没有自动下载，请点击下方链接。'}</p>
+              {downloadUrl && <a href={downloadUrl} download={downloadFileName} onClick={recordBackupOnce} className="text-primary text-sm underline block py-2">点击手动下载 .zip</a>}
           </div>
       </Modal>
 
-      {/* 实时感知配置 Modal */}
-      <Modal
+      {/* 实时感知全屏设置 */}
+      <SettingsDetailPage className="realtime-design" sectionLabel="实时感知"
           isOpen={showRealtimeModal}
-          title={USER_LOCATION_PAGE_TITLES[rtUserLocationPage]}
+          title={primaryAwarenessPage ? '实时感知' : USER_LOCATION_PAGE_TITLES[rtUserLocationPage]}
+          navigation={primaryAwarenessPage && <nav aria-label="感知分类" className="realtime-groups">
+              {awarenessGroups.map(group => <button type="button" key={group.label} disabled={rtUserLocationBusy}
+                  aria-current={group === awarenessGroup ? 'page' : undefined}
+                  onClick={() => { if (group !== awarenessGroup) setRtUserLocationPage(group.pages[0]); }}>
+                  {group.label}
+              </button>)}
+          </nav>}
           onClose={closeRealtimePage}
-          footer={rtUserLocationPage === 'main'
+          footer={primaryAwarenessPage
               ? <button disabled={rtUserLocationBusy} onClick={handleSaveRealtimeConfig} className="w-full py-3 bg-violet-500 text-white font-bold rounded-2xl shadow-lg disabled:opacity-40">保存配置</button>
               : <button disabled={rtUserLocationBusy} onClick={() => { if (rtUserLocationPage === 'about' || handleSaveUserLocation()) setRtUserLocationPage(getUserLocationParentPage(rtUserLocationPage)); }} className="w-full py-3 bg-sky-700 text-white font-bold rounded-2xl disabled:opacity-40">{rtUserLocationPage === 'about' ? '返回真实定位' : '保存并返回'}</button>}
       >
-          <div className="space-y-5 max-h-[60vh] overflow-y-auto no-scrollbar">
-              {rtUserLocationPage === 'main' && <UserHolidaySettings value={rtUserHolidays} onChange={setRtUserHolidays} />}
-              <UserLocationSettings characters={characters} value={rtUserLocation} onChange={setRtUserLocation} onSave={handleSaveUserLocation} page={rtUserLocationPage} onNavigate={setRtUserLocationPage} onBusyChange={setRtUserLocationBusy} userName={userProfile.name} />
-              {rtUserLocationPage === 'main' && <>
+          <div key={rtUserLocationPage} className={primaryAwarenessPage ? "h-full overflow-y-auto overscroll-contain" : ""}><div className={primaryAwarenessPage ? "amsg-detail-content space-y-5" : "space-y-5"}>
+              {primaryAwarenessPage && <nav aria-label={awarenessGroup.label + '功能'} className="realtime-items">
+                  {awarenessGroup.pages.map(id => <button key={id} type="button" disabled={rtUserLocationBusy}
+                      aria-current={id === rtUserLocationPage ? 'page' : undefined}
+                      onClick={() => setRtUserLocationPage(id)}>{id === 'location' ? '定位' : awarenessSections[id]}</button>)}
+              </nav>}
+              <div className="realtime-card space-y-3">
+              {rtUserLocationPage === 'holidays' && <UserHolidaySettings value={rtUserHolidays} onChange={setRtUserHolidays} />}
+              {!(rtUserLocationPage in awarenessSections) && <UserLocationSettings hideBack characters={characters} value={rtUserLocation} onChange={setRtUserLocation} onSave={handleSaveUserLocation} page={rtUserLocationPage} onNavigate={setRtUserLocationPage} onBusyChange={setRtUserLocationBusy} userName={userProfile.name} />}
+              {rtUserLocationPage === 'weather' && <>
               {/* 天气配置 */}
-              <div className="bg-emerald-50/50 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <Sun size={20} weight="fill" />
                           <span className="text-sm font-bold text-emerald-700">天气感知</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={rtWeatherEnabled} onChange={e => setRtWeatherEnabled(e.target.checked)} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用天气感知" checked={rtWeatherEnabled} onChange={e => setRtWeatherEnabled(e.target.checked)} />
                   </div>
                   {rtWeatherEnabled && (
                       <div className="space-y-2">
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">OpenWeatherMap API Key（可选）</label>
-                              <input type="password" value={rtWeatherKey} onChange={e => setRtWeatherKey(e.target.value)} className="w-full bg-white/80 border border-emerald-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="留空可选免费源 1 / 2，无需注册" />
+                              <ApiSecretInput value={rtWeatherKey} onApply={next => setRtWeatherKey(next)} className="w-full bg-white/80 border border-emerald-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="留空可选免费源 1 / 2，无需注册" />
                           </div>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">默认天气城市</label>
-                              <input type="text" value={rtWeatherCity} onChange={e => setRtWeatherCity(e.target.value)} className="w-full bg-white/80 border border-emerald-200 rounded-xl px-3 py-2 text-sm" placeholder="北京 / Beijing / Shanghai" />
+                              <ApiInput type="text" value={rtWeatherCity} onChange={e => setRtWeatherCity(e.target.value)} className="w-full bg-white/80 border border-emerald-200 rounded-xl px-3 py-2 text-sm" placeholder="北京 / Beijing / Shanghai" />
                           </div>
                           <WeatherSourceSettings city={rtWeatherCity} apiKey={rtWeatherKey} value={rtWeatherFreeSource} onChange={setRtWeatherFreeSource}
                               onTestResult={ok => trackEvent('测试天气数据源连接', { result: ok ? 'ok' : 'failed' })} />
@@ -3901,17 +3810,16 @@ const Settings: React.FC = () => {
                   )}
               </div>
 
+              </>}
+              {rtUserLocationPage === 'news' && <>
               {/* 新闻配置 */}
-              <div className="bg-blue-50/50 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <Newspaper size={20} weight="fill" />
                           <span className="text-sm font-bold text-blue-700">新闻热点</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={rtNewsEnabled} onChange={e => setRtNewsEnabled(e.target.checked)} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用新闻感知" checked={rtNewsEnabled} onChange={e => setRtNewsEnabled(e.target.checked)} />
                   </div>
                   {rtNewsEnabled && (
                       <div className="space-y-3">
@@ -3975,7 +3883,7 @@ const Settings: React.FC = () => {
 
               {/* Firecrawl 网页读取：方舟计划默认隐藏，代码与降级能力保留。 */}
               {SHOW_FIRECRAWL_ARK_UI && (
-              <div className="bg-amber-50/60 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2 min-w-0">
                           <PlugsConnected size={20} weight="fill" className="text-amber-600 shrink-0" />
@@ -4006,19 +3914,15 @@ const Settings: React.FC = () => {
                       </ol>
                   )}
 
-                  <input
-                      type="password"
+                  <ApiSecretInput
                       value={firecrawlKeyInput}
-                      onChange={e => {
-                          setFirecrawlKeyInput(e.target.value);
+                      onApply={next => {
+                          setFirecrawlKeyInput(next);
                           setFirecrawlCheckResult(null);
                           setFirecrawlUsage(null);
                       }}
                       className="w-full bg-white/90 border border-amber-200 rounded-xl px-3 py-2 text-sm font-mono"
                       placeholder="fc-..."
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck={false}
                   />
 
                   <div className="grid grid-cols-2 gap-2">
@@ -4060,33 +3964,32 @@ const Settings: React.FC = () => {
               </div>
               )}
 
+              </>}
+              {rtUserLocationPage === 'notion' && <>
               {/* Notion 配置 */}
-              <div className="bg-orange-50/50 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <NotePencil size={20} weight="fill" />
                           <span className="text-sm font-bold text-orange-700">Notion 日记</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={rtNotionEnabled} onChange={e => setRtNotionEnabled(e.target.checked)} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-orange-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用Notion" checked={rtNotionEnabled} onChange={e => setRtNotionEnabled(e.target.checked)} />
                   </div>
                   {rtNotionEnabled && (
                       <div className="space-y-2">
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Notion Integration Token</label>
-                              <input type="password" value={rtNotionKey} onChange={e => setRtNotionKey(e.target.value)} className="w-full bg-white/80 border border-orange-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="ntn_... 或 secret_..." />
+                              <ApiSecretInput value={rtNotionKey} onApply={next => setRtNotionKey(next)} className="w-full bg-white/80 border border-orange-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="ntn_... 或 secret_..." />
                           </div>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Database ID</label>
-                              <input type="text" value={rtNotionDbId} onChange={e => setRtNotionDbId(e.target.value)} className="w-full bg-white/80 border border-orange-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="从数据库URL复制" />
+                              <ApiInput type="text" value={rtNotionDbId} onChange={e => setRtNotionDbId(e.target.value)} className="w-full bg-white/80 border border-orange-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="从数据库URL复制" />
                           </div>
                           <button onClick={testNotionApi} className="w-full py-2 bg-orange-100 text-orange-600 text-xs font-bold rounded-xl active:scale-95 transition-transform">测试Notion连接</button>
                           {renderRtTestStatus('notion')}
                           <div className="border-t border-orange-200/50 pt-2 mt-2">
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">笔记数据库 ID（可选）</label>
-                              <input type="text" value={rtNotionNotesDbId} onChange={e => setRtNotionNotesDbId(e.target.value)} className="w-full bg-white/80 border border-orange-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="用户日常笔记的数据库ID" />
+                              <ApiInput type="text" value={rtNotionNotesDbId} onChange={e => setRtNotionNotesDbId(e.target.value)} className="w-full bg-white/80 border border-orange-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="用户日常笔记的数据库ID" />
                               <p className="text-[10px] text-orange-500/60 leading-relaxed mt-1">
                                   填写后角色可以偶尔看到你的笔记标题，温馨地提起你写的内容。留空则不启用。
                               </p>
@@ -4101,39 +4004,38 @@ const Settings: React.FC = () => {
                   )}
               </div>
 
+              </>}
+              {rtUserLocationPage === 'feishu' && <>
               {/* 飞书配置 (中国区替代) */}
-              <div className="bg-indigo-50/50 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <Notebook size={20} weight="fill" />
                           <span className="text-sm font-bold text-indigo-700">飞书日记</span>
                           <span className="text-[9px] bg-indigo-100 text-indigo-500 px-1.5 py-0.5 rounded-full">中国区</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={rtFeishuEnabled} onChange={e => setRtFeishuEnabled(e.target.checked)} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用飞书" checked={rtFeishuEnabled} onChange={e => setRtFeishuEnabled(e.target.checked)} />
                   </div>
-                  <p className="text-[10px] text-indigo-500/70 leading-relaxed">
-                      Notion 的中国区替代方案，无需翻墙。使用飞书多维表格存储日记。
-                  </p>
                   {rtFeishuEnabled && (
                       <div className="space-y-2">
+                          <p className="text-[10px] text-indigo-500/70 leading-relaxed">
+                              Notion 的中国区替代方案，无需翻墙。使用飞书多维表格存储日记。
+                          </p>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">飞书 App ID</label>
-                              <input type="text" value={rtFeishuAppId} onChange={e => setRtFeishuAppId(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="cli_xxxxxxxx" />
+                              <ApiInput type="text" value={rtFeishuAppId} onChange={e => setRtFeishuAppId(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="cli_xxxxxxxx" />
                           </div>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">飞书 App Secret</label>
-                              <input type="password" value={rtFeishuAppSecret} onChange={e => setRtFeishuAppSecret(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="xxxxxxxxxxxxxxxx" />
+                              <ApiSecretInput value={rtFeishuAppSecret} onApply={next => setRtFeishuAppSecret(next)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="xxxxxxxxxxxxxxxx" />
                           </div>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">多维表格 App Token</label>
-                              <input type="text" value={rtFeishuBaseId} onChange={e => setRtFeishuBaseId(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="从多维表格URL中获取" />
+                              <ApiInput type="text" value={rtFeishuBaseId} onChange={e => setRtFeishuBaseId(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="从多维表格URL中获取" />
                           </div>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">数据表 Table ID</label>
-                              <input type="text" value={rtFeishuTableId} onChange={e => setRtFeishuTableId(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="tblxxxxxxxx" />
+                              <ApiInput type="text" value={rtFeishuTableId} onChange={e => setRtFeishuTableId(e.target.value)} className="w-full bg-white/80 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="tblxxxxxxxx" />
                           </div>
                            <button onClick={testFeishuApi} className="w-full py-2 bg-indigo-100 text-indigo-600 text-xs font-bold rounded-xl active:scale-95 transition-transform">测试读取连接</button>
                           {renderRtTestStatus('feishu')}
@@ -4152,82 +4054,77 @@ const Settings: React.FC = () => {
                   )}
               </div>
 
-              {/* 小红书自动化 */}
-              <div className="bg-red-50/50 p-4 rounded-2xl space-y-3">
-                  <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                          <Book size={20} weight="fill" />
-                          <span className="text-sm font-bold text-red-700">小红书 · 本地</span>
-                          <span className="text-[9px] bg-red-100 text-red-500 px-1.5 py-0.5 rounded-full">MCP 兼容 / Skills</span>
-                      </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={rtXhsMcpEnabled && rtXhsMode === 'local'} onChange={e => { if (e.target.checked) { setRtXhsMcpEnabled(true); setRtXhsEnabled(true); setRtXhsMode('local'); } else { setRtXhsMcpEnabled(false); setRtXhsEnabled(false); } }} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-red-500"></div>
-                      </label>
-                  </div>
-                  <p className="text-[10px] text-red-500/70 leading-relaxed">
-                      本地模式继续可用：xiaohongshu-mcp 走 MCP 协议，xhs-bridge / Skills 走本地 /api。MCP 保留兼容，但不再承诺随其上游版本持续适配；新配置建议使用下方持续维护的 Lite。
-                  </p>
-                  {rtXhsMcpEnabled && rtXhsMode === 'local' && (
-                      <div className="space-y-2">
-                          <div>
-                              <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">服务器 URL</label>
-                              <input value={rtXhsLocalUrl} onChange={e => setRtXhsLocalUrl(e.target.value)} className="w-full bg-white/80 border border-red-200 rounded-xl px-3 py-2 text-[11px] font-mono" placeholder="http://localhost:18060/mcp" />
-                          </div>
-                          <button onClick={testXhsMcp} className="w-full py-2 bg-red-100 text-red-600 text-xs font-bold rounded-xl active:scale-95 transition-transform">测试连接</button>
-                          {renderRtTestStatus('xhs-local')}
-                          <div className="grid grid-cols-2 gap-2">
-                              <div>
-                                  <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">小红书昵称</label>
-                                  <input value={rtXhsNickname} onChange={e => setRtXhsNickname(e.target.value)} className="w-full bg-white/80 border border-red-200 rounded-xl px-3 py-2 text-[11px]" placeholder="手动填写" />
-                              </div>
-                              <div>
-                                  <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">用户 ID</label>
-                                  <input value={rtXhsUserId} onChange={e => setRtXhsUserId(e.target.value)} className="w-full bg-white/80 border border-red-200 rounded-xl px-3 py-2 text-[11px] font-mono" placeholder="可选，用于查看主页" />
-                              </div>
-                          </div>
-                          <p className="text-[10px] text-red-500/70 leading-relaxed">
-                              <b>MCP 模式:</b> 下载 xiaohongshu-mcp + 运行脚本，URL 填 http://localhost:18060/mcp（代理则 18061/mcp）<br/>
-                              <b>Skills 模式:</b> URL 填 http://localhost:18061/api（需 Python + xhs-bridge.mjs，额外支持视频/长文）<br/>
-                              系统按 URL 结尾自动判断（/mcp 或 /api）。
-                          </p>
-                      </div>
-                  )}
-              </div>
-
+              </>}
+              {rtUserLocationPage === 'xhs' && <>
               {/* 小红书 Lite (云端) */}
-              <div className="bg-rose-50/60 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <Book size={20} weight="fill" />
                           <span className="text-sm font-bold text-rose-700">小红书 Lite</span>
-                          <span className="text-[9px] bg-rose-100 text-rose-500 px-1.5 py-0.5 rounded-full">持续维护</span>
+                          <span className="text-[9px] bg-rose-100 text-rose-500 px-1.5 py-0.5 rounded-full">推荐</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={rtXhsMcpEnabled && rtXhsMode === 'lite'} onChange={e => { if (e.target.checked) { if (!window.confirm(XHS_RISK_TEXT + '\n\n确定要开启吗？')) return; setRtXhsMcpEnabled(true); setRtXhsEnabled(true); setRtXhsMode('lite'); } else { setRtXhsMcpEnabled(false); setRtXhsEnabled(false); } }} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-rose-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用小红书 Lite" checked={rtXhsMcpEnabled && rtXhsMode === 'lite'} onChange={async e => {
+                          if (e.target.checked) {
+                              const ok = await requestConfirm({
+                                  title: '启用小红书 Lite 风险提示',
+                                  message: XHS_RISK_TEXT,
+                                  confirmText: '确认开启',
+                                  variant: 'warning',
+                              });
+                              if (!ok) return;
+                              setRtXhsMcpEnabled(true); setRtXhsEnabled(true); setRtXhsMode('lite');
+                          } else {
+                              setRtXhsMcpEnabled(false); setRtXhsEnabled(false);
+                          }
+                      }} />
                   </div>
-                  <p className="text-[10px] text-rose-500/70 leading-relaxed">
-                      免电脑、免扫码：粘贴一次小红书 / RedNote cookie，即可搜索、浏览、看详情及互动；国内小红书还支持发帖(带图)。地址已内置，无需填写。
-                  </p>
-                  <p className="text-[10px] text-amber-700 leading-relaxed bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5">{XHS_RISK_TEXT}</p>
                   {rtXhsMcpEnabled && rtXhsMode === 'lite' && (
                       <div className="space-y-2">
+                          <p className="text-[10px] text-rose-500/70 leading-relaxed">
+                              免电脑、免扫码：粘贴一次小红书 / RedNote cookie，即可搜索、浏览、看详情及互动；国内小红书还支持发帖(带图)。地址已内置，无需填写。
+                          </p>
+                          <p className="text-[10px] text-amber-700 leading-relaxed bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5">{XHS_RISK_TEXT}</p>
                           <div>
-                              <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">小红书 Cookie</label>
-                              <textarea value={rtXhsCookie} onChange={e => { setRtXhsCookie(e.target.value); setRtXhsPlatform(undefined); }} rows={2} className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[10px] font-mono resize-y" placeholder="a1=...; web_session=...; （从浏览器登录后复制完整 cookie）" />
+                              <div className="flex items-center justify-between mb-1">
+                                  <label className="text-[10px] font-bold text-slate-400 uppercase block">小红书 Cookie</label>
+                                  {rtXhsCookie.trim() && showRtXhsCookie ? (
+                                      <button type="button" onClick={() => setShowRtXhsCookie(false)} className="text-[10px] font-medium text-rose-500 hover:text-rose-700">
+                                          隐藏
+                                      </button>
+                                  ) : null}
+                              </div>
+                              {rtXhsCookie.trim() && !showRtXhsCookie ? (
+                                  <div className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[11px] text-slate-500 flex items-center justify-between">
+                                      <span>已填写（{rtXhsCookie.trim().length} 字符，已隐藏防截屏泄露）</span>
+                                      <button type="button" onClick={() => setShowRtXhsCookie(true)} className="text-[10px] font-bold text-rose-500 shrink-0 ml-2">显示 / 编辑</button>
+                                  </div>
+                              ) : (
+                                  <ApiTextarea
+                                      value={rtXhsCookie}
+                                      onFocus={() => setShowRtXhsCookie(true)}
+                                      onChange={e => {
+                                          const next = e.target.value;
+                                          setRtXhsCookie(next);
+                                          setRtXhsPlatform(undefined);
+                                          setShowRtXhsCookie(Boolean(next.trim()));
+                                      }}
+                                      rows={2}
+                                      className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[10px] font-mono resize-y"
+                                      placeholder="a1=...; web_session=...; （从浏览器登录后复制完整 cookie）"
+                                  />
+                              )}
                           </div>
                           <button onClick={testXhsMcp} className="w-full py-2 bg-rose-100 text-rose-600 text-xs font-bold rounded-xl active:scale-95 transition-transform">测试连接</button>
                           {renderRtTestStatus('xhs-lite')}
                           <div className="grid grid-cols-2 gap-2">
                               <div>
                                   <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">小红书昵称</label>
-                                  <input value={rtXhsNickname} onChange={e => setRtXhsNickname(e.target.value)} className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[11px]" placeholder="测试连接后自动获取" />
+                                  <ApiInput value={rtXhsNickname} onChange={e => setRtXhsNickname(e.target.value)} className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[11px]" placeholder="测试连接后自动获取" />
                               </div>
                               <div>
                                   <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">用户 ID</label>
-                                  <input value={rtXhsUserId} onChange={e => setRtXhsUserId(e.target.value)} className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[11px] font-mono" placeholder="自动获取" />
+                                  <ApiInput value={rtXhsUserId} onChange={e => setRtXhsUserId(e.target.value)} className="w-full bg-white/80 border border-rose-200 rounded-xl px-3 py-2 text-[11px] font-mono" placeholder="自动获取" />
                               </div>
                           </div>
                           <div>
@@ -4245,28 +4142,63 @@ const Settings: React.FC = () => {
                       </div>
                   )}
               </div>
-
+              <div className="space-y-3 border-t border-slate-200 pt-3 text-slate-600">
+                  <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                          <Book size={20} weight="fill" />
+                          <span className="text-sm font-bold text-slate-700">旧版本地接入 · MCP / Skills</span>
+                      </div>
+                      <AwarenessSwitch aria-label="启用旧版本地服务" checked={rtXhsMcpEnabled && rtXhsMode === 'local'} onChange={e => { if (e.target.checked) { setRtXhsMcpEnabled(true); setRtXhsEnabled(true); setRtXhsMode('local'); } else { setRtXhsMcpEnabled(false); setRtXhsEnabled(false); } }} />
+                  </div>
+                  {rtXhsMcpEnabled && rtXhsMode === 'local' && (
+                      <div className="space-y-2">
+                          <p className="text-[10px] text-slate-500 leading-relaxed">
+                              供已有本地服务的用户继续使用。首次接入请选上方的小红书 Lite。
+                          </p>
+                          <div>
+                              <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">服务器 URL</label>
+                              <ApiInput value={rtXhsLocalUrl} onChange={e => setRtXhsLocalUrl(e.target.value)} className="w-full bg-white/80 border border-slate-200 rounded-xl px-3 py-2 text-[11px] font-mono" placeholder="http://localhost:18060/mcp" />
+                          </div>
+                          <button onClick={testXhsMcp} className="w-full py-2 bg-slate-100 text-slate-600 text-xs font-bold rounded-xl active:scale-95 transition-transform">测试连接</button>
+                          {renderRtTestStatus('xhs-local')}
+                          <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                  <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">小红书昵称</label>
+                                  <ApiInput value={rtXhsNickname} onChange={e => setRtXhsNickname(e.target.value)} className="w-full bg-white/80 border border-slate-200 rounded-xl px-3 py-2 text-[11px]" placeholder="手动填写" />
+                              </div>
+                              <div>
+                                  <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">用户 ID</label>
+                                  <ApiInput value={rtXhsUserId} onChange={e => setRtXhsUserId(e.target.value)} className="w-full bg-white/80 border border-slate-200 rounded-xl px-3 py-2 text-[11px] font-mono" placeholder="可选，用于查看主页" />
+                              </div>
+                          </div>
+                          <p className="text-[10px] text-slate-500 leading-relaxed">
+                              <b>MCP 模式:</b> 下载 xiaohongshu-mcp + 运行脚本，URL 填 http://localhost:18060/mcp（代理则 18061/mcp）<br/>
+                              <b>Skills 模式:</b> URL 填 http://localhost:18061/api（需 Python + xhs-bridge.mjs，额外支持视频/长文）<br/>
+                              系统按 URL 结尾自动判断（/mcp 或 /api）。
+                          </p>
+                      </div>
+                  )}
+              </div>
+              </>}
+              {rtUserLocationPage === 'orders' && <>
               {/* 麦当劳 MCP */}
-              <div className="bg-yellow-50/60 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <ForkKnife size={20} weight="fill" className="text-yellow-600" />
                           <span className="text-sm font-bold text-yellow-700">麦当劳</span>
                           <span className="text-[9px] bg-yellow-100 text-yellow-700 px-1.5 py-0.5 rounded-full">官方 MCP</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={mcdEnabled} onChange={e => handleMcdEnabledChange(e.target.checked)} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-yellow-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用麦当劳" checked={mcdEnabled} onChange={e => handleMcdEnabledChange(e.target.checked)} />
                   </div>
-                  <p className="text-[10px] text-yellow-700/70 leading-relaxed">
-                      启用后，在聊天里点 + 号 → 第二页 → 麦当劳，发送"麦请求"激活，角色就能为你查菜单、查门店、点麦乐送/到店取餐/团餐、积分兑券、查活动。
-                  </p>
                   {mcdEnabled && (
                       <div className="space-y-2">
+                          <p className="text-[10px] text-yellow-700/70 leading-relaxed">
+                              启用后，在聊天里点 + 号 → 第二页 → 麦当劳，发送"麦请求"激活，角色就能为你查菜单、查门店、点麦乐送/到店取餐/团餐、积分兑券、查活动。
+                          </p>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">MCP Token (个人)</label>
-                              <input type="password" value={mcdToken} onChange={e => handleMcdTokenChange(e.target.value)} className="w-full bg-white/80 border border-yellow-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="去 open.mcd.cn/mcp 申请" />
+                              <ApiSecretInput value={mcdToken} onApply={next => handleMcdTokenChange(next)} className="w-full bg-white/80 border border-yellow-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="去 open.mcd.cn/mcp 申请" />
                           </div>
                           <button onClick={testMcdApi} disabled={mcdTesting} className="w-full py-2 bg-yellow-100 text-yellow-700 text-xs font-bold rounded-xl active:scale-95 transition-transform disabled:opacity-60">
                               {mcdTesting ? '测试中…' : '测试连接'}
@@ -4286,27 +4218,25 @@ const Settings: React.FC = () => {
                   )}
               </div>
 
+              <hr className="border-slate-200" />
               {/* 瑞幸 MCP */}
-              <div className="bg-blue-50/60 p-4 rounded-2xl space-y-3">
+              <div className="space-y-3">
                   <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                           <Coffee size={20} weight="fill" className="text-blue-600" />
                           <span className="text-sm font-bold text-blue-700">瑞幸咖啡</span>
                           <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded-full">官方 MCP</span>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" checked={luckinEnabled} onChange={e => handleLuckinEnabledChange(e.target.checked)} className="sr-only peer" />
-                          <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                      </label>
+                      <AwarenessSwitch aria-label="启用瑞幸" checked={luckinEnabled} onChange={e => handleLuckinEnabledChange(e.target.checked)} />
                   </div>
-                  <p className="text-[10px] text-blue-700/70 leading-relaxed">
-                      启用后，在聊天里点 + 号 → 第二页 → 瑞一杯，发送"瑞一杯"激活，角色就能为你查门店、搜咖啡、选规格、下单到店自提、查取餐码。
-                  </p>
                   {luckinEnabled && (
                       <div className="space-y-2">
+                          <p className="text-[10px] text-blue-700/70 leading-relaxed">
+                              启用后，在聊天里点 + 号 → 第二页 → 瑞一杯，发送"瑞一杯"激活，角色就能为你查门店、搜咖啡、选规格、下单到店自提、查取餐码。
+                          </p>
                           <div>
                               <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">MCP Token (个人)</label>
-                              <input type="password" value={luckinToken} onChange={e => handleLuckinTokenChange(e.target.value)} className="w-full bg-white/80 border border-blue-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="去 open.lkcoffee.com 登录后复制" />
+                              <ApiSecretInput value={luckinToken} onApply={next => handleLuckinTokenChange(next)} className="w-full bg-white/80 border border-blue-200 rounded-xl px-3 py-2 text-sm font-mono" placeholder="去 open.lkcoffee.com 登录后复制" />
                           </div>
                           <button onClick={testLuckinApi} disabled={luckinTesting} className="w-full py-2 bg-blue-100 text-blue-700 text-xs font-bold rounded-xl active:scale-95 transition-transform disabled:opacity-60">
                               {luckinTesting ? '测试中…' : '测试连接'}
@@ -4326,8 +4256,9 @@ const Settings: React.FC = () => {
                   )}
               </div>
               </>}
-          </div>
-      </Modal>
+              </div>
+          </div></div>
+      </SettingsDetailPage>
 
       {/* 通用 MCP 管理（从实时感知里独立出来） */}
       <Modal isOpen={showMcpModal} title="MCP" onClose={() => { setShowMcpModal(false); flushMcpToolConfigSync(); }}>
@@ -4442,27 +4373,32 @@ const Settings: React.FC = () => {
           </div>
       </Modal>
 
-      <PushVapidSettingsModal
-        open={showVapidModal}
-        onClose={() => { setShowVapidModal(false); setVapidReadyTick((n) => n + 1); }}
-      />
-      <ActiveMsgGlobalSettingsModal
-        isOpen={showAmsg2Modal}
-        onClose={() => setShowAmsg2Modal(false)}
+      {amsgPage && <ActiveMsgSettingsPages
+        initialPage={amsgPage}
+        onClose={() => { setAmsgPage(null); if (entry === 'amsg2') floating?.close(); }}
+        onRestoreBackup={() => {
+            // This is explicit navigation to restore, not a return to the AMSG entry.
+            amsgEntryFocus.current = null;
+            setAmsgPage(null);
+            if (floating) floating.open('backup');
+            else requestSettingsFocus('backup');
+        }}
         addToast={addToast}
         realtimeConfig={realtimeConfig}
-        onOpenVapid={() => { setShowAmsg2Modal(false); setShowVapidModal(true); }}
-        onOpenCloudData={() => { setShowAmsg2Modal(false); setShowAmsgCloudData(true); }}
-      />
-      <AmsgCloudDataModal
-        isOpen={showAmsgCloudData}
-        onClose={() => setShowAmsgCloudData(false)}
         characters={characters}
-        addToast={addToast}
-      />
+        characterGroups={characterGroups}
+        characterSettings={{ apiConfig, userProfile, groups, onSave: (id, updater) => updateCharacter(id, previous => ({ activeMsg2Config: updater(previous.activeMsg2Config) })) }}
+        onToggleGlobalEnabled={handleToggleAmsg2Global}
+        onReenabledAfterConnect={() => void flushAmsg2AfterReenable({ characters, userProfile, groups, realtimeConfig, apiConfig })}
+      />}
 
+      {confirmDialog}
     </div>
   );
 };
 
-export default Settings;
+// Initialise editable drafts only after persisted settings have been restored.
+export default function SettingsEntry() {
+    const { isDataLoaded } = useOS();
+    return isDataLoaded ? <Settings /> : <div role="status">正在读取设置…</div>;
+}

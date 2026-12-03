@@ -9,11 +9,12 @@ import { useMusic, musicApi, toHttps, Song } from '../../context/MusicContext';
 import {
   C, Sparkle, MizuHeader, BokehBg, MiniPlayer,
 } from './MusicUI';
-import { MagnifyingGlass, Gear, User as UserIcon } from '@phosphor-icons/react';
+import { MagnifyingGlass, Gear, User as UserIcon, MusicNote } from '@phosphor-icons/react';
 import NeteaseLoginPanel from './NeteaseLoginPanel';
 import TokenImg from '../../components/os/TokenImg';
 import { isBlobRef } from '../../utils/blobRef';
 import { trackEvent } from '../../utils/analytics';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 
 interface Playlist {
   id: number;
@@ -35,8 +36,23 @@ interface Props {
   onOpenPlayer: () => void;
   onOpenSearch?: () => void;
   onOpenSettings?: () => void;
+  onOpenLocal?: () => void;
   onVisitChar?: (charId: string) => void;
 }
+
+const LocalLibraryEntry: React.FC<{ onOpen: () => void }> = ({ onOpen }) => (
+  <button
+    onClick={onOpen}
+    className="w-full rounded-2xl shizuku-glass p-3 flex items-center gap-3 transition-all active:scale-[0.99]"
+  >
+    <div className="w-10 h-10 rounded-xl flex items-center justify-center"
+      style={{ background: `linear-gradient(135deg, ${C.glow}50, ${C.lavender}40)`, border: `1px solid ${C.glow}60` }}>
+      <MusicNote size={18} color={C.primary} weight="duotone" />
+    </div>
+    <div className="flex-1 text-left text-sm" style={{ color: C.text }}>本地音乐</div>
+    <span className="text-[12px]" style={{ color: C.accent }}>→</span>
+  </button>
+);
 
 // ─── 「一起写的歌」本地专辑卡 — 写歌 App 同步过来的 ACE-Step / MiniMax 出歌 ───
 interface LocalAlbumCardProps {
@@ -46,7 +62,7 @@ interface LocalAlbumCardProps {
   currentId: number | null;
   playing: boolean;
   onPlay: (song: Song, idx: number) => void;
-  onRemove: (id: number) => void;
+  onRemove: (song: Song) => void;
 }
 const LocalAlbumCard: React.FC<LocalAlbumCardProps> = ({ songs, expanded, setExpanded, currentId, playing, onPlay, onRemove }) => (
   <div
@@ -135,12 +151,7 @@ const LocalAlbumCard: React.FC<LocalAlbumCardProps> = ({ songs, expanded, setExp
                 </div>
               </button>
               <button
-                onClick={() => {
-                  if (typeof window !== 'undefined' && window.confirm(`从专辑移除《${s.name}》？`)) {
-                    onRemove(s.id);
-                    trackEvent('从本地专辑移除一首歌');
-                  }
-                }}
+                onClick={() => onRemove(s)}
                 className="text-[10px] px-1.5 py-0.5 rounded shrink-0 transition-colors"
                 style={{ color: C.faint }}
                 title="移除"
@@ -155,15 +166,27 @@ const LocalAlbumCard: React.FC<LocalAlbumCardProps> = ({ songs, expanded, setExp
   </div>
 );
 
-const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearch, onOpenSettings, onVisitChar }) => {
+const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearch, onOpenSettings, onOpenLocal, onVisitChar }) => {
   const { addToast, characters, userProfile } = useOS();
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
   const {
-    cfg, setCfg, profile, refreshProfile, playSong,
+    cfg, setCfg, profile, profileLoading, retryAccount, playSong,
     current, playing, togglePlay, nextSong, prevSong,
     listeningTogetherWith, removeListeningPartner,
     localAlbumSongs, removeLocalSong,
     regeneratingId, regeneratingStatus,
   } = useMusic();
+  const handleRemoveLocalSong = useCallback(async (song: Song) => {
+    const confirmed = await requestConfirm({
+      title: '从专辑移除歌曲？',
+      message: `确定从「一起写的歌」移除《${song.name}》吗？`,
+      confirmText: '移除',
+      variant: 'danger',
+    });
+    if (!confirmed) return;
+    removeLocalSong(song.id);
+    trackEvent('从本地专辑移除一首歌');
+  }, [requestConfirm, removeLocalSong]);
   const [localAlbumExpanded, setLocalAlbumExpanded] = useState(false);
   const [showNeteaseLogin, setShowNeteaseLogin] = useState(false);
 
@@ -313,21 +336,26 @@ const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearc
     setCfg({ ...curCfg, cookie: '' });
     toastRef.current('已退出', 'success');
     trackEvent('退出网易云登录');
-    await refreshProfile();
-  }, [setCfg, refreshProfile]);
+  }, [setCfg]);
 
-  // 未登录 → 默认展示「一起写的歌」本地专辑 + 网易云登录入口；
-  // 没本地专辑 → 直接进登录面板（保持原来体验）。
+  // 未登录 → 默认展示「一起写的歌」本地专辑、本地音乐入口和网易云登录入口；
+  // 两者都没有 → 直接进登录面板。
   // ⚠️ 所有 hooks 必须在这个 early-return **之前** 声明完。
+  if (profileLoading) return (
+    <div className="flex flex-col h-full">
+      <MizuHeader title="My Cloud" onBack={onBack} />
+      <p role="status" className="m-auto text-sm" style={{ color: C.muted }}>正在读取网易云账号…</p>
+    </div>
+  );
   if (!cfg.cookie || !profile) {
-    if (localAlbumSongs.length === 0 || showNeteaseLogin) {
+    const hasLocalEntries = localAlbumSongs.length > 0 || !!onOpenLocal;
+    if (!hasLocalEntries || showNeteaseLogin) {
       return (
         <NeteaseLoginPanel
-          onBack={localAlbumSongs.length > 0 ? () => setShowNeteaseLogin(false) : onBack}
-          onLoggedIn={async (cookie) => {
+          onBack={hasLocalEntries ? () => setShowNeteaseLogin(false) : onBack}
+          onLoggedIn={(cookie) => {
+            if (cookie === cfgRef.current.cookie) retryAccount();
             setCfg({ ...cfgRef.current, cookie });
-            await new Promise(r => setTimeout(r, 300));
-            await refreshProfile();
             toastRef.current('登录成功', 'success');
             setShowNeteaseLogin(false);
           }}
@@ -342,18 +370,21 @@ const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearc
         <MizuHeader title="My Cloud" onBack={onBack} />
         <div className="relative z-10 flex-1 overflow-y-auto pb-24 px-3 pt-3 shizuku-scrollbar">
           {/* 本地专辑卡 */}
-          <LocalAlbumCard
-            songs={localAlbumSongs}
-            expanded={localAlbumExpanded}
-            setExpanded={setLocalAlbumExpanded}
-            currentId={current?.id ?? null}
-            playing={playing}
-            onPlay={(s, idx) => {
-              playSong(s, { alsoSetQueue: true, replaceQueue: localAlbumSongs, startIdx: idx });
-              trackEvent('播放「我的」页列表里的一首歌', { source: 'local' });
-            }}
-            onRemove={removeLocalSong}
-          />
+          {localAlbumSongs.length > 0 && (
+            <LocalAlbumCard
+              songs={localAlbumSongs}
+              expanded={localAlbumExpanded}
+              setExpanded={setLocalAlbumExpanded}
+              currentId={current?.id ?? null}
+              playing={playing}
+              onPlay={(s, idx) => {
+                playSong(s, { alsoSetQueue: true, replaceQueue: localAlbumSongs, startIdx: idx });
+                trackEvent('播放「我的」页列表里的一首歌', { source: 'local' });
+              }}
+              onRemove={(s) => void handleRemoveLocalSong(s)}
+            />
+          )}
+          {onOpenLocal && <div className={localAlbumSongs.length > 0 ? 'mt-3' : ''}><LocalLibraryEntry onOpen={onOpenLocal} /></div>}
           {/* 登录入口卡 */}
           <button
             onClick={() => setShowNeteaseLogin(true)}
@@ -387,6 +418,7 @@ const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearc
             regenStatus={current.id === regeneratingId ? regeneratingStatus : undefined}
           />
         )}
+        {confirmDialog}
       </div>
     );
   }
@@ -641,6 +673,7 @@ const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearc
 
         {tab === 'playlist' && (
           <div className="px-3 mt-3 space-y-2">
+            {onOpenLocal && <LocalLibraryEntry onOpen={onOpenLocal} />}
             {localAlbumSongs.length > 0 && (
               <LocalAlbumCard
                 songs={localAlbumSongs}
@@ -652,7 +685,7 @@ const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearc
                   playSong(s, { alsoSetQueue: true, replaceQueue: localAlbumSongs, startIdx: idx });
                   trackEvent('播放「我的」页列表里的一首歌', { source: 'local' });
                 }}
-                onRemove={removeLocalSong}
+                onRemove={(s) => void handleRemoveLocalSong(s)}
               />
             )}
             {playlists.length === 0 && !loading && localAlbumSongs.length === 0 && (
@@ -780,6 +813,7 @@ const NeteaseProfilePage: React.FC<Props> = ({ onBack, onOpenPlayer, onOpenSearc
           regenStatus={current.id === regeneratingId ? regeneratingStatus : undefined}
         />
       )}
+      {confirmDialog}
     </div>
   );
 };

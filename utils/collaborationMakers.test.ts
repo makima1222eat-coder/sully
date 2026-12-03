@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseStandardWorldbook, serializeSullyWorldbook, upsertMountedWorldbooks } from './worldbook';
 import {
   COLLABORATION_MAKER_MAP,
   buildInstallablePreviewDocument,
@@ -9,6 +10,18 @@ import {
 } from '../features/collaboration/makers';
 
 describe('collaboration installable makers', () => {
+  it('installs the worldbook example exactly as prompted and round-trips it with native titles', () => {
+    const [artifact] = parseInstallableArtifactBlocks(COLLABORATION_MAKER_MAP.worldbook.prompt).artifacts;
+    expect(artifact.payload).toMatchObject({ format: 'sullyos-worldbook', version: 1 });
+    expect(validateInstallableArtifact(artifact)).toEqual([]);
+    const books = installableToWorldbooks(artifact);
+    expect(books[0]).toMatchObject({ title: '条目标题', content: '完整设定正文', category: '世界书分类名' });
+    expect(books[0].sourceUid).toBeUndefined();
+    const exported = serializeSullyWorldbook(books);
+    expect(JSON.parse(exported).worldbook.entries['0'].comment).toBe('条目标题');
+    expect(parseStandardWorldbook(exported, '复原')[0].sourceUid).toBeUndefined();
+    expect(validateInstallableArtifact({ ...artifact, payload: { ...artifact.payload, version: 333 } }).join()).toContain('暂不支持');
+  });
   it('whitebox defaults to core content while accepting optional card styles',()=>{
     const css='.sully-psyche-body{color:#345!important}.sully-chat-card[data-card-kind="world_card"] .sully-chat-card-surface{border-radius:12px}';
     expect(validateInstallableArtifact({kind:'whitebox-css',title:'完整白框',payload:{css}})).toEqual([]);
@@ -55,9 +68,9 @@ title: 夜航日记
     const patch = installableToThemePatch({
       kind: 'appearance-preset',
       title: '清晨',
-      payload: { theme: { hue: 32, darkMode: false, chatHeaderStyle: 'minimal', apiKey: 'must-not-pass' } },
+      payload: { theme: { hue: 32, darkMode: false, chatHeaderStyle: 'minimal', chatTimestampPosition: 'top_center', apiKey: 'must-not-pass' } },
     });
-    expect(patch).toEqual({ hue: 32, darkMode: false, chatHeaderStyle: 'minimal' });
+    expect(patch).toEqual({ hue: 32, darkMode: false, chatHeaderStyle: 'minimal', chatTimestampPosition: 'top_center' });
     expect(JSON.stringify(patch)).not.toContain('apiKey');
 
     const worldbooks = installableToWorldbooks({
@@ -91,6 +104,44 @@ title: 夜航日记
     expect(validateInstallableArtifact({ kind: 'worldbook', title: '空书', payload: { category: '空书', entries: {} } })).toContain('世界书里没有条目。');
   });
 
+  it('keeps valid entry scenes through validate, preview, install, mount and export; anything else means all scenes', () => {
+    const reply = [
+      '跑团用的设定好了。',
+      '```sully-artifact',
+      'kind: worldbook',
+      'title: 雾港跑团',
+      '---',
+      JSON.stringify({
+        category: '雾港跑团',
+        format: 'sullyos-worldbook',
+        version: 1,
+        worldbook: { entries: {
+          '0': { comment: '骰子规则', content: '检定用 d20。', constant: true, key: [], scenes: ['apps.trpg'] },
+          '1': { comment: '雾港', content: '港口终年起雾。', constant: true, key: [], scenes: ['apps', 'future.scene'] },
+          '2': { comment: '封存', content: '暂不使用。', constant: true, key: [], scenes: [] },
+          '3': { comment: '通用', content: '不限场景。', constant: true, key: [] },
+          '4': { comment: '写错了', content: '场景不是数组。', constant: true, key: [], scenes: 'apps.trpg' },
+        } },
+      }),
+      '```',
+    ].join('\n');
+    const { artifacts: [artifact] } = parseInstallableArtifactBlocks(reply);
+    expect(validateInstallableArtifact(artifact)).toEqual([]);
+    expect(buildInstallablePreviewDocument(artifact)).toContain('5 个条目');
+    const books = installableToWorldbooks(artifact);
+    expect(books.map(book => book.scenes)).toEqual([['apps.trpg'], ['apps', 'future.scene'], [], undefined, undefined]);
+    // 安装时挂给角色走的挂载缓存也要带着场景，生成时读的是它。
+    expect(upsertMountedWorldbooks([], books).map(book => book.scenes)).toEqual(books.map(book => book.scenes));
+    const restored = parseStandardWorldbook(serializeSullyWorldbook(books), '复原');
+    expect(restored.map(book => book.scenes)).toEqual(books.map(book => book.scenes));
+
+    // 酒馆格式（顶层 entries）不带场景字段，装上就是所有场景。
+    const tavern = installableToWorldbooks({
+      kind: 'worldbook', title: '旧作', payload: { category: '旧作', entries: { '0': { comment: 'a', content: 'b', scenes: ['apps.trpg'] } } },
+    });
+    expect(tavern[0].scenes).toBeUndefined();
+  });
+
   it('upgrades an older single-entry worldbook artifact into a one-entry group', () => {
     const books = installableToWorldbooks({
       kind: 'worldbook',
@@ -116,6 +167,8 @@ title: 夜航日记
     const psychePrompt = COLLABORATION_MAKER_MAP['psyche-css'].prompt;
     expect(bubblePrompt).toContain('.sully-voice-bar-wave-segment');
     expect(whiteboxPrompt).toContain('.sully-chat-turn-avatar-slot');
+    expect(whiteboxPrompt).toContain('.sully-chat-time-divider');
+    expect(whiteboxPrompt).toContain('.sully-chat-timestamp');
     expect(whiteboxPrompt).toContain('.sully-collaboration-file-action');
     for (const part of ['card', 'receipt', 'header', 'icon', 'brand', 'watermark', 'amount', 'note', 'recipient', 'status', 'overlay', 'dialog', 'accept', 'return']) {
       expect(whiteboxPrompt).toContain(`.sully-chat-transfer-${part}`);

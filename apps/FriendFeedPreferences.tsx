@@ -1,24 +1,27 @@
-import React from 'react';
+import React, {useEffect, useState} from 'react';
 import type {CharacterGroup, CharacterProfile} from '../types';
 import FriendFeedAccounts from './FriendFeedAccounts';
 import {FriendFeedTikHubSettings} from './FriendFeedTikHub';
 import {defaultFriendFeedSettings, DEFAULT_FRIEND_FEED_PROMPT, DEFAULT_FRIEND_NPC_PROMPT, type FriendFeedSettings} from '../utils/friendFeedSettings';
 import type {PreferenceSection} from './FriendFeedSettingsMenu';
+import {IS_IOS_PACKAGE} from '../utils/iosPackage';
 
 export default function FriendFeedPreferences({value, onChange, disabled, embedded = false, characters = [], groups = [], section}: {
     value: FriendFeedSettings; onChange: (next: FriendFeedSettings) => void; disabled: boolean; embedded?: boolean; characters?: CharacterProfile[]; groups?: CharacterGroup[]; section: PreferenceSection;
 }) {
+    const [confirmingAction, setConfirmingAction] = useState<null | 'npcPrompt' | 'all'>(null);
+    useEffect(() => { setConfirmingAction(null); }, [section]);
     const change = (patch: Partial<FriendFeedSettings>) => onChange({...value, ...patch});
     return <div className="ff-preferences">
         {section === 'appearance' && <section className="ff-preferences-section" aria-label="外观与阅读">
         {embedded ? <p className="friend-feed-home-theme">小屋手机使用森间手记。其他主题可在桌面哔哔中切换。</p> : <fieldset className="friend-feed-theme-options" disabled={disabled}><legend>界面主题</legend>
             <div>{([
                 ['island', '森间手记', '奶油纸与薄荷绿'],
-                ['moments', '微信朋友圈', '熟悉的头像与留言'],
-                ['insta', 'Ins 风格', '黑白界面，日常特写'],
+                ['moments', IS_IOS_PACKAGE ? '白底留言' : '微信朋友圈', '熟悉的头像与留言'],
+                ['insta', IS_IOS_PACKAGE ? '黑白特写' : 'Ins 风格', '黑白界面，日常特写'],
                 ['journal', '蓝墨杂志', '钴蓝刊头与黑字短讯'],
-                ['weibo', '微博风格', '暖橙导航，熟悉的新鲜事'],
-                ['twitter', '推特风格', '蓝白时间线，轻快短动态'],
+                ['weibo', IS_IOS_PACKAGE ? '暖橙新鲜事' : '微博风格', '暖橙导航，熟悉的新鲜事'],
+                ['twitter', IS_IOS_PACKAGE ? '蓝白时间线' : '推特风格', '蓝白时间线，轻快短动态'],
             ] as const).map(([theme, label, hint]) => <label key={theme} data-sample={theme}>
                 <input type="radio" name="feed-theme" value={theme} checked={value.theme === theme} onChange={() => change({theme})}/>
                 <span className="friend-feed-theme-sample" aria-hidden="true"><i className="sample-cover"/><i className="sample-face"/><i className="sample-copy"/><i className="sample-note"/></span>
@@ -61,7 +64,14 @@ export default function FriendFeedPreferences({value, onChange, disabled, embedd
         <details className="ff-npc-prompt"><summary>路人提示词</summary>
             <p className="friend-feed-settings-hint">专门控制网友的口吻、长短和参与方式。可以只发个表情，也可以认真聊几句。留空使用默认提示词。</p>
             <label className="ff-setting-field">路人怎么说话<textarea value={value.npcPrompt} disabled={disabled} rows={9} maxLength={3000} placeholder={DEFAULT_FRIEND_NPC_PROMPT} onChange={e=>change({npcPrompt:e.target.value})}/></label>
-            <button type="button" disabled={disabled} onClick={()=>change({npcPrompt:DEFAULT_FRIEND_NPC_PROMPT})}>恢复默认路人口吻</button>
+            {confirmingAction === 'npcPrompt' ? (
+                <div className="ff-setting-actions">
+                    <button type="button" className="ff-setting-button ff-setting-secondary" disabled={disabled} onClick={()=>{setConfirmingAction(null);change({npcPrompt:DEFAULT_FRIEND_NPC_PROMPT});}}>确认恢复默认口吻</button>
+                    <button type="button" className="ff-setting-link" disabled={disabled} onClick={()=>setConfirmingAction(null)}>取消</button>
+                </div>
+            ) : (
+                <button type="button" className="ff-setting-link" disabled={disabled} onClick={()=>setConfirmingAction('npcPrompt')}>恢复默认路人口吻</button>
+            )}
         </details>
         </section>}
         {section === 'content' && <section className="ff-preferences-section" aria-label="真实内容权限">
@@ -71,7 +81,14 @@ export default function FriendFeedPreferences({value, onChange, disabled, embedd
         </section>}
         {(section === 'profile' || section === 'weights' || section === 'accounts') && <FriendFeedAccounts section={section} value={value} onChange={onChange} characters={characters} groups={groups} disabled={disabled}/>}
         {section === 'advanced' && <><FriendFeedTikHubSettings/>
-        <button type="button" className="friend-feed-reset" disabled={disabled} onClick={() => onChange({...defaultFriendFeedSettings(),userNickname:value.userNickname,userBio:value.userBio,userAccounts:value.userAccounts,weiboProfile:value.weiboProfile,identities:value.identities,coverImages:value.coverImages, ...(embedded ? {theme: value.theme} : {})})}>恢复默认设置</button>
+        {confirmingAction === 'all' ? (
+            <div className="ff-setting-actions">
+                <button type="button" className="ff-setting-button ff-setting-secondary" disabled={disabled} onClick={() => { setConfirmingAction(null); onChange({...defaultFriendFeedSettings(),userNickname:value.userNickname,userBio:value.userBio,userAccounts:value.userAccounts,weiboProfile:value.weiboProfile,identities:value.identities,coverImages:value.coverImages, ...(embedded ? {theme: value.theme} : {})}); }}>确认恢复默认设置</button>
+                <button type="button" className="ff-setting-link" disabled={disabled} onClick={() => setConfirmingAction(null)}>取消</button>
+            </div>
+        ) : (
+            <button type="button" className="friend-feed-reset" disabled={disabled} onClick={() => setConfirmingAction('all')}>恢复默认设置</button>
+        )}
         <p className="friend-feed-settings-hint">恢复外观与互动默认值，保留网名和小号。点击保存后生效。</p></>}
     </div>;
 }

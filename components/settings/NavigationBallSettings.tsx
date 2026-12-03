@@ -1,9 +1,10 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { resetNavigationBallPosition, setNavigationBallEnabled, setNavigationBallSlot, useNavigationBallEnabled, useNavigationBallSlots } from '../../utils/navigationBall';
 import { describeNavigationShortcut, type ShortcutCharacter, type ShortcutWorld, type ShortcutResources } from '../../utils/navigationShortcuts';
-import { useSettingsFocus } from '../../utils/settingsNavigation';
+import { FloatingSettingsContext, useSettingsFocus } from '../../utils/settingsNavigation';
 import { useOS } from '../../context/OSContext';
 import { AppID } from '../../types';
+import { trackEvent } from '../../utils/analytics';
 const NavigationSlotPicker = React.lazy(() => import('./NavigationSlotPicker'));
 // Only mounted when a slot is being edited. Project titles, never message/book bodies.
 function SlotPickerWithResources(props: React.ComponentProps<typeof NavigationSlotPicker>) {
@@ -20,6 +21,7 @@ export default function NavigationBallSettings({ characters = [], loadWorlds, re
   const enabled = useNavigationBallEnabled();
   const slots = useNavigationBallSlots();
   const section = useRef<HTMLElement>(null);
+  const floating = React.useContext(FloatingSettingsContext);
   const [expanded, setExpanded] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
   const contentId = useId();
@@ -30,7 +32,7 @@ export default function NavigationBallSettings({ characters = [], loadWorlds, re
     if (focusRequest) section.current?.scrollIntoView({ block: 'start' });
   }, [focusRequest]);
   return <section ref={section} className="bg-[#fffefe] rounded-3xl p-5 shadow-[0_8px_24px_rgba(15,23,42,0.05)] border border-slate-200/80">
-    <button type="button" aria-expanded={expanded} aria-controls={contentId} onClick={() => setExpanded(value => !value)}
+    {!floating && <button type="button" aria-expanded={expanded} aria-controls={contentId} onClick={() => setExpanded(value => !value)}
       className={`flex items-center gap-2 w-full text-left ${expanded ? 'mb-4' : ''}`}>
       <div className="p-2 bg-slate-100 rounded-xl text-slate-600">
         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} className="w-4 h-4">
@@ -42,8 +44,8 @@ export default function NavigationBallSettings({ characters = [], loadWorlds, re
         className={`w-3 h-3 text-slate-300 shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`}>
         <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
       </svg>
-    </button>
-    {expanded && <div id={contentId}>
+    </button>}
+    {(expanded || floating) && <div id={contentId}>
     <div className="flex items-center justify-between gap-4">
       <div><h3 className="text-xs font-medium text-slate-600">开启快捷导航悬浮球</h3>
         <p className="mt-2 text-xs leading-relaxed text-slate-500">拖动调整位置，点开可返回、回桌面或打开快捷入口。</p></div>
@@ -54,7 +56,7 @@ export default function NavigationBallSettings({ characters = [], loadWorlds, re
       </button>
     </div>
     <div className="mt-4 border-t border-slate-100 pt-4">
-      <button type="button" onClick={() => { resetNavigationBallPosition(); setPositionReset(true); }}
+      <button type="button" onClick={() => { resetNavigationBallPosition(); setPositionReset(true); trackEvent('点悬浮球复位抢救'); }}
         className="rounded-xl bg-slate-100 px-4 py-2.5 text-xs font-medium text-slate-600 hover:bg-slate-200">悬浮球复位抢救</button>
       <p className="mt-2 text-[11px] leading-relaxed text-slate-400" role="status">{positionReset ? '位置已复位，开关和快捷入口均已保留。' : '找不到悬浮球或位置不顺手时，可恢复默认位置。快捷入口会保留。'}</p>
     </div>

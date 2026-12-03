@@ -57,7 +57,7 @@ const PAGE_SIZE = 12;
 function pageOffset(url: URL) { return Math.min(100000, Math.max(0, Math.floor(Number(url.searchParams.get('offset')) || 0))); }
 async function listSubmissions(env: Env, url: URL, author?: string) {
   const status = url.searchParams.get('status') || (author ? 'all' : 'pending');
-  if (!['pending', 'approved', 'rejected', 'all'].includes(status)) fail(400, '状态无效');
+  if (!['pending', 'approved', 'rejected', 'withdrawn', 'all'].includes(status)) fail(400, '状态无效');
   const search = (url.searchParams.get('q') || '').trim().slice(0, 80);
   const clauses = ['s.deleted_at IS NULL']; const args: unknown[] = [];
   if (author) { clauses.push('s.author_code=?'); args.push(author); }
@@ -130,6 +130,28 @@ async function submit(request: Request, env: Env, author: string, id?: string, t
     throw error;
   }
   return json({ id: workId, revision, status: 'pending' }, 201);
+}
+
+async function withdraw(request: Request, env: Env, id: string, author: string) {
+  const body = await readJson(request, 4096);
+  const revision = body.expectedRevision;
+  if (typeof revision !== 'string' || !/^[a-f0-9]{32}$/.test(revision)) fail(400, '请指定要撤回的待审版本');
+  // Both writes run in one transaction. Approval and withdrawal compete for the
+  // same pending revision, so neither can undo the other's completed operation.
+  const results = await env.DB.batch([
+    env.DB.prepare(`UPDATE revisions SET status='withdrawn' WHERE id=? AND status='pending'
+      AND submission_id=? AND EXISTS(SELECT 1 FROM submissions WHERE id=? AND author_code=?
+        AND deleted_at IS NULL AND pending_revision=? AND latest_revision=?)`)
+      .bind(revision, id, id, author, revision, revision),
+    env.DB.prepare(`UPDATE submissions SET pending_revision=NULL,updated_at=?
+      WHERE id=? AND author_code=? AND deleted_at IS NULL AND pending_revision=?
+      AND latest_revision=? AND EXISTS(SELECT 1 FROM revisions WHERE id=? AND status='withdrawn')`)
+      .bind(now(), id, author, revision, revision, revision),
+  ]);
+  if (!results[0].meta.changes) fail(409, '这份提交已处理或状态已变化，请刷新后确认');
+  // Keep latest_revision for author history and source binding. The published
+  // revision, share code and public catalog are deliberately unchanged.
+  return json({ withdrawn: true, revision });
 }
 
 async function remove(env: Env, id: string, author?: string) {
@@ -248,6 +270,11 @@ async function route(request: Request, env: Env): Promise<Response> {
       return listSubmissions(env, url, who.code);
     }
   }
+  const withdrawMatch = path.match(/^\/api\/submissions\/([a-f0-9]{32})\/withdraw$/);
+  if (withdrawMatch && method === 'POST') {
+    const who = await principal(request, env, 'author');
+    return withdraw(request, env, withdrawMatch[1], who.code);
+  }
   const workMatch = path.match(/^\/api\/submissions\/([a-f0-9]{32})$/);
   if (workMatch) {
     const who = await principal(request, env, 'author');
@@ -333,6 +360,18 @@ async function route(request: Request, env: Env): Promise<Response> {
     const saved = await env.DB.prepare('SELECT id FROM beauty_repos WHERE request_key=?').bind(requestKey).first();
     return json({ id: saved?.id, received: true }, 201);
   }
+  if (path === '/api/repo-inbox' && method === 'GET') {
+    const author = await principal(request, env, 'author');
+    const from = ` FROM submissions s JOIN beauty_repos f ON f.submission_id=s.id
+      WHERE s.author_code=? AND f.inbox_delivered_at IS NOT NULL AND f.status='sent'`;
+    const count = await env.DB.prepare('SELECT count(*) AS n' + from).bind(author.code).first();
+    const total = Number(count?.n || 0);
+    const offset = Math.min(pageOffset(url), Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
+    const { results } = await env.DB.prepare(`SELECT f.id, f.signature, f.message,
+      json_extract(f.metadata,'$.name') AS workName, f.created_at AS writtenAt` + from +
+      ' ORDER BY f.inbox_delivered_at DESC, f.created_at DESC, f.id DESC LIMIT ? OFFSET ?').bind(author.code, PAGE_SIZE, offset).all();
+    return json({ repos: results, total, offset, pageSize: PAGE_SIZE, nextOffset: offset + PAGE_SIZE < total ? offset + PAGE_SIZE : null });
+  }
   if (path === '/api/admin/repos' && method === 'GET') {
     await principal(request, env, 'admin');
     const status = url.searchParams.get('status') || 'pending';
@@ -344,14 +383,27 @@ async function route(request: Request, env: Env): Promise<Response> {
     const from = ' FROM beauty_repos f JOIN submissions s ON s.id=f.submission_id WHERE ' + clauses.join(' AND ');
     const count = await env.DB.prepare('SELECT count(*) AS n' + from).bind(...args).first();
     const total = Number(count?.n || 0); const offset = Math.min(pageOffset(url), Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
-    const { results } = await env.DB.prepare('SELECT f.id,f.signature,f.message,f.status,f.created_at,f.metadata,s.author_code,s.share_code' + from + ' ORDER BY f.created_at DESC,f.id DESC LIMIT ? OFFSET ?').bind(...args, PAGE_SIZE, offset).all();
+    const { results } = await env.DB.prepare('SELECT f.id,f.signature,f.message,f.status,f.created_at,f.inbox_delivered_at,f.metadata,s.author_code,s.share_code' + from + ' ORDER BY f.created_at DESC,f.id DESC LIMIT ? OFFSET ?').bind(...args, PAGE_SIZE, offset).all();
     return json({ repos: results.map(row => ({ ...row, metadata: JSON.parse(row.metadata) })), total, offset, pageSize: PAGE_SIZE, nextOffset: offset + PAGE_SIZE < total ? offset + PAGE_SIZE : null });
   }
   const repoStatus = path.match(/^\/api\/admin\/repos\/([a-f0-9]{32})$/);
   if (repoStatus && method === 'POST') {
     await principal(request, env, 'admin'); const body = await readJson(request, 1024);
+    if (body.action === 'deliver') {
+      const deliveredAt = now();
+      const updated = await env.DB.prepare(`UPDATE beauty_repos SET status='sent', handled_at=?, inbox_delivered_at=?
+        WHERE id=? AND status='pending'`).bind(deliveredAt, deliveredAt, repoStatus[1]).run();
+      if (!updated.meta.changes) {
+        const row = await env.DB.prepare('SELECT inbox_delivered_at FROM beauty_repos WHERE id=?').bind(repoStatus[1]).first();
+        if (!row) fail(404, 'Repo 不存在');
+        if (!row.inbox_delivered_at) fail(409, '请先将这份 Repo 恢复为待审核，再投递');
+      }
+      return json({ ok: true });
+    }
     if (!['pending', 'sent', 'archived'].includes(body.status)) fail(400, '状态无效');
-    const result = await env.DB.prepare('UPDATE beauty_repos SET status=?,handled_at=? WHERE id=?').bind(body.status, body.status === 'pending' ? null : now(), repoStatus[1]).run();
+    const result = await env.DB.prepare(`UPDATE beauty_repos SET status=?,handled_at=?,
+      inbox_delivered_at=CASE WHEN ?='sent' THEN inbox_delivered_at ELSE NULL END WHERE id=?`)
+      .bind(body.status, body.status === 'pending' ? null : now(), body.status, repoStatus[1]).run();
     if (!result.meta.changes) fail(404, 'Repo 不存在');
     return json({ ok: true });
   }

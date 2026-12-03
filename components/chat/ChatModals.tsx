@@ -3,20 +3,24 @@ import React, { useRef, useState } from 'react';
 import Modal from '../os/Modal';
 import MessageReactionPicker from './MessageReactionPicker';
 import TokenImg from '../os/TokenImg';
+import EmojiImage from './EmojiImage';
 import { CharacterProfile, Message, EmojiCategory, DailySchedule, ScheduleSlot, ApiPreset, APIConfig } from '../../types';
 import ScheduleCard from '../schedule/ScheduleCard';
 import EmotionSettingsPanel from './EmotionSettingsPanel';
 import ChatInputSettings from './ChatInputSettings';
 import ChatSettingsSection from './ChatSettingsSection';
 import TranslationStylePicker from './TranslationStylePicker';
-import type { ChatTranslationStyle } from '../../utils/chatTranslationStyle';
+import { DEFAULT_SUBTITLE_SETTINGS, type ChatTranslationStyle, type ChatTranslationMode, type ChatSubtitleSettings } from '../../utils/chatTranslationStyle';
+import SubtitleSettingsDialog from './SubtitleSettingsDialog';
 import SecretNote from './SecretNote';
+import WaterlineCalibrationModal from './WaterlineCalibrationModal';
 import type { ChatInputPreferences } from '../../utils/chatInputPreferences';
 import { isTranslationLangPreset, normalizeTranslationLangLabel, TRANSLATION_LANG_MAX_LENGTH, TRANSLATION_LANG_PRESETS } from '../../utils/translationLang';
 import type { ContextRangeMode, ContextRangeSnapshot } from '../../utils/chatContextRange';
 import { trackEvent } from '../../utils/analytics';
 import { CANTONESE_VOICE_SUPPORT_NOTE, VOICE_LANGUAGE_OPTIONS } from '../../utils/voiceLanguage';
 import { chatMessageFuzzyMatchesKeyword } from '../../utils/chatMessageSearch';
+import { packageHas } from '../../utils/iosPackage';
 
 interface ChatModalsProps {
     compactHome?: boolean;
@@ -27,8 +31,6 @@ interface ChatModalsProps {
     setTransferAmt: (v: string) => void;
     transferNote: string;
     setTransferNote: (v: string) => void;
-    emojiImportText: string;
-    setEmojiImportText: (v: string) => void;
     settingsContextLimit: number;
     setSettingsContextLimit: (v: number) => void;
     settingsContextRangeMode: ContextRangeMode;
@@ -69,11 +71,12 @@ interface ChatModalsProps {
     activeCharacter: CharacterProfile;
     messages: Message[];
     allHistoryMessages?: Message[];
+    historyLoaded?: boolean;
+    onWaterlineSaved?: () => void;
     contextRangeSnapshot?: ContextRangeSnapshot;
 
     // Handlers
     onTransfer: () => void;
-    onImportEmoji: () => void;
     onSaveSettings: () => void;
     onOpenHistoryCleanup?: () => void;
     onArchive: () => void;
@@ -93,6 +96,7 @@ interface ChatModalsProps {
     onCopyMessage: () => void;
     /** 在所选消息之后插入一条自定义消息（role 决定气泡挂在「我」还是角色名下） */
     onInsertMessage?: (role: 'user' | 'assistant', content: string) => void;
+    onCalibrateTurn?: () => void;
     onToggleMessageFavorite?: () => void;
     messageFavorited?: boolean;
     onDeleteEmoji: () => void;
@@ -106,9 +110,11 @@ interface ChatModalsProps {
     translationEnabled?: boolean;
     onToggleTranslation?: () => void;
     translationExpanded?: boolean;
-    onToggleTranslationExpanded?: () => void;
+    onSetTranslationMode?: (mode: ChatTranslationMode) => void;
     translationStyle?: ChatTranslationStyle;
-    onSetTranslationStyle?: (style: ChatTranslationStyle) => void;
+    subtitleSettings?: ChatSubtitleSettings;
+    appearanceFonts?: Array<{ name: string; source: string }>;
+    onSetSubtitleSettings?: (settings: ChatSubtitleSettings) => void;
     translateSourceLang?: string;
     translateTargetLang?: string;
     onSetTranslateSourceLang?: (lang: string) => void;
@@ -253,7 +259,6 @@ const ChatModals: React.FC<ChatModalsProps> = ({
     modalType, setModalType, compactHome=false,
     transferAmt, setTransferAmt,
     transferNote, setTransferNote,
-    emojiImportText, setEmojiImportText,
     settingsContextLimit, setSettingsContextLimit,
     settingsContextRangeMode, setSettingsContextRangeMode,
     settingsHideSysLogs, setSettingsHideSysLogs,
@@ -265,15 +270,15 @@ const ChatModals: React.FC<ChatModalsProps> = ({
     archivePrompts, selectedPromptId, setSelectedPromptId,
     editingPrompt, setEditingPrompt, isSummarizing, archiveProgress,
     selectedMessage, selectedEmoji, selectedCategory, activeCharacter, messages,
-    allHistoryMessages = [],
+    allHistoryMessages = [], historyLoaded, onWaterlineSaved,
     contextRangeSnapshot,
-    onTransfer, onImportEmoji, onSaveSettings,
+    onTransfer, onSaveSettings,
     onOpenHistoryCleanup,
     onArchive, onCreatePrompt, onEditPrompt, onSavePrompt, onDeletePrompt,
-    onSetHistoryStart, onRestoreAdaptiveContext, onJumpToMessageInChat, onEnterSelectionMode, onReplyMessage, onReactToMessage, onInsertMessage, onEditMessageStart, onConfirmEditMessage, onDeleteMessage, onCopyMessage, onToggleMessageFavorite, messageFavorited, onDeleteEmoji, onDeleteCategory, onRenameCategory, onDownloadCategory,
+    onSetHistoryStart, onRestoreAdaptiveContext, onJumpToMessageInChat, onEnterSelectionMode, onReplyMessage, onReactToMessage, onInsertMessage, onEditMessageStart, onConfirmEditMessage, onDeleteMessage, onCopyMessage, onCalibrateTurn, onToggleMessageFavorite, messageFavorited, onDeleteEmoji, onDeleteCategory, onRenameCategory, onDownloadCategory,
     allCharacters = [], onSaveCategoryVisibility,
-    translationEnabled, onToggleTranslation, translationExpanded, onToggleTranslationExpanded, translationStyle = 'bubble', onSetTranslationStyle, translateSourceLang, translateTargetLang, onSetTranslateSourceLang, onSetTranslateLang,
-    xhsEnabled, onToggleXhs,
+    translationEnabled, onToggleTranslation, translationExpanded, onSetTranslationMode, translationStyle = 'bubble', subtitleSettings = DEFAULT_SUBTITLE_SETTINGS, onSetSubtitleSettings, translateSourceLang, translateTargetLang, onSetTranslateSourceLang, onSetTranslateLang,
+    appearanceFonts, xhsEnabled, onToggleXhs,
     htmlModeEnabled, onToggleHtmlMode, htmlModeCustomPrompt, setHtmlModeCustomPrompt,
     chatVoiceEnabled, onToggleChatVoice, chatVoiceAutoPlay, onToggleChatVoiceAutoPlay, chatVoiceLang, onSetChatVoiceLang,
     onGenerateVoice, voiceAvailable, onDownloadVoice, voiceDownloadable, voiceCollectable, onToggleVoiceFavorite, voiceFavorited,
@@ -285,6 +290,7 @@ const ChatModals: React.FC<ChatModalsProps> = ({
     apiPresets, onAddApiPreset, onSaveEmotion, onClearBuffs,
 }) => {
     const [visibilitySelection, setVisibilitySelection] = useState<Set<string>>(new Set());
+    const [subtitleSettingsOpen, setSubtitleSettingsOpen] = useState(false);
     const [historyPage, setHistoryPage] = useState(0);
     const [historySearch, setHistorySearch] = useState('');
     // 「在下方插入消息」草稿：只在本弹窗内用，确认时整体交给 onInsertMessage
@@ -369,7 +375,7 @@ const ChatModals: React.FC<ChatModalsProps> = ({
     return (
         <>
             <Modal 
-                isOpen={modalType === 'transfer'} title="Credits 转账" onClose={() => setModalType('none')}
+                isOpen={modalType === 'transfer'} className="sully-chat-transfer-compose" title="Credits 转账" onClose={() => setModalType('none')}
                 footer={<><button onClick={() => setModalType('none')} className="flex-1 py-3 bg-slate-100 text-slate-700 rounded-2xl">取消</button><button onClick={onTransfer} className="flex-1 py-3 bg-orange-500 text-white rounded-2xl">确认</button></>}
             >
                 <input type="number" value={transferAmt} onChange={e => setTransferAmt(e.target.value)} placeholder="金额" className="w-full bg-slate-100 text-slate-800 placeholder:text-slate-400 rounded-2xl px-5 py-4 text-lg font-bold" autoFocus />
@@ -391,19 +397,10 @@ const ChatModals: React.FC<ChatModalsProps> = ({
             </Modal>
 
             <Modal 
-                isOpen={modalType === 'emoji-import'} title="表情注入" onClose={() => setModalType('none')}
-                footer={<button onClick={onImportEmoji} className="w-full py-4 bg-primary text-white font-bold rounded-2xl">添加至当前分类</button>}
-            >
-                <div className="space-y-3">
-                    <p className="text-xs text-slate-400">表情将导入到你当前选中的分类。</p>
-                    <textarea value={emojiImportText} onChange={e => setEmojiImportText(e.target.value)} placeholder="Name--URL (每行一个)" className="w-full h-40 bg-slate-100 text-slate-800 placeholder:text-slate-400 rounded-2xl p-4 resize-none" />
-                </div>
-            </Modal>
-
-            <Modal 
                 isOpen={modalType === 'chat-settings'} title="聊天设置" onClose={() => setModalType('none')}
                 footer={<button onClick={onSaveSettings} className="w-full py-3 bg-primary text-white font-bold rounded-2xl">保存设置</button>}
             >
+                {subtitleSettingsOpen && <SubtitleSettingsDialog key={activeCharacter.id} value={subtitleSettings} appearanceFonts={appearanceFonts} onChange={settings => onSetSubtitleSettings?.(settings)} onClose={() => setSubtitleSettingsOpen(false)} />}
                 <div className="space-y-3">
                     <ChatSettingsSection title="输入与发送" summary="表情联想、回车与自动回复">
                         <ChatInputSettings value={settingsInputPreferences} onChange={setSettingsInputPreferences} />
@@ -598,20 +595,11 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                                         inputPlaceholder="自定义，如 中文（繁體）"
                                         onSelect={onSetTranslateLang}
                                     />
-                                    <button
-                                        type="button"
-                                        onClick={onToggleTranslationExpanded}
-                                        className="w-full flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left active:bg-slate-50"
-                                    >
-                                        <span>
-                                            <span className="block text-[11px] font-bold text-slate-600">原文与译文同时展开</span>
-                                            <span className="block mt-0.5 text-[9px] leading-relaxed text-slate-400">开启后直接显示两种语言，可选择译文样式。</span>
-                                        </span>
-                                        <span className={`shrink-0 w-10 h-6 rounded-full p-1 transition-colors flex items-center ${translationExpanded ? 'bg-primary' : 'bg-slate-200'}`}>
-                                            <span className={`w-4 h-4 bg-white rounded-full shadow-sm transition-transform ${translationExpanded ? 'translate-x-4' : ''}`} />
-                                        </span>
-                                    </button>
-                                    {translationExpanded && <TranslationStylePicker value={translationStyle} onChange={onSetTranslationStyle} />}
+                                    <TranslationStylePicker value={translationExpanded ? translationStyle : 'collapsed'} onChange={onSetTranslationMode} />
+                                    {translationExpanded && translationStyle === 'subtitle' && <button type="button" onClick={() => setSubtitleSettingsOpen(true)}
+                                        className="flex min-h-11 w-full items-center justify-between border-t border-slate-100 py-2 text-left text-[11px] text-primary">
+                                        <span>字幕设置与预览<span className="mt-0.5 block text-[10px] text-slate-400">字号、颜色与字体</span></span><span aria-hidden="true">›</span>
+                                    </button>}
                                     {/* Preview */}
                                     <div className="text-[11px] text-center text-slate-500 bg-slate-50 rounded-lg py-2">
                                         选<span className="font-bold text-slate-700">{translateSourceLang || '?'}</span> 译<span className="font-bold text-primary">{translateTargetLang || '?'}</span>
@@ -661,9 +649,9 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                             )}
                         </div>
                     </ChatSettingsSection>
-                    <ChatSettingsSection title="扩展功能" summary="小红书与 HTML 卡片">
-                        {/* XHS Toggle */}
-                        <div className="pt-2 border-t border-slate-100">
+                    <ChatSettingsSection title="扩展功能" summary={packageHas('xiaohongshu') ? '小红书与 HTML 卡片' : 'HTML 卡片'}>
+                        {/* XHS Toggle；iOS 包不带小红书（docs/ios-package.md） */}
+                        {packageHas('xiaohongshu') && <div className="pt-2 border-t border-slate-100">
                             <div className="flex justify-between items-center cursor-pointer" onClick={onToggleXhs}>
                                 <label className="text-xs font-bold text-slate-400 uppercase pointer-events-none">小红书</label>
                                 <div className={`w-10 h-6 rounded-full p-1 transition-colors flex items-center ${xhsEnabled ? 'bg-red-400' : 'bg-slate-200'}`}>
@@ -673,7 +661,7 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                             <p className="text-[10px] text-slate-400 mt-2 leading-relaxed">
                                 开启后，角色在聊天中可以搜索、浏览、发帖、评论小红书。需要在全局设置中配置 MCP 或 Cookie。
                             </p>
-                        </div>
+                        </div>}
 
                         {/* HTML 模块模式 */}
                         <div className="pt-2 border-t border-slate-100">
@@ -862,6 +850,11 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                 </div>
             </Modal>
 
+            {modalType === 'memory-line-calibration' && isMemoryPalaceEnabled && onWaterlineSaved && (
+                <WaterlineCalibrationModal key={activeCharacter.id} charId={activeCharacter.id} name={activeCharacter.name}
+                    messages={allHistoryMessages} onClose={() => setModalType('history-manager')} onSaved={onWaterlineSaved} />
+            )}
+
             {/* History Manager Modal */}
             <Modal
                 isOpen={modalType === 'history-manager'} title="AI 原文读取范围" onClose={() => { setModalType('none'); setHistoryPage(0); setHistorySearch(''); }}
@@ -872,6 +865,13 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                     <div className="grid gap-2 mb-2">
                         <div className="bg-violet-50 border border-violet-200 rounded-xl p-2.5 text-[11px] text-violet-800 leading-relaxed">
                             <b>紫色 · 记忆宫殿水位线</b>：此前消息已经处理，不会因调整上下文再次向量化。
+                            {isMemoryPalaceEnabled && onWaterlineSaved && <details className="mt-1">
+                                <summary className="cursor-pointer">高级工具</summary>
+                                <button type="button" disabled={!historyLoaded} className="mt-1 py-1 font-bold underline disabled:opacity-40" onClick={() => {
+                                    trackEvent('手动线校准', { 结果: '打开' });
+                                    setModalType('memory-line-calibration');
+                                }}>手动线校准</button>
+                            </details>}
                         </div>
                         <div className="bg-orange-50 border border-orange-200 rounded-xl p-2.5 text-[11px] text-orange-800 leading-relaxed">
                             <b>橙色 · 最大范围起点</b>：由{contextRangeSnapshot?.mode === 'adaptive' ? (activeCharacter.contextFollowsMemoryPalaceHwm ? '记忆水位线' : '全自动记忆') : `拉杆 ${settingsContextLimit} 条`}决定，用户断点不能越过它读取更早内容。
@@ -985,7 +985,9 @@ const ChatModals: React.FC<ChatModalsProps> = ({
             </Modal>
 
             <Modal isOpen={modalType === 'message-options'} title="消息操作" onClose={() => setModalType('none')}>
-                <div className="space-y-3">{compactHome?<button className="w-full py-3 rounded-2xl bg-amber-50 text-amber-800" onClick={()=>{onToggleMessageFavorite?.();setModalType('none');}}>{messageFavorited?'取消收藏':'收藏这条消息'}</button>:<>
+                <div className="space-y-3">
+                    {onCalibrateTurn && <button onClick={onCalibrateTurn} className="w-full py-3 bg-violet-50 text-violet-800 font-medium rounded-2xl">对话校准</button>}
+                    {compactHome?<button className="w-full py-3 rounded-2xl bg-amber-50 text-amber-800" onClick={()=>{onToggleMessageFavorite?.();setModalType('none');}}>{messageFavorited?'取消收藏':'收藏这条消息'}</button>:<>
                     <button onClick={onEnterSelectionMode} className="w-full py-3 bg-slate-50 text-slate-700 font-medium rounded-2xl active:bg-slate-100 transition-colors flex items-center justify-center gap-2">
                         多选 / 批量删除
                     </button>
@@ -1053,11 +1055,11 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                     {Array.isArray(selectedEmoji) ? (
                         <div className="flex flex-wrap justify-center gap-2 max-h-48 overflow-y-auto no-scrollbar w-full px-2">
                             {selectedEmoji.map((e: any, idx: number) => (
-                                <TokenImg key={idx} value={e.url} className="w-16 h-16 object-contain rounded-xl border border-slate-200" />
+                                <EmojiImage key={idx} value={e.url} className="w-16 h-16 object-contain rounded-xl border border-slate-200" />
                             ))}
                         </div>
                     ) : (
-                        selectedEmoji && <TokenImg value={selectedEmoji.url} className="w-24 h-24 object-contain rounded-xl border" />
+                        selectedEmoji && <EmojiImage value={selectedEmoji.url} className="w-24 h-24 object-contain rounded-xl border" />
                     )}
                     <p className="text-center text-sm text-slate-500">
                         {Array.isArray(selectedEmoji) ? `确定要删除这 ${selectedEmoji.length} 个表情包吗？` : "确定要删除这个表情包吗？"}
@@ -1070,7 +1072,7 @@ const ChatModals: React.FC<ChatModalsProps> = ({
                 <div className="flex flex-col items-center gap-4 py-1">
                     {selectedEmoji && !Array.isArray(selectedEmoji) && (
                         <div className="flex flex-col items-center gap-2">
-                            <TokenImg value={selectedEmoji.url} className="w-20 h-20 object-contain rounded-xl border border-slate-200" />
+                            <EmojiImage value={selectedEmoji.url} className="w-20 h-20 object-contain rounded-xl border border-slate-200" />
                             <span className="text-sm font-medium text-slate-600 max-w-[12rem] truncate">{selectedEmoji.name}</span>
                         </div>
                     )}
@@ -1129,7 +1131,7 @@ const ChatModals: React.FC<ChatModalsProps> = ({
             {/* Category Options Modal (shown on long-press) */}
             <Modal isOpen={modalType === 'category-options'} title="分类操作" onClose={() => setModalType('none')}>
                 <div className="space-y-3">
-                    <button onClick={onDownloadCategory} className="w-full py-3 bg-slate-50 text-slate-700 rounded-2xl">下载分类全部原图</button>
+                    <button onClick={onDownloadCategory} className="w-full py-3 bg-slate-50 text-slate-700 rounded-2xl">导出整个分类</button>
                     {selectedCategory && !selectedCategory.isSystem && selectedCategory.id !== 'default' && <button onClick={() => { setNewCategoryName(selectedCategory.name); setModalType('rename-category'); }} className="w-full py-3 bg-slate-50 text-slate-700 rounded-2xl">重命名分类</button>}
                     <button onClick={openVisibilityModal} className="w-full py-3 bg-slate-50 text-slate-700 font-medium rounded-2xl active:bg-slate-100 transition-colors flex items-center justify-center gap-2">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5">

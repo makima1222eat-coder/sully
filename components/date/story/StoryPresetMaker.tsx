@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowUp, Copy, DownloadSimple, FloppyDisk, LockSimple, Plus, Trash } from '@phosphor-icons/react';
 import type { StoryTheaterPreset, StoryTheaterPresetDocument, StoryTheaterPresetPrompt } from '../../../types';
+import { useConfirmDialog } from '../../../hooks/useConfirmDialog';
 import {
     applyStoryPresetChoice,
     addStoryPresetGroup,
@@ -57,6 +58,16 @@ export const STORY_PRESET_SIMPLE_CHOICES: StoryPresetSimpleChoice[] = [
         options: [{ label: '自然' }, { id: 'nmj-v64-tension-lowfever-1', label: '低烧 I' }, { id: 'nmj-v64-tension-lowfever-2', label: '低烧 II' }, { id: 'nmj-v64-tension-lowfever-3', label: '低烧 III' }],
     },
     {
+        label: '相处场景 · 日常距离', hint: '选择人物平时怎样靠近彼此。',
+        ids: ['nmj-v69-intimacy-contact-l0', 'nmj-v69-intimacy-contact-l1', 'nmj-v69-intimacy-contact-l2', 'nmj-v69-intimacy-contact-l3', 'nmj-v69-intimacy-contact-note'],
+        options: [{ label: '关闭' }, { id: 'nmj-v69-intimacy-contact-l0', label: '保持距离' }, { id: 'nmj-v69-intimacy-contact-l1', label: '偶尔接触' }, { id: 'nmj-v69-intimacy-contact-l2', label: '熟稔自然' }, { id: 'nmj-v69-intimacy-contact-l3', label: '习惯靠近' }],
+    },
+    {
+        label: '相处场景 · 关系余波', hint: '选择一次相处对后续剧情影响多久。',
+        ids: ['nmj-v69-intimacy-aftermath-a0', 'nmj-v69-intimacy-aftermath-a1', 'nmj-v69-intimacy-aftermath-a2', 'nmj-v69-intimacy-aftermath-note'],
+        options: [{ label: '关闭' }, { id: 'nmj-v69-intimacy-aftermath-a0', label: '一点变化' }, { id: 'nmj-v69-intimacy-aftermath-a1', label: '关系留痕' }, { id: 'nmj-v69-intimacy-aftermath-a2', label: '持续影响' }],
+    },
+    {
         label: '小剧场', hint: '正文结束后追加一段独立的边角频道',
         ids: ['nmj-v3-theater-ai', 'nmj-v3-theater-user-sim', 'nmj-v3-theater-group', 'nmj-v3-theater-random', 'nmj-v6-side-channel-terminal', 'nmj-v6-side-channel-evidence', 'nmj-v6-side-channel-public', 'nmj-v6-side-channel-wrong-reel', 'nmj-v3-theater-custom'],
         options: [{ label: '关闭' }, { id: 'nmj-v3-theater-ai', label: '角色与你' }, { id: 'nmj-v3-theater-user-sim', label: '你的倒影' }, { id: 'nmj-v3-theater-group', label: '你和角色们' }, { id: 'nmj-v3-theater-random', label: '随机换台' }, { id: 'nmj-v6-side-channel-terminal', label: '终端残响' }, { id: 'nmj-v6-side-channel-evidence', label: '失物与物证' }, { id: 'nmj-v6-side-channel-public', label: '公共频段' }, { id: 'nmj-v6-side-channel-wrong-reel', label: '错卷放映' }],
@@ -88,6 +99,7 @@ const STORY_GENERATION_FIELDS = [
 ] as const;
 
 const StoryPresetMaker: React.FC<Props> = ({ preset, onBack, onSave, onOpenCopy, onDelete }) => {
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const [draft, setDraft] = useState<StoryTheaterPreset>(() => ({
         ...preset,
         document: { ...preset.document, generation: { ...preset.document.generation }, prompts: preset.document.prompts.map(item => ({ ...item })) },
@@ -248,10 +260,11 @@ const StoryPresetMaker: React.FC<Props> = ({ preset, onBack, onSave, onOpenCopy,
                         return <div key={group.key} className='py-4 flex items-center gap-3'><button onClick={() => { setActiveGroupKey(group.key); setSelectedId(''); }} className='min-w-0 flex-1 text-left'><span className='flex items-center gap-2'><strong className='text-sm'>{group.label}</strong>{group.protected && <LockSimple size={13} className='text-amber-500' />}</span><span className='block mt-1 text-[10px] text-slate-400 truncate'>{group.description}</span><span className='block mt-1 text-[9px] text-violet-500'>{enabled}/{groupPrompts.length} 条启用</span></button>{!readOnly && <span className='flex shrink-0'><button disabled={index === 0} onClick={() => moveGroup(group.key, -1)} className='p-2 text-slate-400 disabled:opacity-20'><ArrowUp size={15} /></button><button disabled={index === groups.length - 1} onClick={() => moveGroup(group.key, 1)} className='p-2 text-slate-400 disabled:opacity-20'><ArrowDown size={15} /></button></span>}</div>;
                     })}<button onClick={() => setActiveGroupKey('__generation__')} className='w-full py-5 text-left'><strong className='text-sm'>续写参数</strong><span className='block mt-1 text-[10px] text-slate-400'>Temperature、Top P、惩罚项与最大输出</span></button></div>
                     {!readOnly && <section className='pt-6 border-t border-slate-200 grid gap-3 sm:grid-cols-2'><label><span className='text-[10px] font-bold text-slate-500'>预设名称</span><input value={draft.document.name} onChange={event => patchDocument({ name: event.target.value })} className='mt-1 w-full px-3 py-2.5 rounded-xl bg-white border border-slate-200 text-sm' /></label><label><span className='text-[10px] font-bold text-slate-500'>说明</span><input value={draft.document.description || ''} onChange={event => patchDocument({ description: event.target.value })} className='mt-1 w-full px-3 py-2.5 rounded-xl bg-white border border-slate-200 text-sm' /></label></section>}
-                    {!readOnly && onDelete && <button onClick={() => onDelete(draft)} className='mt-8 w-full py-3 text-xs font-bold text-rose-500'>删除这个预设</button>}
+                    {!readOnly && onDelete && <button onClick={async () => { const ok = await requestConfirm({ title: `删除预设「${draft.document.name || '未命名'}」？`, message: '删除后该预设将从列表移除，无法恢复。', confirmText: '确认删除', variant: 'danger' }); if (ok) await onDelete(draft); }} className='mt-8 w-full py-3 text-xs font-bold text-rose-500'>删除这个预设</button>}
                 </>}
             </div>
         </main>
+        {confirmDialog}
     </div>;
 };
 

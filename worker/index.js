@@ -297,7 +297,7 @@ function corsHeaders(origin) {
     "Access-Control-Allow-Origin": origin || "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, xi-api-key, model, language, X-MiniMax-Region, X-MiniMax-API-Key, Depth, X-Brave-API-Key, X-Notion-API-Key, X-Feishu-Token, X-Xhs-Cookie, X-Xhs-Platform, X-Rnote-API-Key, X-Xhs-Experiment-Ack, X-Netease-Cookie, X-WebDAV-Method, X-WebDAV-Depth, X-WebDAV-Range, X-GitHub-Method, X-GitHub-Api-Version, X-CF-Method, Mcp-Session-Id, Accept, Range",
-    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id, X-Sully-Cache, X-Sully-Upstream",
     "Access-Control-Max-Age": "86400",
   };
 }
@@ -937,6 +937,8 @@ const NETEASE_CACHE_TTL = {
   //   recommend/songs, personal_fm, daily_signin, check/music
 };
 
+const NETEASE_PER_ACCOUNT_CACHE = new Set(['song/url', 'playlist/detail', 'playlist/track/all']);
+
 // 已知 action → 真实上游路径的特例映射（大多数 api-enhanced 路径和 action 同名，
 // 下面只处理名字不同 / 有特殊参数的那几个）。
 const NETEASE_ACTION_REWRITE = {
@@ -991,14 +993,20 @@ const NETEASE_ACTION_ALLOWED = new Set([
   "check/music",
 ]);
 
+// 320k 及以下档位直接走网页端 weapi 通道：海外 Serverless 机房 IP 叠加无状态实例缺 NMTID 时，
+// 客户端 eapi 通道极易触发网易云 -460 风控，而 weapi 自带临时设备标识、风控阈值宽松且 320k 内音质一致。
+// lossless / hires 等高阶档位仍优先走默认通道保高解析度，失败时再由外层降级重试 weapi。
+const NETEASE_WEAPI_DIRECT_LEVELS = new Set(["standard", "higher", "exhigh"]);
+
 function buildNeteaseUpstream(action, body, cookie) {
   if (!NETEASE_ACTION_ALLOWED.has(action)) return null;
 
+  // 所有参数（登录 Cookie、手机号、验证码、密码和业务字段）都放进 POST 表单正文，不进地址栏：
+  // api-enhanced 每处理成功一个请求就把完整请求地址打进控制台，Vercel 运行日志会记下来，正文不会被记录。
+  // 上游对 req.query / req.body 合并取参，正文里的 cookie 字符串和查询参数里的一样走 cookieToJson。
   const p = new URLSearchParams();
   if (cookie && cookie.trim()) p.set("cookie", cookie.trim());
   p.set("realIP", NETEASE_REAL_IP);
-  // cache-buster, 避免 Vercel 边缘缓存干扰登录态
-  p.set("timestamp", Date.now().toString());
 
   // Special-case 几个需要重命名 / 默认值的字段
   if (action === "search") {
@@ -1009,7 +1017,10 @@ function buildNeteaseUpstream(action, body, cookie) {
   } else if (action === "song/url") {
     const ids = Array.isArray(body.ids) ? body.ids : (body.id != null ? [body.id] : []);
     if (ids.length) p.set("id", ids.join(","));
-    p.set("level", body.level || "exhigh");
+    const level = body.level || "exhigh";
+    p.set("level", level);
+    const cryptoMode = body.crypto || (NETEASE_WEAPI_DIRECT_LEVELS.has(level) ? "weapi" : "");
+    if (cryptoMode) p.set("crypto", cryptoMode);
   } else if (action === "song/detail") {
     const ids = Array.isArray(body.ids) ? body.ids : (body.id != null ? [body.id] : []);
     if (ids.length) p.set("ids", ids.join(","));
@@ -1033,16 +1044,28 @@ function buildNeteaseUpstream(action, body, cookie) {
   }
 
   const upstream = NETEASE_ACTION_REWRITE[action] || `/${action}`;
-  return `${upstream}?${p}`;
+  // 地址里只留 timestamp，日志里能区分每次请求，但不带任何用户数据
+  return { path: `${upstream}?timestamp=${Date.now()}`, form: p.toString() };
 }
 
 // ========== 缓存 Key 构造 ==========
 // 使用"虚拟" URL 作为 Cache API 的 key。只包含业务参数（action + 过滤后的 body），
-// 故意剔除 cookie / realIP / timestamp / level(cookie 桶代替) 等不稳定参数。
-// 这样同一个 action 的相同查询跨 PoP / 多上游 都能命中同一个缓存条目。
+// 故意剔除 cookie / realIP / timestamp / crypto 等内部参数，登录态通过 cookieBucket 区分。
+// 这样同一个 action 的相同查询跨上游都能命中同一个缓存条目。
+async function hashNeteaseCookieBucket(cookie) {
+  const trimmed = (cookie || "").trim();
+  if (!trimmed) return "anon";
+  // 不同账号的会员权益不同：按凭据单向摘要隔离分桶，防止普通账号拿到的试听片段或空链接污染同节点会员，
+  // 同时避免把明文 Cookie 写进缓存键。
+  const bytes = new TextEncoder().encode(trimmed);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  return `u_${hex.slice(0, 16)}`;
+}
+
 function buildCacheKey(action, body, cookieBucket) {
   const p = new URLSearchParams();
-  const skip = new Set(['timestamp', 'realIP', 'cookie', '_']);
+  const skip = new Set(['timestamp', 'realIP', 'cookie', 'crypto', '_']);
   for (const [k, v] of Object.entries(body || {})) {
     if (v == null || skip.has(k)) continue;
     if (Array.isArray(v)) p.set(k, v.join(","));
@@ -1057,9 +1080,27 @@ function buildCacheKey(action, body, cookieBucket) {
   );
 }
 
+function shouldCacheNeteaseResponse(action, text) {
+  try {
+    const j = JSON.parse(text);
+    if (j?.code !== 200) return false;
+    if (action === "song/url") {
+      // 空直链或试听片段不写边缘缓存，让用户登录或续费会员后的下一次请求直接回源拿到完整版。
+      const list = Array.isArray(j?.data) ? j.data : [];
+      if (!list.length) return false;
+      if (list.some(item => !item?.url || item.freeTrialInfo != null)) return false;
+    } else if (action === "mv/url") {
+      if (!j?.data?.url) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ========== 多上游 fetch 带失败转移 ==========
-// 从 NETEASE_UPSTREAMS 随机打乱, 依次尝试, 任何一个成功(HTTP 2xx + code!=-460)就返回。
-// 自动屏蔽被网易风控的上游 (HTTP 200 但 body 里 code=-460 / -7 = 被限流)。
+// 从 NETEASE_UPSTREAMS 随机打乱, 依次尝试, 任何一个成功(HTTP 2xx 且非风控码)就返回。
+// 无论配置了几个上游，code=-460 / -7 一律按风控失败处理，不放行也不写缓存。
 function shuffleCopy(arr) {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) {
@@ -1069,43 +1110,57 @@ function shuffleCopy(arr) {
   return a;
 }
 
-async function fetchFromAnyUpstream(upstreamPath, timeoutMs = 8000) {
+async function fetchFromAnyUpstream(upstreamReq, timeoutMs = 8000) {
   const order = shuffleCopy(NETEASE_UPSTREAMS);
   const errors = [];
+  let riskControlled = false;
   for (const base of order) {
-    const upstreamUrl = base.replace(/\/+$/, '') + upstreamPath;
+    const host = new URL(base).host;
+    const upstreamUrl = base.replace(/\/+$/, '') + upstreamReq.path;
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(upstreamUrl, {
-        method: "GET",
-        headers: { "Accept": "application/json" },
+        method: "POST",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/x-www-form-urlencoded",
+          // api-enhanced 的 apicache 对 POST 照样缓存 2 分钟，键只有 主机名 + 请求地址 + Cookie 请求头，不含正文。
+          // 凭据挪进正文后，两个用户同一毫秒发出的同参请求地址会完全相同，可能拿到对方的登录结果或歌单。
+          // 这个请求头让 apicache 整个跳过读写缓存；Worker 自己的边缘缓存已按账号分桶，上游不需要再缓存。
+          "x-apicache-bypass": "1",
+        },
+        body: upstreamReq.form,
         signal: ctrl.signal,
       });
       clearTimeout(t);
 
       const text = await res.text();
-      // HTTP 层挂了直接换下一个
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { /* 非 JSON 交由下方 HTTP 状态码判断 */ }
+
+      // api-enhanced 遇到 -460/-7 风控时可能返回 HTTP 400 或 HTTP 200；统一识别为风控失败，
+      // 以便触发多上游切换或 song/url 的 weapi 兜底，且绝不把风控报文当正常结果缓存。
+      if (parsed && (parsed.code === -460 || parsed.code === -7)) {
+        riskControlled = true;
+        errors.push(`${host} risk-control (code=${parsed.code})`);
+        continue;
+      }
+
       if (!res.ok) {
-        errors.push(`${new URL(base).host} HTTP ${res.status}`);
+        const upstreamMsg = parsed && typeof (parsed.message || parsed.msg) === 'string'
+          ? String(parsed.message || parsed.msg).trim().slice(0, 120)
+          : '';
+        const upstreamCode = parsed && parsed.code !== undefined ? ` code=${parsed.code}` : '';
+        errors.push(`${host} HTTP ${res.status}${upstreamCode}${upstreamMsg ? `: ${upstreamMsg}` : ''}`);
         continue;
       }
-      // 应用层风控: 尝试识别 -460/-7 等明显失败码, 这种情况下换个上游可能成功
-      let shouldFailover = false;
-      try {
-        const j = JSON.parse(text);
-        if (j?.code === -460 || j?.code === -7) shouldFailover = true;
-      } catch { /* 不是 JSON, 当成功处理 */ }
-      if (shouldFailover && order.length > 1) {
-        errors.push(`${new URL(base).host} risk-control (code=-460/-7)`);
-        continue;
-      }
-      return { text, status: res.status, upstream: new URL(base).host, error: null };
+      return { text, status: res.status, upstream: host, error: null, riskControlled: false };
     } catch (e) {
-      errors.push(`${new URL(base).host} ${e.name === 'AbortError' ? 'timeout' : e.message}`);
+      errors.push(`${host} ${e.name === 'AbortError' ? 'timeout' : e.message}`);
     }
   }
-  return { text: '', status: 502, upstream: '', error: errors.join(' | ') };
+  return { text: '', status: 502, upstream: '', error: errors.join(' | '), riskControlled };
 }
 
 
@@ -2783,7 +2838,8 @@ export default {
           headers: forwardHeaders,
           body,
         });
-        console.log('webdav', webdavMethod, targetUrl, '→', upstream.status);
+        // 日志不带目标地址：地址里有用户的服务器域名和路径，排查只需要方法和状态码
+        console.log('webdav', webdavMethod, '→', upstream.status);
         const respHeaders = new Headers(corsHeaders(origin));
         const rct = upstream.headers.get('Content-Type');
         if (rct) respHeaders.set('Content-Type', rct);
@@ -2900,7 +2956,7 @@ export default {
         });
         // 日志只留方法 / 路径 / 状态码，排障够用。token 在 header 里、不打；
         // query 也不打（pathname 已经把它切掉了）。路径里的账号 id 会留下。
-        console.log('cf-api', cfMethod, parsedCf.pathname, '→', upstream.status);
+        console.log('cf-api', cfMethod, '→', upstream.status);
         const respHeaders = new Headers(corsHeaders(origin));
         respHeaders.set('Content-Type', upstream.headers.get('Content-Type') || 'application/json; charset=utf-8');
         // 状态码原样透传，前端能直接分辨 401（token 不对）和 403（权限不够）。
@@ -2908,6 +2964,46 @@ export default {
       } catch (e) {
         return jsonResponse({
           error: `CF proxy error: ${String((e && e.message) || e)}`,
+        }, { status: 502, origin });
+      }
+    }
+
+    // ========== 主动消息 2.0 部署代码包代拉 (/amsg-bundle) ==========
+    // 大陆网络直连 raw.githubusercontent.com 常被 DNS 污染掐断；未领大陆中转令牌的新人一键部署时，
+    // 既然前几步已经连得上这里的 /cf-api，顺手用同一个代理拉官方部署包就能全程走完。
+    // 只读、写死仓库和两个文件名，不接受调用方传入任意 URL。
+    if (url.pathname === '/amsg-bundle') {
+      if (request.method !== 'GET') {
+        return jsonResponse({ error: 'Method not allowed' }, { status: 405, origin });
+      }
+      const AMSG_BUNDLE_FILES = {
+        'worker.bundle.js': 'application/javascript; charset=utf-8',
+        'wrangler.toml': 'text/plain; charset=utf-8',
+      };
+      const AMSG_BUNDLE_BRANCHES = {
+        stable: 'main',
+        canary: 'canary',
+      };
+      const file = url.searchParams.get('file') || 'worker.bundle.js';
+      if (!Object.prototype.hasOwnProperty.call(AMSG_BUNDLE_FILES, file)) {
+        return jsonResponse({ error: 'Invalid file parameter' }, { status: 400, origin });
+      }
+      const channel = url.searchParams.get('channel') || 'stable';
+      if (!Object.prototype.hasOwnProperty.call(AMSG_BUNDLE_BRANCHES, channel)) {
+        return jsonResponse({ error: 'Invalid channel parameter' }, { status: 400, origin });
+      }
+      const bundleTargetUrl = `https://raw.githubusercontent.com/Tosd0/sullyos-workers/${AMSG_BUNDLE_BRANCHES[channel]}/amsg/${file}`;
+      try {
+        const upstream = await fetch(bundleTargetUrl, {
+          method: 'GET',
+          cf: { cacheTtl: 120, cacheEverything: true },
+        });
+        const respHeaders = new Headers(corsHeaders(origin));
+        respHeaders.set('Content-Type', AMSG_BUNDLE_FILES[file]);
+        return new Response(upstream.body, { status: upstream.status, headers: respHeaders });
+      } catch (e) {
+        return jsonResponse({
+          error: `Bundle proxy error: ${String((e && e.message) || e)}`,
         }, { status: 502, origin });
       }
     }
@@ -3003,7 +3099,7 @@ export default {
             const d = jj && jj.data;
             const content = (d && typeof d.content === 'string') ? d.content.trim() : '';
             if (content) {
-              console.log('fetch-webpage[jina]', target.toString(), '→', content.length, 'chars');
+              console.log('fetch-webpage[jina] →', content.length, 'chars');
               return jsonResponse({ success: true, data: { mode: 'reader', title: (d.title || '').trim(), content, finalUrl: d.url || target.toString() } }, { origin });
             }
           }
@@ -3034,7 +3130,7 @@ export default {
           return jsonResponse({ error: `不支持的内容类型: ${ct}` }, { status: 415, origin });
         }
         const html = await readBodyCapped(upstream, 2 * 1024 * 1024);
-        console.log('fetch-webpage[raw]', target.toString(), '→', upstream.status, html.length, 'chars');
+        console.log('fetch-webpage[raw] →', upstream.status, html.length, 'chars');
         return jsonResponse({ success: true, data: { mode: 'raw', html, finalUrl: upstream.url || target.toString(), contentType: ct } }, { origin });
       } catch (e) {
         const aborted = e && e.name === 'AbortError';
@@ -3096,7 +3192,7 @@ export default {
           body: ghBody,
           redirect: 'follow',
         });
-        console.log('github', ghMethod, targetUrl, '→', ghUpstream.status);
+        console.log('github', ghMethod, '→', ghUpstream.status);
         const ghRespHeaders = new Headers(corsHeaders(origin));
         const ghForwardedResponseHeaders = [
           'Content-Type', 'Content-Length', 'Content-Range', 'Retry-After',
@@ -4371,7 +4467,7 @@ export default {
 
     // ========== 网易云音乐代理 (转发到 api-enhanced, 带边缘缓存 + 多上游容灾) ==========
     // 前端 POST /netease/<action> { ...body }
-    // Worker 翻译成 api-enhanced 的 GET 参数形式并转发
+    // Worker 翻译成 api-enhanced 的 POST 表单正文并转发（地址里不带用户数据）
     if (url.pathname.startsWith('/netease/')) {
       if (!NETEASE_UPSTREAMS || NETEASE_UPSTREAMS.length === 0) {
         return jsonResponse({
@@ -4389,8 +4485,8 @@ export default {
         body = Object.fromEntries(url.searchParams.entries());
       }
 
-      const upstreamPath = buildNeteaseUpstream(action, body, cookie);
-      if (!upstreamPath) {
+      const upstreamReq = buildNeteaseUpstream(action, body, cookie);
+      if (!upstreamReq) {
         return jsonResponse({
           error: "Unknown or unallowed netease action",
           hint: "支持: search, song/url, lyric, song/detail, login/status, login/cellphone, login/qr/key, login/qr/create, login/qr/check, captcha/sent, captcha/verify, user/detail, user/playlist, user/record, user/cloud, user/subcount, likelist, playlist/detail, playlist/track/all, recommend/songs, recommend/resource, personal_fm, daily_signin, toplist, toplist/detail, top/playlist, personalized, personalized/newsong, banner, comment/music, album, artists, artist/songs, mv/detail, mv/url 等"
@@ -4398,12 +4494,16 @@ export default {
       }
 
       // ── 边缘缓存: 对公共数据(歌词/搜索/song/url 等) 命中直接返回 ──
+      const edgeCache = (typeof caches !== 'undefined' && caches && caches.default) ? caches.default : null;
       const ttl = NETEASE_CACHE_TTL[action] || 0;
-      // song/url 受 VIP cookie 影响 → 用 has-cookie 分桶; 其余公共接口 cookie 不影响结果
-      const cookieBucket = (action === 'song/url' && cookie) ? 'vip' : 'anon';
-      const cacheKey = ttl > 0 ? buildCacheKey(action, body, cookieBucket) : null;
-      if (cacheKey) {
-        const cached = await caches.default.match(cacheKey);
+      // song/url 受具体账号会员等级影响；歌单详情带登录凭据时能读到账号自己的私密歌单，
+      // 共用缓存会让知道歌单 id 的其他人命中。这三个按凭据单向摘要隔离分桶，其余公共接口用 anon 共享缓存
+      const cookieBucket = NETEASE_PER_ACCOUNT_CACHE.has(action)
+        ? await hashNeteaseCookieBucket(cookie)
+        : 'anon';
+      const cacheKey = (edgeCache && ttl > 0) ? buildCacheKey(action, body, cookieBucket) : null;
+      if (edgeCache && cacheKey) {
+        const cached = await edgeCache.match(cacheKey);
         if (cached) {
           const text = await cached.text();
           return new Response(text, {
@@ -4418,10 +4518,28 @@ export default {
       }
 
       // ── 多上游 + 容灾: 随机打乱后依次尝试, 任意一个成功就返回 ──
-      const { text, status, upstream, error } = await fetchFromAnyUpstream(upstreamPath);
+      let result = await fetchFromAnyUpstream(upstreamReq);
+      const requestedLevel = (body && body.level) || 'exhigh';
+      // lossless / hires 首轮走默认客户端通道；若全部上游因机房 IP / NMTID 触发风控或失败，
+      // 自动切到网页端 weapi 通道兜底重试一次，优先保证能放出声音。
+      if (
+        result.error &&
+        action === 'song/url' &&
+        !(body && body.crypto) &&
+        !NETEASE_WEAPI_DIRECT_LEVELS.has(requestedLevel)
+      ) {
+        const fallbackReq = buildNeteaseUpstream(action, { ...body, crypto: 'weapi' }, cookie);
+        if (fallbackReq) {
+          result = await fetchFromAnyUpstream(fallbackReq);
+        }
+      }
+
+      const { text, status, upstream, error, riskControlled } = result;
       if (error) {
         return jsonResponse({
-          error: "netease upstream fetch failed (all sources)",
+          error: riskControlled
+            ? "网易云接口触发风控，请稍后再试"
+            : "netease upstream fetch failed (all sources)",
           detail: error,
           tried: NETEASE_UPSTREAMS.length,
         }, { status: 502, origin });
@@ -4437,8 +4555,8 @@ export default {
         }
       });
 
-      // ── 写回缓存 (异步, 不阻塞响应) ──
-      if (cacheKey && status >= 200 && status < 400) {
+      // ── 写回缓存 (异步, 不阻塞响应；仅缓存业务 code=200 且有效的结果) ──
+      if (edgeCache && cacheKey && status >= 200 && status < 400 && shouldCacheNeteaseResponse(action, text)) {
         const cacheResp = new Response(text, {
           status: 200,
           headers: {
@@ -4447,10 +4565,10 @@ export default {
           }
         });
         if (ctx && typeof ctx.waitUntil === 'function') {
-          ctx.waitUntil(caches.default.put(cacheKey, cacheResp));
+          ctx.waitUntil(edgeCache.put(cacheKey, cacheResp));
         } else {
           // dev 环境没有 ctx 时直接 fire-and-forget
-          caches.default.put(cacheKey, cacheResp).catch(() => {});
+          edgeCache.put(cacheKey, cacheResp).catch(() => {});
         }
       }
 

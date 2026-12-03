@@ -1,6 +1,6 @@
 import {it,expect,vi} from 'vitest';
 import {trackEvent} from './analytics';
-import {trackBeauty} from './beautyAnalytics';
+import {trackBeauty, trackBeautyInbox, trackBeautyWithdraw} from './beautyAnalytics';
 vi.mock('./analytics',()=>({trackEvent:vi.fn()}));
 it('emits fixed enums and drops private or unknown values',()=>{
  vi.mocked(trackEvent).mockClear();trackBeauty('apply','bubbles');trackBeauty('submit','revision');
@@ -10,4 +10,23 @@ it('emits fixed enums and drops private or unknown values',()=>{
   trackBeauty('apply',poison);trackBeauty(poison,'bubbles');
  }
  expect(trackEvent).toHaveBeenCalledTimes(2);
+});
+it('counts inbox use without sending any information about its letters or author', () => {
+  vi.mocked(trackEvent).mockClear();
+  trackBeautyInbox('open');
+  trackBeautyInbox('success');
+  trackBeautyInbox('failure');
+  trackBeautyInbox('private message' as never);
+  expect(vi.mocked(trackEvent).mock.calls).toEqual([
+    ['打开美化作者收件箱'],
+    ['拉取美化作者收件箱', {结果: '成功'}],
+    ['拉取美化作者收件箱', {结果: '失败'}],
+  ]);
+});
+
+it('withdrawal telemetry only accepts fixed outcomes, never IDs or error text',()=>{
+ vi.mocked(trackEvent).mockClear();
+ trackBeautyWithdraw('success');trackBeautyWithdraw('failure');
+ for(const value of ['S-123456789ABC','A-PRIVATE','network error','__proto__'])trackBeautyWithdraw(value as never);
+ expect(vi.mocked(trackEvent).mock.calls).toEqual([['撤回美化审核',{结果:'成功'}],['撤回美化审核',{结果:'失败'}]]);
 });

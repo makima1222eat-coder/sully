@@ -31,17 +31,20 @@
 import { APIConfig, CharacterProfile, GroupProfile, RealtimeConfig, UserProfile } from '../types';
 import { ActiveMsgClient, isLlmCredentialsReady, owesInstantChatReply } from './activeMsgClient';
 import { ActiveMsgStore } from './activeMsgStore';
+import { isAmsg2GloballyEnabled, isAmsg2WorkerActive, isAmsgGlobalDisabledError } from './amsgGlobalGate';
 import { stampStateUpdatedAt } from './amsgStateClock';
 import { hasActiveAiTask } from './amsg2Tasks';
 import { AmsgChatPresence, CHAT_PRESENCE_HEARTBEAT_MS } from './amsgChatPresence';
 import {
   buildCharChatCredRow,
   buildCharEmotionCredRow,
+  buildCharMemoryCredRow,
   knownCredIds,
   parseCharCredId,
   pickChangedCredRows,
   type LlmCredentialRow,
 } from './amsgLlmCredentials';
+import { readStoredMainApi, readStoredMemoryLightLlm, resolveGlobalMainApi } from './apiSlots';
 import { trackEvent } from './analytics';
 import { AMSG_OWNER_CONFLICT_EVENT } from './amsgOwnerReconcile';
 import { DB } from './db';
@@ -149,8 +152,16 @@ const bindLifecycleListener = () => {
   if (lifecycleBound || typeof document === 'undefined') return;
   lifecycleBound = true;
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && dirty.size > 0) {
-      void flushAmsgState('hidden');
+    if (document.visibilityState === 'hidden') {
+      if (dirty.size > 0) {
+        void flushAmsgState('hidden');
+      }
+      if (credScheduleTimer != null) {
+        clearTimeout(credScheduleTimer);
+        credScheduleTimer = null;
+        const latest = pendingScheduledCredApiConfig ?? readStoredMainApi();
+        if (latest) syncAmsgLlmCredentials(latest);
+      }
     }
   });
 };
@@ -204,8 +215,8 @@ export const markAmsgStateDirty = (
  */
 export const invalidateCharCloudState = async (charId: string): Promise<void> => {
   try {
-    const workerUrl = (await ActiveMsgStore.getGlobalConfig()).workerUrl?.trim();
-    if (!workerUrl) return;
+    const globalConfig = await ActiveMsgStore.getGlobalConfig();
+    if (!isAmsg2WorkerActive(globalConfig)) return;
     await ActiveMsgClient.clearCharClientState(charId);
   } catch (error) {
     console.warn(`${HEADER} 作废云端角色上下文失败（本地删除不受影响）`, charId, error);
@@ -288,6 +299,12 @@ export const flushAmsgState = async (reason: string): Promise<void> => {
       prunePersistedMarks(all);
       return;
     }
+    if (!isAmsg2GloballyEnabled(globalConfig)) {
+      // 总开关关闭期间不发请求也不排退避；charId 底账保留在 localStorage，重新开启后补传。
+      dirty.clear();
+      deferredIds.clear();
+      return;
+    }
 
     const currentBatch = batch.filter(isCurrentSnapshot);
     if (!currentBatch.length) return;
@@ -367,7 +384,7 @@ export const resumePendingAmsgStateSync = (scope: {
     queueToolConfigSnapshot(scope.realtimeConfig, saved?.updatedAt ?? stampStateUpdatedAt(), saved?.conflict === true);
   }
   // 每次启动对齐主 API，覆盖下线前留下的副 API；失败仍沿用欠账与退避重试。
-  if (scope.apiConfig) syncAmsgLlmCredentials(scope.apiConfig);
+  if (scope.apiConfig) syncAmsgLlmCredentials(scope.apiConfig, { onlyIfChanged: true });
 
   const pending = readPendingCharIds();
   if (pending.length === 0) return;
@@ -489,6 +506,12 @@ const runToolConfigSync = async (reason: string): Promise<void> => {
       writeToolConfigMark(false);
       return;
     }
+    if (!isAmsg2GloballyEnabled(globalConfig)) {
+      // 总开关暂停期间保留 localStorage 待传标记，清掉内存队列与重试，待重新开启后对齐。
+      hasPendingToolConfig = false;
+      pendingToolConfig = undefined;
+      return;
+    }
     await ActiveMsgClient.syncToolConfig(snapshot, { updatedAt: version });
     if (pendingToolConfigVersion === version) {
       hasPendingToolConfig = false;
@@ -567,9 +590,13 @@ export const AMSG2_PENDING_CRED_SYNC_LS_KEY = 'amsg2_pending_llm_creds';
 /** 待重传用的那份聊天配置。凭据本体不落 localStorage，底账只记「欠着一次」。 */
 let pendingCredApiConfig: APIConfig | undefined;
 let hasPendingCredSync = false;
+/** 这次同步要不要绕过指纹底账。用户亲手保存时为 true，见 syncAmsgLlmCredentials。 */
+let pendingCredForce = false;
 let credSyncing = false;
 let credRetryCount = 0;
 let credRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let credScheduleTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingScheduledCredApiConfig: APIConfig | undefined;
 
 const writeCredSyncMark = (pending: boolean) => {
   // 存储满 / 隐私模式写不进去就算了：底账只是给「重试没等到就被杀」兜底的。
@@ -582,15 +609,18 @@ const writeCredSyncMark = (pending: boolean) => {
 /**
  * 按底账里记着的 credId，用当前配置重算出这几行现在该是什么值。
  * 角色已删 / 凭据配不齐的那些直接跳过——没得算，也不该拿一份残缺的去覆盖云端。
+ * 包含 chat、emotion 与 memory（当记忆宫殿副 API 留空回退主 API 时，换主 Key 也必须重刷 memory 行）。
  */
 export const buildCredentialRowsToResync = async (
   apiConfig: APIConfig,
   characters?: CharacterProfile[],
 ): Promise<LlmCredentialRow[]> => {
+  const resolvedMain = resolveGlobalMainApi(apiConfig);
+  const lightLLM = readStoredMemoryLightLlm();
   const wanted = knownCredIds()
     .map(parseCharCredId)
-    .filter((parsed): parsed is { charId: string; purpose: 'chat' | 'emotion' } =>
-      !!parsed && (parsed.purpose === 'chat' || parsed.purpose === 'emotion'));
+    .filter((parsed): parsed is { charId: string; purpose: 'chat' | 'emotion' | 'memory' } =>
+      !!parsed && (parsed.purpose === 'chat' || parsed.purpose === 'emotion' || parsed.purpose === 'memory'));
   const all = characters ?? await allSpaceCharacters();
   // 备份恢复 / 换设备时可能没有本地凭据底账，仍需覆盖云端旧副 API。
   for (const char of all) {
@@ -604,8 +634,10 @@ export const buildCredentialRowsToResync = async (
     const char = byId.get(charId);
     if (!char) continue;
     const row = purpose === 'chat'
-      ? buildCharChatCredRow(char, char.activeMsg2Config, apiConfig)
-      : buildCharEmotionCredRow(charId, char.emotionConfig?.api, apiConfig);
+      ? buildCharChatCredRow(char, char.activeMsg2Config, resolvedMain)
+      : purpose === 'emotion'
+      ? buildCharEmotionCredRow(charId, resolvedMain.emotionApi ?? char.emotionConfig?.api, resolvedMain)
+      : buildCharMemoryCredRow(charId, lightLLM, resolvedMain);
     if (row) rows.push(row);
   }
   return rows;
@@ -619,9 +651,12 @@ const isOwnerRetired = (error: unknown): boolean =>
  * 本机代次对不上），整批都会被拒；这时按角色拆开重传，让其余角色的新凭据照常落地。
  * 返回被拒的角色 ID。
  */
-export const putCredentialRowsSkippingRetired = async (rows: LlmCredentialRow[]): Promise<string[]> => {
+export const putCredentialRowsSkippingRetired = async (
+  rows: LlmCredentialRow[],
+  options: { force?: boolean } = {},
+): Promise<string[]> => {
   try {
-    await ActiveMsgClient.putLlmCredentials(rows);
+    await ActiveMsgClient.putLlmCredentials(rows, options);
     return [];
   } catch (error) {
     if (!isOwnerRetired(error)) throw error;
@@ -634,7 +669,7 @@ export const putCredentialRowsSkippingRetired = async (rows: LlmCredentialRow[])
   const retired: string[] = [];
   for (const [charId, group] of byChar) {
     try {
-      await ActiveMsgClient.putLlmCredentials(group);
+      await ActiveMsgClient.putLlmCredentials(group, options);
     } catch (error) {
       if (!isOwnerRetired(error)) throw error;
       retired.push(charId);
@@ -648,19 +683,29 @@ const runLlmCredentialSync = async (reason: string): Promise<void> => {
   credSyncing = true;
   // 记下这次算的是哪一份：上传期间用户又改了配置的话，清账不能把新的那份一起清掉。
   const snapshot = pendingCredApiConfig;
+  const force = pendingCredForce;
   try {
     const globalConfig = await ActiveMsgStore.getGlobalConfig();
     // 没配 Worker / 没有 API 快照时没有同步目标，清掉底账。
     if (!globalConfig.workerUrl?.trim() || !snapshot) {
       hasPendingCredSync = false;
+      pendingCredForce = false;
       pendingCredApiConfig = undefined;
       writeCredSyncMark(false);
+      return;
+    }
+    if (!isAmsg2GloballyEnabled(globalConfig)) {
+      // 总开关暂停期间保留 localStorage 欠账标记，恢复开启时统一重传最新凭据。
+      hasPendingCredSync = false;
+      pendingCredForce = false;
+      pendingCredApiConfig = undefined;
       return;
     }
     if (await isLlmCredentialsReady()) {
       const characters = await allSpaceCharacters();
       const rows = await buildCredentialRowsToResync(snapshot, characters);
-      const retired = pickChangedCredRows(rows).length > 0 ? await putCredentialRowsSkippingRetired(rows) : [];
+      const shouldPut = rows.length > 0 && (force || pickChangedCredRows(rows).length > 0);
+      const retired = shouldPut ? await putCredentialRowsSkippingRetired(rows, { force }) : [];
       if (retired.length > 0) {
         // 重试也过不去，不留欠账；点名告诉用户是哪个角色、怎么处理。
         const names = retired.map((id) => `${characters.find((char) => char.id === id)?.name ?? '未知角色'}（${id}）`).join('、');
@@ -674,6 +719,7 @@ const runLlmCredentialSync = async (reason: string): Promise<void> => {
     if (refresh.failed > 0) throw new Error(`${refresh.failed} 个任务的 API 凭据尚未同步`);
     if (pendingCredApiConfig === snapshot) {
       hasPendingCredSync = false;
+      pendingCredForce = false;
       pendingCredApiConfig = undefined;
       writeCredSyncMark(false);
     }
@@ -706,14 +752,48 @@ const runLlmCredentialSync = async (reason: string): Promise<void> => {
  *
  * 立即传一次，失败退避重试，并在 localStorage 留底账等启动 / 下次冲刷补传。
  * 老 worker 没有凭据表，仍通过 refreshApiCredentialsForPendingTasks 逐条补刷。
+ *
+ * 默认绕过指纹底账直接覆盖云端：底账只记「本机传过什么」，云端那行可能被别的入口改过
+ * （Safari 与主屏 App 存储分开、换过 Worker），信底账会让云端一直用旧模型。用户亲手保存
+ * 时多一次请求换云端对齐。只有启动补传这类自动路径传 onlyIfChanged，免得每次打开都发。
  */
-export const syncAmsgLlmCredentials = (apiConfig: APIConfig): void => {
+export const syncAmsgLlmCredentials = (
+  apiConfig: APIConfig,
+  options: { onlyIfChanged?: boolean } = {},
+): void => {
+  if (credScheduleTimer != null) {
+    clearTimeout(credScheduleTimer);
+    credScheduleTimer = null;
+  }
+  pendingScheduledCredApiConfig = undefined;
   pendingCredApiConfig = apiConfig;
+  // 排队中已有一次强制同步时，后到的自动补传不能把它降级。
+  pendingCredForce = pendingCredForce || !options.onlyIfChanged;
   hasPendingCredSync = true;
   credRetryCount = 0;
   if (credRetryTimer != null) { clearTimeout(credRetryTimer); credRetryTimer = null; }
   writeCredSyncMark(true);
   void runLlmCredentialSync('change');
+};
+
+/**
+ * 所见即所得自动保存与预设批量更新专用的防抖凭据同步入口：
+ * 立即写入 localStorage 欠账标记（杀进程不丢），将 1.5s 内的连续变更合并为一次上传。
+ */
+export const scheduleAmsgLlmCredentialSync = (
+  apiConfig?: APIConfig,
+  delayMs = FLUSH_DEBOUNCE_MS,
+): void => {
+  bindLifecycleListener();
+  pendingScheduledCredApiConfig = apiConfig ?? readStoredMainApi() ?? pendingScheduledCredApiConfig;
+  writeCredSyncMark(true);
+  if (credScheduleTimer != null) clearTimeout(credScheduleTimer);
+  credScheduleTimer = setTimeout(() => {
+    credScheduleTimer = null;
+    const latest = readStoredMainApi() ?? pendingScheduledCredApiConfig;
+    pendingScheduledCredApiConfig = undefined;
+    if (latest) syncAmsgLlmCredentials({ ...latest });
+  }, delayMs);
 };
 
 // ─── 清空 Worker 地址前的收尾 ───
@@ -777,8 +857,10 @@ export interface AmsgCloudWipeResult {
 }
 
 /**
- * 清空这个用户在 worker D1 里的全部数据：已排程的任务、同步上去的角色上下文与
- * 工具凭据、登记的 LLM 凭据行、推送订阅登记。设置页「清空云端数据」按钮走的就是这里。
+ * 清空这个用户在 worker D1 里的四样数据：已排程的任务、同步上去的角色上下文与
+ * 工具凭据、登记的 LLM 凭据行、推送订阅登记。已投递的待收消息（message_outbox）、
+ * cloud_data_* 和 worker_diagnostics 不在这里清。现在的调用方是「重置全部数据」
+ * （wipeAmsgCloudDataForReset）；按项清理走设置里的「云端数据管理」。
  *
  * 四样各清各的，**一步失败不短路后面几步**。这一条是这个函数存在的意义：换过
  * AMSG_MASTER_KEY 之后，旧密文全解不开，而「列任务」恰恰要逐条解密（GET /messages），
@@ -792,7 +874,7 @@ export interface AmsgCloudWipeResult {
  *   （worker 上按 user_id 存单行，PUT 一次就顶掉旧行，不用先删、也就没有「删完没
  *   登记上」的裸奔窗口）；没有就只把云端那行删掉，不去申请通知权限。
  * @param options.restoreToolConfig 清完要不要把全局工具凭据补传回去。默认补——
- *   设置页那个按钮清完之后 App 还在用，不补的话已排程的任务到点会一直硬失败。
+ *   清完之后 App 还要继续用时，不补的话已排程的任务到点会一直硬失败。
  *   「重置全部数据」传 false：那边本地马上就要删库，补上去的一行谁也不会再读。
  */
 export const wipeAmsgCloudData = async (
@@ -857,7 +939,9 @@ export type AmsgResetCloudWipe =
 export const wipeAmsgCloudDataForReset = async (): Promise<AmsgResetCloudWipe> => {
   let workerUrl = '';
   try {
-    workerUrl = (await ActiveMsgStore.getGlobalConfig()).workerUrl?.trim() || '';
+    const config = await ActiveMsgStore.getGlobalConfig();
+    if (!isAmsg2WorkerActive(config)) return { status: 'skipped' };
+    workerUrl = config.workerUrl?.trim() || '';
   } catch {
     // 连本地配置都读不到，等于无从判断有没有云端；按没有处理，别为它拦下重置。
     return { status: 'skipped' };
@@ -887,6 +971,10 @@ const writeChatPresence = (charId: string, lastUserMessageAt: number | null, sce
   };
   // 写入失败只 warn：心跳故障不能打断正常聊天，下一次 interval 继续尝试；远端 45s TTL 兜底。
   ActiveMsgClient.syncChatPresence(charId, presence).catch((error) => {
+    if (isAmsgGlobalDisabledError(error)) {
+      stopAmsgChatPresence(charId, scene);
+      return;
+    }
     console.warn(`${HEADER} 活跃会话租约写入失败（45s TTL 自然失效）`, error);
   });
 };
@@ -926,4 +1014,35 @@ export const stopAmsgChatPresence = (charId: string, scene?: 'date') => {
     clearInterval(lease.timer);
     chatPresenceLeases.delete(charId);
   }
+};
+
+/**
+ * 全局总开关关闭时立即停下本模块全部心跳与重试定时器，清空内存待传队列；
+ * localStorage 上的待传标记予以保留，重新开启后由 resumePendingAmsgStateSync 统一对齐。
+ */
+export const pauseAmsgStateSync = (): void => {
+  for (const lease of chatPresenceLeases.values()) {
+    clearInterval(lease.timer);
+  }
+  chatPresenceLeases.clear();
+
+  if (flushDebounceTimer != null) { clearTimeout(flushDebounceTimer); flushDebounceTimer = null; }
+  if (retryTimer != null) { clearTimeout(retryTimer); retryTimer = null; }
+  if (toolConfigRetryTimer != null) { clearTimeout(toolConfigRetryTimer); toolConfigRetryTimer = null; }
+  if (credRetryTimer != null) { clearTimeout(credRetryTimer); credRetryTimer = null; }
+  if (credScheduleTimer != null) { clearTimeout(credScheduleTimer); credScheduleTimer = null; }
+  pendingScheduledCredApiConfig = undefined;
+
+  dirty.clear();
+  reflushRequested = false;
+  retryCount = 0;
+
+  hasPendingToolConfig = false;
+  pendingToolConfig = undefined;
+  toolConfigRetryCount = 0;
+
+  hasPendingCredSync = false;
+  pendingCredForce = false;
+  pendingCredApiConfig = undefined;
+  credRetryCount = 0;
 };

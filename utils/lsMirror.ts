@@ -33,6 +33,7 @@ export const MIRRORED_KEYS: readonly string[] = [
     'os_theme',                          // 外观主题（丢了 = 回初始主题）
     'os_api_config',                     // 全局 API（丢了 = 一切生成静默失效）
     'os_available_models',               // 已拉取的模型列表
+    'sullyos_endpoint_models_v1',        // 按端点分桶的模型列表缓存
     'os_api_presets',
     'os_realtime_config',
     'os_memory_palace_config',
@@ -77,6 +78,7 @@ export const MIRRORED_KEYS: readonly string[] = [
     'aetheros.mcd.mcpEnabled',
     'aetheros.mcp.servers',
     'aetheros.mcp.useNativeTools',
+    'aetheros.mcp.allowCloudDestructive',
     // 音乐登录、播放队列与自创专辑
     'sully_music_cfg_v1',
     'sully_music_state_v1',
@@ -98,6 +100,7 @@ export const MIRRORED_KEYS: readonly string[] = [
     'browser_use_real_search',
     'sully_firecrawl_api_key',
     'sullyos_chat_input_preferences_v1',
+    'os_thinking_help_seen_v1',
     'schedule_app_theme',
     'handbook_lifestream_depth',
     'groupchat_context_limit',
@@ -127,6 +130,10 @@ export const MIRRORED_KEYS: readonly string[] = [
     'sullyos_real_location_intro_v1_seen',
     'sullyos_navigation_ball_intro_v1_seen',
     'sullyos_update_user_spaces_v1_seen',
+    'sullyos_update_20261115_amsg2_seen',
+    'sullyos_update_20261115_support_seen',
+    'sullyos_update_20261201_receipts_seen',
+    'sullyos_update_20261119_help_stickers_seen',
     'sullyos_update_2026_10_home3d_beta_seen',
     'sullyos_update_2026_09_small_updates_seen',
     'sullyos_user_holidays_intro_v1',

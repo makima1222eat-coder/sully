@@ -38,6 +38,7 @@ describe.each([
         history.unshift({ ...history[0], id: 0, metadata: undefined, content: '之前的线上消息' });
         const original = structuredClone(history);
         const payload = await buildChatRequestPayload({
+            scene: 'chat.private',
             char: makeChar(chatTimeOn, dateTimeOn), userProfile: user,
             groups: [], emojis: [], categories: [], historyMsgs: history, contextLimit: 20,
         });

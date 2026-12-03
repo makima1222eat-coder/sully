@@ -48,6 +48,7 @@ import {
   AMSG_SLOT_CURRENT_TIME, AMSG_SLOT_REALTIME_WORLD, AMSG_SLOT_SCENE,
   AMSG_SILENT_MARK, AMSG_SLOT_LIVE_CHAT,
   AMSG_SLOT_TASK_LIST, AMSG_SLOT_TIME_SINCE_USER, AMSG_SLOT_USER_CLOCK,
+  packStateValue, registerGzipFallbackCompressor, resetGzipCompressionStateForTests, unpackStateValue,
 } from './amsgFirePack';
 import { clearInstantChatPending, setInstantChatPending } from './amsgInstantChat';
 import { AMSG_TOOL_CONFIG_KEY, AMSG_TOOL_PACK_KEY } from './amsgToolPack';
@@ -322,9 +323,11 @@ describe('连接失败的归类（AmsgFailKind）', () => {
     expect(readAmsgFailKind(await connectAndCatch())).toBe(kind);
   });
 
-  it('fetch 自己炸了（断网 / DNS / CORS）→ 网络失败', async () => {
+  it('fetch 自己炸了（断网 / DNS / CORS）→ 网络失败，且内外层捕获不重复套娃提示语', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
-    expect(readAmsgFailKind(await connectAndCatch())).toBe('网络失败');
+    const err = await connectAndCatch() as Error;
+    expect(readAmsgFailKind(err)).toBe('网络失败');
+    expect(err.message).not.toContain('请求失败：');
   });
 
   it('地址指到网页而不是 Worker（拿到 HTML）→ 打到网页了', async () => {
@@ -376,8 +379,14 @@ describe('即时对话能力探测（instantTick）', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('起跳器接上了 → 支持', async () => {
-    configCheck({ instantChat: true, instantTick: true, workerVersion: '2026-08-09' });
+    configCheck({ instantChat: true, instantTick: true, instantBackground: true, workerVersion: '2026-08-09' });
     expect(await ActiveMsgClient.probeInstantChatSupport()).toBe(true);
+  });
+
+  // 回归守卫：老 bundle 的上游会在请求里当场跑完 instant 任务，起跳器接着也不能往那里发。
+  it('起跳器在、但这份代码还不在后台投递 instant 任务 → 不支持', async () => {
+    configCheck({ instantChat: true, instantTick: true, workerVersion: '2026-11-24' });
+    expect(await ActiveMsgClient.probeInstantChatSupport()).toBe(false);
   });
 
   it('代码新了但起跳器没接上（更新过一次的中间态）→ 不支持', async () => {
@@ -400,7 +409,7 @@ describe('即时对话能力探测（instantTick）', () => {
     expect(ActiveMsgStore.saveGlobalConfig).toHaveBeenCalledWith({ instantChatSupported: false });
 
     (ActiveMsgStore.saveGlobalConfig as any).mockClear();
-    configCheck({ instantChat: true, instantTick: true });
+    configCheck({ instantChat: true, instantTick: true, instantBackground: true });
     await ActiveMsgClient.probeInstantChatSupport();
     expect(ActiveMsgStore.saveGlobalConfig).toHaveBeenCalledWith({ instantChatSupported: true });
   });
@@ -996,6 +1005,18 @@ describe('buildFirePack 的时区参照系与模板（①）', () => {
 
   const pack = (char: any) => buildFirePack(char, user, [], undefined, { all: [], categories: [] });
 
+  it('关闭自主月度查阅时，主动消息模板不再提示查月份，记忆仍保留', async () => {
+    const memories = [{ id: 'recall-toggle', date: '2026-06-12', mood: 'happy', summary: '六月一起看过日落' }];
+    // 月份清单跟随「隐藏调取记忆提示」开关，显式关掉隐藏才出现。
+    const enabled = await pack(baseChar({ memories, hideMonthlyRecallPrompt: false }));
+    expect(enabled.template).toContain('[[RECALL: 年-月]]');
+    const char = baseChar({ memories, monthlyRecallEnabled: false, activeMemoryMonths: ['2026-06'] });
+    const before = JSON.stringify(char);
+    const disabled = await pack(char);
+    expect(disabled.template).not.toContain('[[RECALL');
+    expect(JSON.stringify(char)).toBe(before);
+  });
+
   it('角色开了自定义时区 → tzId 用角色的', async () => {
     const out = await pack(baseChar({ customTimezoneEnabled: true, customTimezone: 'Asia/Tokyo' }));
     expect(out.tzId).toBe('Asia/Tokyo');
@@ -1499,6 +1520,9 @@ describe('ActiveMsgClient.connect（连接后补登记推送订阅）', () => {
   });
 });
 
+// 凭据刷新时模型参数跟着刷（温度 / 输出上限 / 思考参数，见 dialogueLlmParams）；这些角色都没开思考。
+const LLM_UPDATES = { temperature: 0.85, maxTokens: 8000, llmExtraBody: null };
+
 describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变更重传）', () => {
   const API = { baseUrl: 'https://api.example.com/v1', apiKey: 'new-key', model: 'gpt-x' } as any;
 
@@ -1534,11 +1558,13 @@ describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变�
       apiUrl: 'https://api.example.com/v1/chat/completions',
       apiKey: 'new-key',
       primaryModel: 'gpt-x',
+      ...LLM_UPDATES,
     });
     expect(byUuid.get('c1')).toEqual({
       apiUrl: 'https://api.example.com/v1/chat/completions',
       apiKey: 'new-key',
       primaryModel: 'gpt-x',
+      ...LLM_UPDATES,
     });
   });
 
@@ -1572,9 +1598,9 @@ describe('ActiveMsgClient.refreshApiCredentialsForPendingTasks（③ 凭据变�
       const result = await ActiveMsgClient.refreshApiCredentialsForPendingTasks(API);
       expect(result).toEqual({ status: 'ok', updated: 3, failed: 0 });
       expect(reiClient.updateMessage.mock.calls).toEqual([
-        ['ref', { credRefs: { chat: 'char:char-a/chat', emotion: 'char:char-a/emotion' } }],
-        ['inline', { apiUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'new-key', primaryModel: 'gpt-x' }],
-        ['instant-child', { credRefs: { chat: 'char:char-a/chat' } }],
+        ['ref', { credRefs: { chat: 'char:char-a/chat', emotion: 'char:char-a/emotion' }, ...LLM_UPDATES }],
+        ['inline', { apiUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'new-key', primaryModel: 'gpt-x', ...LLM_UPDATES }],
+        ['instant-child', { credRefs: { chat: 'char:char-a/chat' }, ...LLM_UPDATES }],
       ]);
       expect(ActiveMsgClient.putLlmCredentials).toHaveBeenCalledWith([{
         credId: 'char:char-a/chat',
@@ -1637,6 +1663,7 @@ describe('ActiveMsgClient.refreshCharPendingAiTaskCredentials（③ 面板保存
       apiUrl: 'https://api.example.com/chat/completions',
       apiKey: 'k',
       primaryModel: 'm',
+      ...LLM_UPDATES,
     });
   });
 
@@ -2099,22 +2126,25 @@ describe('formatAmsgServerError — 通用后端错误细节透传', () => {
 
 // 大 body 走 gzip 上行（省掉密文那层 base64 的膨胀，约 25%）。这几条钉的是
 // 「压缩绝不能变成发不出去的理由」：这条路上唯一该有的结局是「压了」或「原样发」，
-// 任何一种失败都必须落回明文，而不是把整轮聊天卡在发送键上。
-describe('请求体 gzip 上行', () => {
+// 原生流缺失、抛错或产出截断 gzip 时自动切换按需加载的纯 JS gzip；连纯 JS 分包也不可用时退回明文，不把整轮聊天卡在发送键上。
+describe('请求体 gzip 上行与前端纯 JS 压缩兜底', () => {
   const bigJson = () => JSON.stringify({ v: 'ぷ'.repeat(20_000) });
+  const gunzipBuffer = (buf: ArrayBuffer) =>
+    new Response(new Response(buf).body!.pipeThrough(new DecompressionStream('gzip'))).text();
+
+  afterEach(() => {
+    resetGzipCompressionStateForTests();
+  });
 
   it('超阈值 → 压，且真能解回原文', async () => {
     const original = bigJson();
     const { body, gzipped } = await maybeGzipRequestBody(original);
     expect(gzipped).toBe(true);
     expect(body).toBeInstanceOf(ArrayBuffer);
-    const restored = await new Response(
-      new Response(body as ArrayBuffer).body!.pipeThrough(new DecompressionStream('gzip')),
-    ).text();
-    expect(restored).toBe(original);
+    expect(await gunzipBuffer(body as ArrayBuffer)).toBe(original);
   });
 
-  it('小 body 原样发：压缩省下的字节还不够抵一次 CompressionStream 的开销', async () => {
+  it('小 body 原样发：压缩省下的字节还不够抵一次压缩开销', async () => {
     const small = JSON.stringify({ hello: 'world' });
     expect(await maybeGzipRequestBody(small)).toEqual({ body: small, gzipped: false });
   });
@@ -2127,27 +2157,86 @@ describe('请求体 gzip 上行', () => {
     expect((await maybeGzipRequestBody(JSON.stringify({ cjk }))).gzipped).toBe(true);
   });
 
-  it('运行时没有 CompressionStream（老 Safari）→ 退回明文，不抛', async () => {
+  it('运行时没有 CompressionStream（老 Safari）→ 自动走纯 JS gzip 压缩并精确裁出 ArrayBuffer', async () => {
     const original = bigJson();
     const saved = globalThis.CompressionStream;
     // @ts-expect-error 故意抹掉，模拟老 Safari
     delete globalThis.CompressionStream;
     try {
-      expect(await maybeGzipRequestBody(original)).toEqual({ body: original, gzipped: false });
+      const { body, gzipped } = await maybeGzipRequestBody(original);
+      expect(gzipped).toBe(true);
+      expect(body).toBeInstanceOf(ArrayBuffer);
+      expect(await gunzipBuffer(body as ArrayBuffer)).toBe(original);
     } finally {
       globalThis.CompressionStream = saved;
     }
   });
 
-  it('压缩本身抛错 → 退回明文，不连累这一轮发送', async () => {
+  it('原生 CompressionStream 抛错 → 自动切换纯 JS gzip，不连累这一轮发送', async () => {
     const original = bigJson();
     const saved = globalThis.CompressionStream;
+    let calls = 0;
+    // @ts-expect-error 换成一个必炸的替身
+    globalThis.CompressionStream = function Broken() {
+      calls += 1;
+      throw new Error('boom');
+    };
+    try {
+      const first = await maybeGzipRequestBody(original);
+      expect(first.gzipped).toBe(true);
+      expect(await gunzipBuffer(first.body as ArrayBuffer)).toBe(original);
+      expect(calls).toBe(1);
+
+      const second = await maybeGzipRequestBody(original);
+      expect(second.gzipped).toBe(true);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.CompressionStream = saved;
+    }
+  });
+
+  it('原生 CompressionStream 静默产出半截 gzip（iOS WebKit 未刷完尾部）→ 拦截坏包并切换纯 JS 产出完整压缩包', async () => {
+    const original = bigJson();
+    const saved = globalThis.CompressionStream;
+    globalThis.CompressionStream = class TruncatedGzipStream {
+      readable: ReadableStream<Uint8Array>;
+      writable: WritableStream<Uint8Array>;
+      constructor() {
+        // 只吐出合法 gzip 头 + 几字节残片，不抛异常，模拟 WebKit 解压侧会报 incomplete data 的半成品。
+        const ts = new TransformStream<Uint8Array, Uint8Array>({
+          transform(_chunk, controller) {
+            controller.enqueue(new Uint8Array([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xab, 0xcd]));
+          },
+        });
+        this.readable = ts.readable;
+        this.writable = ts.writable;
+      }
+    } as unknown as typeof CompressionStream;
+    try {
+      const packedState = await packStateValue(original);
+      expect(packedState.startsWith('gz1:')).toBe(true);
+      expect(await unpackStateValue(packedState)).toBe(original);
+
+      const { body, gzipped } = await maybeGzipRequestBody(original);
+      expect(gzipped).toBe(true);
+      expect(await gunzipBuffer(body as ArrayBuffer)).toBe(original);
+    } finally {
+      globalThis.CompressionStream = saved;
+    }
+  });
+
+  it('原生压缩异常且纯 JS 分包也无法加载（如首次断网）→ 退回明文，绝不阻断发送', async () => {
+    const original = bigJson();
+    const saved = globalThis.CompressionStream;
+    const prevFallback = registerGzipFallbackCompressor(() => null);
     // @ts-expect-error 换成一个必炸的替身
     globalThis.CompressionStream = function Broken() { throw new Error('boom'); };
     try {
       expect(await maybeGzipRequestBody(original)).toEqual({ body: original, gzipped: false });
+      expect(await packStateValue(original)).toBe(original);
     } finally {
       globalThis.CompressionStream = saved;
+      registerGzipFallbackCompressor(prevFallback);
     }
   });
 

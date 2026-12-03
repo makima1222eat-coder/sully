@@ -22,6 +22,9 @@ import {
     normalizeXhsLiteDetail,
 } from './xhsMcpClient';
 import { DB } from './db';
+import { safeResponseJson, extractContent, formatApiErrorPayload } from './safeApi';
+import { formatUnknownError } from './errorSelfCheck';
+import { injectMemoryPalace } from './memoryPalace/pipeline';
 import {
     collectOwnedPostsFromActivities,
     extractPublishedNoteId,
@@ -80,7 +83,7 @@ const callLlm = async (
         },
         body: JSON.stringify({
             model: apiConfig.model,
-            messages: (await ContextBuilder.buildCharacterRequest(systemPrompt, [
+            messages: (await ContextBuilder.buildCharacterRequest({ ...systemPrompt, scene: 'apps.freeRoam' }, [
                 { role: 'user', content: userMessage },
             ])),
             temperature: 0.85,
@@ -90,9 +93,11 @@ const callLlm = async (
         __sullyMeta: { appId: 'xhs_free_roam', appName: '自由活动', charId: systemPrompt.char.id, charName: systemPrompt.char.name, purpose: '自由活动生成' },
     } as RequestInit);
 
-    if (!resp.ok) throw new Error(`LLM API ${resp.status}: ${await resp.text().catch(() => '')}`);
-    const data = await resp.json();
-    return data.choices?.[0]?.message?.content || '';
+    const data = await safeResponseJson(resp);
+    if (!resp.ok) {
+        throw new Error(`LLM API ${resp.status}: ${formatApiErrorPayload(data, resp.status)}`);
+    }
+    return extractContent(data) || '';
 };
 
 const parseJson = <T>(text: string): T | null => {
@@ -490,7 +495,11 @@ export const XhsFreeRoamEngine = {
             callbacks.onStatus(`${char.name}正在思考...`);
             const pastActivities = await DB.getXhsActivities(char.id, 10);
             const chatSummary = await getRecentChatContext(char);
-            const systemPrompt = (await buildFreeRoamSystemPrompt(char, user, chatSummary, pastActivities));
+            // 召回结果只挂在本次请求的副本上：角色对象上不存召回，也不能读别处留下的旧值。
+            // 一次自由活动的几轮请求共用这一份召回。
+            const recallChar = { ...char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+            await injectMemoryPalace(recallChar, undefined, undefined, user.name);
+            const systemPrompt = (await buildFreeRoamSystemPrompt(recallChar, user, chatSummary, pastActivities));
 
             // 4. Character decides
             callbacks.onStatus(`${char.name}在决定做什么...`);
@@ -847,7 +856,7 @@ export const XhsFreeRoamEngine = {
 
         } catch (e: any) {
             session.endedAt = Date.now();
-            callbacks.onError(e.message);
+            callbacks.onError(formatUnknownError(e, '自由活动执行失败'));
             return session;
         }
     },

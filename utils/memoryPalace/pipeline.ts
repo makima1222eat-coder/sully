@@ -14,7 +14,7 @@ import { loadCharacterContextMessages } from '../chatContextRange';
  * - 热区：按角色档位保留最近一段消息在聊天上下文
  * - 缓冲区：热区之前、高水位之后的消息
  * - 缓冲区达到角色档位阈值时触发：LLM 提取记忆 → Embedding → 更新高水位
- * - 保留缓冲区尾部 15% 作为下次提取的上下文衔接
+ * - 按已保存的消息 ID 接续处理整个缓冲区
  *
  * LLM 调用策略：
  * - 记忆提取 → 用 LightLLMConfig（来自 memoryPalaceConfig.lightLLM 全局副 API，
@@ -23,8 +23,10 @@ import { loadCharacterContextMessages } from '../chatContextRange';
  *   帮主模型理解当下话语的承接方式，不额外调用 LLM，也不改变旧召回排序
  */
 
-import type { CharacterAccommodationPolicy, MemoryPalaceWaterlineConfig, Message } from '../../types';
+import type { APIConfig, CharacterAccommodationPolicy, DialogueApiConfig, MemoryPalaceWaterlineConfig, Message } from '../../types';
 import type { EmbeddingConfig, EventBox, MemoryNode, PersonalityStyle, RemoteVectorConfig, ScoredMemory } from './types';
+import { readStoredMainApi, resolveAuxiliaryApi } from '../apiSlots';
+import type { LlmApiType } from '../llmEndpoint';
 import {
     countOneShotPendingMessages,
     countUnprocessedBufferMessages,
@@ -76,7 +78,7 @@ import { vectorizeAndStore, checkModelConsistency, rebuildAllVectors } from './v
 import { buildLinks, strengthenCoActivated } from './links';
 import { hybridSearch } from './hybridSearch';
 import { getEmbeddings } from './embedding';
-import { isRemoteSearchBroken } from './vectorSearch';
+import { canSearchRemote } from './vectorSearch';
 import { spreadActivation } from './activation';
 import { applyPriming, checkRumination } from './priming';
 import { expandAndFormat } from './formatter';
@@ -123,7 +125,7 @@ import {
 import {
     getLocalMemoryPalaceHighWaterMark,
     getReliableMemoryPalaceHighWaterMark,
-    setReliableMemoryPalaceHighWaterMark,
+    advanceProcessedWaterline,
 } from './highWaterMark';
 
 // ─── 轻量 LLM 配置类型 ───────────────────────────────
@@ -140,6 +142,31 @@ export interface LightLLMConfig {
     baseUrl: string;
     apiKey: string;
     model: string;
+    apiType?: LlmApiType;
+    presetId?: string;
+    presetFp?: string;
+}
+
+/**
+ * 解析记忆宫殿后台任务实际使用的 LLM 配置：
+ * - 当 lightLLM 已单独配置或绑定预设时，整套采用其生效值（绑定预设时实时取预设最新值）；
+ * - 当 lightLLM 留空未配置时，整套回退至解析后的全局主对话 API。
+ */
+export function resolveMemoryPalaceLlm(
+    lightLLM: Partial<DialogueApiConfig> | null | undefined,
+    globalApi?: Partial<APIConfig> | null,
+): APIConfig {
+    const fallbackMain = (globalApi ?? readStoredMainApi() ?? { baseUrl: '', apiKey: '', model: '' }) as APIConfig;
+    return resolveAuxiliaryApi(lightLLM, fallbackMain);
+}
+
+/**
+ * 运行时判断记忆宫殿 LLM 是否具备最小可运行字段（地址与模型均非空，兼容免密本地模型与测试桩）。
+ */
+export function hasRunnableMemoryPalaceLlm(
+    cfg: Partial<Pick<DialogueApiConfig, 'baseUrl' | 'model'>> | null | undefined,
+): cfg is LightLLMConfig {
+    return Boolean(cfg?.baseUrl?.trim() && cfg?.model?.trim());
 }
 
 // ─── 日期区间记忆加载 ────────────────────────────────
@@ -288,8 +315,7 @@ export function mergePalaceFragmentsIntoMemories(
         if (existingIdx !== undefined) {
             // merge：把新 bullets 直接追加到 summary。
             // 不做字符串去重——LLM 偶尔写出相同短句的合法情况会被误杀，
-            // high-water-mark 已保证消息不会被重复处理；尾部 15% 回滚那几条
-            // 即使被重提，多一条 bullet 比丢数据强。
+            // 自动整理按已处理消息 ID 接续。
             const old = result[existingIdx];
             const existingBullets = old.summary.split('\n').map(s => s.trim()).filter(Boolean);
             const newBullets = frag.summary.split('\n').map(s => s.trim()).filter(Boolean);
@@ -375,6 +401,7 @@ function splitLastTurnQueries(messages: Message[]): {
  * @param queryOverride App 自定义上下文（场景、题目等），会与最近一轮对话拼接后一起检索
  */
 export interface RecallRetrievalOptions {
+    onRecallReceipt?: (ids: string[]) => void;
     explicitEntityAnalysis?: ExplicitEntityAnalysis;
     /** 预留 Resolver 补救 query：只增加检索支路，不替换原始 user spikes。 */
     recallPlan?: RecallPlan;
@@ -645,9 +672,7 @@ export async function retrieveMemories(
                 ...(contextQueryTrimmed ? [contextQuery] : []),
                 ...(doRerank ? [joinedUserQuery] : []),
             ];
-            const useRemoteVector = !!(
-                remoteVectorConfig?.enabled && remoteVectorConfig.initialized && !isRemoteSearchBroken()
-            );
+            const useRemoteVector = await canSearchRemote(remoteVectorConfig, charId);
             const [queryVectors, allNodes, allVectors, allEventBoxes] = await Promise.all([
                 tRetrieve(`getEmbeddings(${queriesToEmbed.length})`, 'NET', getEmbeddings(queriesToEmbed, embeddingConfig)),
                 tRetrieve('MemoryNodeDB.getByCharId', 'IDB', MemoryNodeDB.getByCharId(charId)),
@@ -815,9 +840,7 @@ export async function retrieveMemories(
             console.log(`🏰 [Retrieve] 多路检索汇总：${effectiveSpikes.length} 个原始 spike + ${routerSpikes.length} 个 Resolver 补救 query + ${contextResults.length > 0 ? 'context' : '无 context'} → 合并 top ${results.length}`);
         } else {
             // 冷启动兜底：仅用 fallback 单 query
-            const useRemoteVector = !!(
-                remoteVectorConfig?.enabled && remoteVectorConfig.initialized && !isRemoteSearchBroken()
-            );
+            const useRemoteVector = await canSearchRemote(remoteVectorConfig, charId);
             // 先 fire fallback 主搜 + rerank pipeline，两个独立管线并行
             const fallbackSearchPromise = hybridSearch(fallbackQuery, charId, embeddingConfig, FINAL_TOP_K, remoteVectorConfig);
             if (doRerank) {
@@ -1114,7 +1137,7 @@ export async function retrieveMemories(
         const anticipations = await tRetrieve('AnticipationDB.getByCharId', 'IDB', AnticipationDB.getByCharId(charId));
 
         // 10. 格式化
-        const formatted = await tRetrieve('expandAndFormat', 'IDB', expandAndFormat(results, charId, anticipations, userName, formatterCap, { omitDates: recallOptions?.omitDates }));
+        const formatted = await tRetrieve('expandAndFormat', 'IDB', expandAndFormat(results, charId, anticipations, userName, formatterCap, { omitDates: recallOptions?.omitDates, onRecallReceipt: recallOptions?.onRecallReceipt }));
 
         // ── 汇总打印 ──
         const perfTotal = Math.round(performance.now() - perfRetrieveT0);
@@ -1182,7 +1205,7 @@ export async function injectMemoryPalace(
     recentMessages?: Message[],
     queryHint?: string,
     userName?: string,
-    traceContext?: { entryPoint?: RecallEntryPoint; formatterMaxOutputItems?: number; omitDates?: boolean },
+    traceContext?: { onRecallReceipt?: (ids: string[]) => void; entryPoint?: RecallEntryPoint; formatterMaxOutputItems?: number; omitDates?: boolean },
 ): Promise<RecallTrace> {
     const hadPreviousMemory = Boolean(char.memoryPalaceInjection);
     const hadPreviousRoomPlates = Boolean(char.roomPlatesInjection);
@@ -1214,7 +1237,17 @@ export async function injectMemoryPalace(
     }
 
     let explicitEntityAnalysis: ExplicitEntityAnalysis | undefined;
-    const interactiveRecall = isChatConversationEntry(trace.entryPoint) || trace.entryPoint === 'collaboration';
+    const proactiveRecall = trace.entryPoint === 'proactive_chat';
+    const interactiveRecall = isChatConversationEntry(trace.entryPoint) || trace.entryPoint === 'collaboration' || proactiveRecall;
+    // 主动消息通常在角色已经回复后打包。只为分析回看最后一轮真实用户发言；
+    // 检索和最终历史仍使用完整可见范围，不丢掉角色回复，也不回读水位线外原文。
+    let analysisMessages = recentMessages || [];
+    if (proactiveRecall) {
+        let end = analysisMessages.length - 1;
+        while (end >= 0 && (analysisMessages[end].role !== 'user'
+            || analysisMessages[end].metadata?.proactiveHint)) end -= 1;
+        analysisMessages = analysisMessages.slice(0, end + 1);
+    }
     if (!trace.featureFlagsSnapshot.recallRouter) {
         trace.explicitEntityRecall = { status: 'disabled' };
         trace.eventBoxMetadataRecall = { status: 'disabled' };
@@ -1226,7 +1259,7 @@ export async function injectMemoryPalace(
     } else {
         trace.eventBoxMetadataRecall = { status: 'no_query' };
         const explicitStartedAt = performance.now();
-        explicitEntityAnalysis = analyzeExplicitEntitySignals(recentMessages || [], char.name, userName);
+        explicitEntityAnalysis = analyzeExplicitEntitySignals(analysisMessages, char.name, userName);
         trace.stages.push({
             name: 'explicit_signal',
             durationMs: Math.round(performance.now() - explicitStartedAt),
@@ -1245,7 +1278,7 @@ export async function injectMemoryPalace(
 
         const analyzerStartedAt = performance.now();
         const analysis = analyzeLocalContext(
-            recentMessages || [],
+            analysisMessages,
             char.name,
             userName,
             explicitEntityAnalysis.hasSignals,
@@ -1278,7 +1311,7 @@ export async function injectMemoryPalace(
     } else {
         const interactionStartedAt = performance.now();
         const interaction = analyzeUserInteraction(
-            recentMessages || [],
+            analysisMessages,
             char.interactionAccommodation,
             char.name,
             userName,
@@ -1311,14 +1344,14 @@ export async function injectMemoryPalace(
         let depth: ReturnType<typeof analyzeDeepEngagement> | ReturnType<typeof analyzeConversationEngagement>;
         try {
             depth = legacyRequested
-                ? analyzeDeepEngagement(recentMessages || [], char.name, userName)
-                : analyzeConversationEngagement(char.id, recentMessages || [], char.name, userName);
+                ? analyzeDeepEngagement(analysisMessages, char.name, userName)
+                : analyzeConversationEngagement(char.id, analysisMessages, char.name, userName, { persist: !proactiveRecall });
         } catch (error) {
             // M3 是质量增强层。v2 状态损坏或边界输入出错时，当轮回退旧分析，不能阻断聊天。
             console.warn('[ConversationEngagement] v2 failed, falling back to legacy depth:', error);
-            clearConversationEngagementState(char.id);
+            if (!proactiveRecall) clearConversationEngagementState(char.id);
             engine = 'legacy_depth';
-            depth = analyzeDeepEngagement(recentMessages || [], char.name, userName);
+            depth = analyzeDeepEngagement(analysisMessages, char.name, userName);
         }
         trace.deepEngagement = {
             status: depth.analyzable ? 'observed' : 'no_signal',
@@ -1408,7 +1441,7 @@ export async function injectMemoryPalace(
             getRemoteVectorConfig(),
             char.name,
             telemetry => { retrievalTelemetry = telemetry; },
-            { explicitEntityAnalysis, formatterMaxOutputItems: traceContext?.formatterMaxOutputItems, omitDates: traceContext?.omitDates },
+            { explicitEntityAnalysis, onRecallReceipt: traceContext?.onRecallReceipt, formatterMaxOutputItems: traceContext?.formatterMaxOutputItems, omitDates: traceContext?.omitDates },
         );
         if (context || !legacyCompatibilityMode) {
             char.memoryPalaceInjection = context || '';
@@ -1514,7 +1547,7 @@ export async function ingestDiaryToPalace(
     userName: string,
 ): Promise<DiaryIngestResult> {
     if (!char.memoryPalaceEnabled) return { status: 'palace_disabled' };
-    if (!lightLLMConfig?.baseUrl || !lightLLMConfig?.apiKey) {
+    if (!hasRunnableMemoryPalaceLlm(lightLLMConfig)) {
         console.warn(`🏰 [DiaryIngest] 跳过：lightLLM 未配置`);
         return { status: 'lightllm_missing' };
     }
@@ -1613,8 +1646,6 @@ export function getMemoryPalaceHighWaterMark(charId: string): number {
 
 // ─── 缓冲区配置 ─────────────────────────────────────
 
-/** 处理比例：取缓冲区前 85%，保留尾部 15% 作为下次总结的上下文 */
-const PROCESS_RATIO = 0.85;
 
 /**
  * 水位节奏的唯一读取入口。配置跟随 CharacterProfile 存在 IndexedDB；调用方无需
@@ -1681,13 +1712,20 @@ export async function getMemoryPalaceOneShotPendingCount(
 /** 并发锁：防止多次 AI 回复同时触发 processNewMessages 产生竞态 */
 const processingLocks = new Set<string>();
 
+/** A turn replacement and an archive must not operate on different versions of the same reply. */
+export function lockMemoryForTurnRevision(charId: string): (() => void) | null {
+    if (processingLocks.has(charId)) return null;
+    processingLocks.add(charId);
+    return () => { processingLocks.delete(charId); };
+}
+
 /**
  * 缓冲区机制处理聊天消息：
  *
  * 1. 热区 = 角色档位指定的最近 N 条消息（留在聊天上下文，不处理）
  * 2. 缓冲区 = 高水位标记之后、热区之前的消息
- * 3. 缓冲区 >= 阈值时：取前 85% → LLM 提取记忆 → Embedding → 更新高水位
- * 4. 保留尾部 15%，避免下次总结时事件没有起因
+ * 3. 缓冲区 >= 阈值时：整批 → LLM 提取记忆 → Embedding → 更新高水位
+ * 4. 下次从已处理的最后一条消息之后继续
  *
  * 相比旧方案（每轮 TopicLoom + 封盒），LLM 调用频率大幅降低：
  * 只在缓冲区满时触发，且只需 1 次 LLM 提取 + Embedding。
@@ -2057,12 +2095,32 @@ async function applyMemorySideEffects(
         }
 }
 
+/**
+ * 日常整理用的语义消息尾段（按 id 升序）：水位线及之后的全部，不足「热区 + 1」条时
+ * 再往前补到够数或读到头。缓冲区只取水位线之后、热区之前的消息，热区起点是倒数第
+ * hotZoneSize 条，两者都落在这一段里，所以结论与读全量相同。
+ */
+async function loadSemanticMessageTail(charId: string, lastProcessedId: number, hotZoneSize: number): Promise<Message[]> {
+    const { messages } = await DB.getMessagesFromId(charId, lastProcessedId);
+    const tail = messages.filter(m => isMessageSemanticallyRelevant(m));
+    const pageSize = hotZoneSize + 1;
+    let beforeId = lastProcessedId;
+    while (tail.length <= hotZoneSize) {
+        const page = await DB.getRecentMessagesByCharId(charId, pageSize, true, beforeId);
+        if (page.length === 0) break;
+        tail.unshift(...page.filter(m => isMessageSemanticallyRelevant(m)));
+        if (page.length < pageSize) break;
+        beforeId = page[0].id;
+    }
+    return tail;
+}
+
 export interface ProcessNewMessagesOptions {
     /** Explicit user step may run while automatic maintenance is paused. */
     manualMaintenanceStep?: boolean;
     /** 一键存入后仍保留为聊天原文的最近消息数；只在 drainBuffer=true 时生效。 */
     retainRecentMessages?: number;
-    /** 处理水位线到目标边界之间的全部内容，不套用日常档位热区与 85% 尾部保留。 */
+    /** 处理水位线到目标边界之间的全部内容，不套用日常档位热区。 */
     drainBuffer?: boolean;
     /** 任一 LLM 提取批次失败时整轮不写向量、不推进水位线。 */
     requireAllBatches?: boolean;
@@ -2095,20 +2153,27 @@ export async function processNewMessages(
         // 1. 加载全部消息（含已处理的），计算热区和缓冲区
         //    过滤：保留任何有语义的消息类型（文字、带转写的语音、卡片、系统事件等），
         //    只排除纯视觉资源和无转写的纯音频，避免 URL / base64 污染 LLM。
-        const allMessages = await DB.getMessagesByCharId(charId, true, options.drainBuffer === true);
+        const drainBuffer = options.drainBuffer === true;
+        // 一键存入的边界按全部原文算，force 一并沿用全量读取；日常路径每次回复后都会来，
+        // 只需要水位线之后的那一段，在下面另读。
+        const readAll = force || drainBuffer;
+        const allMessages = readAll ? await DB.getMessagesByCharId(charId, true, drainBuffer) : [];
         const privateMessages = allMessages
             .filter(message => !message.groupId && message.metadata?.source !== 'date')
             .sort((a, b) => a.id - b.id);
-        const textMessages = privateMessages
-            .filter(m => isMessageSemanticallyRelevant(m))
-            .sort((a, b) => a.id - b.id);
 
-        const totalCount = textMessages.length;
         const lastProcessedId = await getReliableMemoryPalaceHighWaterMark(charId);
-        const drainBuffer = options.drainBuffer === true;
         const waterline = await loadCharacterWaterline(charId, options.waterline);
         const hotZoneSize = waterline.hotZoneSize;
         const bufferThreshold = waterline.bufferThreshold;
+        const textMessages = readAll
+            ? privateMessages
+                .filter(m => isMessageSemanticallyRelevant(m))
+                .sort((a, b) => a.id - b.id)
+            : await loadSemanticMessageTail(charId, lastProcessedId, hotZoneSize);
+
+        // 日常路径下是读到的尾段条数：读到头时等于全部条数，否则至少比热区多 1。
+        const totalCount = textMessages.length;
         const retainedCount = Math.max(0, Math.floor(options.retainRecentMessages || 0));
         const targetHighWaterMark = drainBuffer
             ? getOneShotTargetHighWaterMark(privateMessages, retainedCount)
@@ -2139,7 +2204,7 @@ export async function processNewMessages(
 
             // 边界内只有纯媒体/系统壳时没有内容需要送 LLM，但这些原文本身也无需继续注入。
             if (buffer.length === 0) {
-                await setReliableMemoryPalaceHighWaterMark(charId, targetHighWaterMark);
+                await advanceProcessedWaterline(charId, targetHighWaterMark);
                 onProgress?.('聊天原文边界已同步');
                 return {
                     stored: 0,
@@ -2168,16 +2233,8 @@ export async function processNewMessages(
             return makeSkipResult('threshold');
         }
 
-        // 日常路径保留尾部 15% 衔接；一键存入严格处理到选定边界。
-        const processCount = drainBuffer
-            ? buffer.length
-            : Math.ceil(buffer.length * PROCESS_RATIO);
-        const toProcess = buffer.slice(0, processCount);
-        const keptTail = buffer.length - processCount;
-
-        if (toProcess.length === 0) return makeSkipResult('threshold');
-
-        console.log(`🏰 [Pipeline] 开始处理缓冲区：${toProcess.length} 条消息（保留尾部 ${keptTail} 条）`);
+        const toProcess = buffer;
+        console.log(`🏰 [Pipeline] 开始处理缓冲区：${toProcess.length} 条消息`);
         console.log(`🏰 [Pipeline]   消息ID范围: ${toProcess[0].id} ~ ${toProcess[toProcess.length - 1].id}`);
         console.log(`🏰 [Pipeline]   总消息: ${totalCount}, 热区: ${hotZoneSizeForLog}, 缓冲区: ${buffer.length}, hwm: ${lastProcessedId}`);
         // 全局广播：聊天/见面/通话共用同一条消息流与水位线，触发整理的可能是
@@ -2205,7 +2262,7 @@ export async function processNewMessages(
             const allBatchesSucceeded = core.batches.length > 0 && core.batches.every(batch => batch.ok);
             if (drainBuffer && options.requireAllBatches && allBatchesSucceeded) {
                 // LLM 成功读完但判断没有值得长期保存的记忆，仍可视为完成了本次记忆处理。
-                await setReliableMemoryPalaceHighWaterMark(charId, targetHighWaterMark);
+                await advanceProcessedWaterline(charId, targetHighWaterMark);
                 onProgress?.('记忆整理完成，本段没有新增长期记忆');
                 return {
                     stored: 0,
@@ -2232,7 +2289,7 @@ export async function processNewMessages(
         const storedNodes = (await Promise.all(core.memories.map(memory => MemoryNodeDB.getById(memory.id))))
             .filter((node): node is import('./types').MemoryNode => !!node);
         const autoArchive = buildAutoArchiveFragments(storedNodes, newHighWaterMark, true);
-        await setReliableMemoryPalaceHighWaterMark(charId, newHighWaterMark);
+        await advanceProcessedWaterline(charId, newHighWaterMark);
         console.log(`✅ [Pipeline] 缓冲区处理完成：${core.stored} 条记忆, hwm ${lastProcessedId} → ${newHighWaterMark}`);
         onProgress?.(`记忆整理完成！新增 ${core.stored} 条记忆`);
 
@@ -2258,7 +2315,7 @@ export async function processNewMessages(
         return pipelineResult;
 
     } catch (err: any) {
-        console.error(`❌ [Pipeline] processNewMessages 失败 (charId=${charId}):`, err.message, err.stack?.split('\n')[1] || '');
+        console.error(`❌ [Pipeline] processNewMessages 失败 (charId=${charId}):`, err);
         return null;
     } finally {
         processingLocks.delete(charId);
@@ -2496,8 +2553,8 @@ export async function processMessageRange(
             batches: core.batches,
         };
     } catch (err: any) {
-        console.error(`❌ [Pipeline] processMessageRange 失败 (charId=${charId}):`, err.message, err.stack?.split('\n')[1] || '');
-        return { stored: 0, skipped: 0, processedMessages: 0, memories: [], batches: [], error: err.message || '未知错误' };
+        console.error(`❌ [Pipeline] processMessageRange 失败 (charId=${charId}):`, err);
+        return { stored: 0, skipped: 0, processedMessages: 0, memories: [], batches: [], error: err?.message || String(err || '未知错误') };
     } finally {
         processingLocks.delete(charId);
     }

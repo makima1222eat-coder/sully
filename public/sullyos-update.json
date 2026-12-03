@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "versionCode": 30515,
-  "versionName": "3.5.15",
-  "apkUrl": "https://github.com/qegj567-cloud/SullyOS/releases/download/android-v3.5.15/SullyOS-Android-v3.5.15.apk",
-  "sha256": "71bd2f5fe6230fb0280acd129b822b9b9cf4c0a794cd406bc2508e878a2f34f7",
-  "sizeBytes": 99612432,
-  "publishedAt": "2026-11-07T14:24:15Z",
+  "versionCode": 30533,
+  "versionName": "3.5.33",
+  "apkUrl": "https://github.com/qegj567-cloud/SullyOS/releases/download/android-v3.5.33/SullyOS-Android-v3.5.33.apk",
+  "sha256": "7941fc21d347382ec32cb1019a2ccab507fe7a7b92a62ad6098afac85b13de99",
+  "sizeBytes": 114142247,
+  "publishedAt": "2026-12-02T15:50:19Z",
   "releaseNotes": [
-    "同步 master 8fdf6935，包含离开后消息和跨网址／App 迁入独立用户",
-    "同步缺失素材备份提示与清单、存储优化锁等修复；云端新能力需按提示更新自有 Worker",
-    "保留水母／经典图标切换、ntfy、PDF、相机、前台定位、Umami 和应用内更新",
-    "沿用固定正式签名，可覆盖升级保留数据"
+    "正式版改进大型备份导出与恢复，修复旧媒体补图影响记忆进度和 SAR 存档的问题。",
+    "修复角色请求仍会使用已关闭的世界书，以及记忆归档从上次位置继续处理时遗漏消息的问题。",
+    "金丝雀新增 35 种桌面组件，支持在整理模式中翻页，更新时光契约与生活记录。",
+    "安卓恢复沉浸式系统栏。金丝雀的同行可按需在本机将 WebM 转成无声 MP4，再交给 MiniMax。"
   ]
 }

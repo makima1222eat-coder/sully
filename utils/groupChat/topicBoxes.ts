@@ -1,10 +1,10 @@
 import type { CharacterProfile, GroupProfile, GroupTopicBox, Message } from '../../types';
 import { isMessageSemanticallyRelevant } from '../messageFormat';
 import { messageLogText } from './format';
+import { getLocalDateKey } from '../localDate';
 
 export const GROUP_TOPIC_HOT_ZONE = 200;
 export const GROUP_TOPIC_BUFFER_THRESHOLD = 100;
-export const GROUP_TOPIC_PROCESS_RATIO = 0.85;
 export const GROUP_TOPIC_MAX_BATCH = 200;
 
 export type GroupTopicBatch = {
@@ -27,12 +27,8 @@ export function planGroupTopicBatch(
     const pending = semantic.filter(m => m.id > archivedThroughMessageId && m.id < hotZoneStartId);
     const threshold = force ? 1 : GROUP_TOPIC_BUFFER_THRESHOLD;
     if (pending.length < threshold) return null;
-    const processCount = Math.min(
-        force ? pending.length : Math.ceil(pending.length * GROUP_TOPIC_PROCESS_RATIO),
-        GROUP_TOPIC_MAX_BATCH,
-    );
     return {
-        messages: pending.slice(0, processCount),
+        messages: pending.slice(0, GROUP_TOPIC_MAX_BATCH),
         pendingCount: pending.length,
         hotZoneCount: Math.min(GROUP_TOPIC_HOT_ZONE, semantic.length),
     };
@@ -61,7 +57,7 @@ export function buildGroupTopicPrompt(
         return `### ${c.name}（${c.id}）\n角色简介：${c.description || '无'}\n核心设定：${c.systemPrompt || '无'}\n世界观：${c.worldview || '无'}\n写作人格：${c.writerPersona || '无'}\n核心记忆：${c.refinedMemories ? JSON.stringify(c.refinedMemories) : '无'}`;
     }).join('\n\n');
     const logs = batch.map(m => {
-        const time = new Date(m.timestamp).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        const time = new Date(m.timestamp).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
         const prefix = group.timeAwarenessEnabled !== false ? `[${time}] ` : '';
         return `${prefix}${nameOf(m)}: ${messageLogText(m)}`;
     }).join('\n');
@@ -88,8 +84,19 @@ ${logs.slice(0, 30000)}`;
 export function buildGroupTopicContext(group: GroupProfile): string {
     const boxes = group.topicBoxes || [];
     if (boxes.length === 0) return '';
-    const body = boxes.slice(-20).map(box => `- 【${box.title}】${box.summary}`).join('\n');
+    const body = boxes.slice(-20).map(box => `- 【${box.title}】${groupTopicSummaryText(box)}`).join('\n');
     return `\n### 【${group.name} · 公共话题盒】\n以下是本群已归档的共同经历，所有成员都知道；需要时自然承接，不要逐条复述。\n${body}\n`;
+}
+
+export function groupTopicDateRange(timestamps: number[]): string | undefined {
+    if (!timestamps.length || timestamps.some(t => !Number.isFinite(new Date(t).getTime()) || !Number.isFinite(t))) return;
+    const first = getLocalDateKey(new Date(Math.min(...timestamps)));
+    const last = getLocalDateKey(new Date(Math.max(...timestamps)));
+    return first === last ? first : `${first} 至 ${last}`;
+}
+
+export function groupTopicSummaryText(box: Pick<GroupTopicBox, 'sourceDateRange' | 'summary'>): string {
+    return box.sourceDateRange ? `聊天日期：${box.sourceDateRange}\n${box.summary}` : box.summary;
 }
 
 export function makeGroupTopicBox(group: GroupProfile, batch: Message[], title: string, summary: string): GroupTopicBox {
@@ -101,6 +108,7 @@ export function makeGroupTopicBox(group: GroupProfile, batch: Message[], title: 
         summary: summary.trim(),
         sourceStartMessageId: batch[0].id,
         sourceEndMessageId: batch[batch.length - 1].id,
+        sourceDateRange: groupTopicDateRange(batch.map(m => m.timestamp)),
         messageCount: batch.length,
         participants: Array.from(new Set(batch.map(m => m.charId).filter(Boolean))),
         deliveredMemberIds: [...group.members],

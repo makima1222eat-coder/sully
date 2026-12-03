@@ -19,6 +19,8 @@ import {
     type FeishuDiaryPreview,
 } from './realtimeFetchCore';
 import { formatFeishuWriteFailure } from './feishuDiagnostics';
+import { formatUnknownError } from './errorSelfCheck';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
 import {
     fetchWeatherWithFallback,
     normalizeFreeWeatherSource,
@@ -109,7 +111,8 @@ export interface RealtimeConfig {
 export const defaultRealtimeConfig: RealtimeConfig = {
     weatherEnabled: false,
     weatherApiKey: '',
-    weatherFreeSource: 'open-meteo',
+    weatherFreeSource: 'wttr',
+    weatherFreeSourceMigration: 1,
     weatherCity: 'Beijing',
     newsEnabled: false,
     newsApiKey: '',
@@ -347,6 +350,7 @@ export const RealtimeContextManager = {
             console.log(`%c[hot_news] 本次新闻源 = Hacker News 兜底（${news.length} 条，英文）`, 'color:#dc2626;font-weight:bold');
             newsCache = { key: cacheKey, data: news, timestamp: now };
         }
+        if (!news.length) console.error('[hot_news] 所有新闻源均未返回内容');
         return news;
     },
 
@@ -355,7 +359,7 @@ export const RealtimeContextManager = {
      */
     fetchBackupNews: async (): Promise<NewsItem[]> => {
         try {
-            const response = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json');
+            const response = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json', { __sullyHandlesFailure: true } as RequestInit);
             if (!response.ok) return [];
 
             const ids = await safeResponseJson(response);
@@ -363,7 +367,7 @@ export const RealtimeContextManager = {
 
             const stories = await Promise.all(
                 topIds.map(async (id: number) => {
-                    const storyRes = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`);
+                    const storyRes = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, { __sullyHandlesFailure: true } as RequestInit);
                     return safeResponseJson(storyRes);
                 })
             );
@@ -542,12 +546,10 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                try {
-                    const errJson = JSON.parse(text);
-                    return { success: false, message: `连接失败: ${errJson.error || errJson.message || response.status}` };
-                } catch {
-                    return { success: false, message: `连接失败: ${response.status}` };
-                }
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                return { success: false, message: `连接失败: ${detail || `HTTP ${response.status}`}` };
             }
 
             try {
@@ -612,12 +614,10 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                try {
-                    const errJson = JSON.parse(text);
-                    return { success: false, message: `写入失败: ${errJson.error || errJson.message || response.status}` };
-                } catch {
-                    return { success: false, message: `写入失败: ${response.status}` };
-                }
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                return { success: false, message: `写入失败: ${detail || `HTTP ${response.status}`}` };
             }
 
             try {
@@ -632,7 +632,7 @@ export const NotionManager = {
                 return { success: false, message: '返回格式错误' };
             }
         } catch (e: any) {
-            return { success: false, message: `网络错误: ${e.message}` };
+            return { success: false, message: `网络错误: ${formatUnknownError(e, '请求异常')}` };
         }
     },
 
@@ -668,8 +668,11 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                console.error('Query diaries failed:', response.status, text);
-                return { success: false, entries: [], message: `查询失败: ${response.status}` };
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                console.error('[Notion] Query diaries failed:', response.status, detail);
+                return { success: false, entries: [], message: `查询失败: ${detail || response.status}` };
             }
 
             const data = JSON.parse(text);
@@ -747,8 +750,11 @@ export const NotionManager = {
             const text = await response.text();
 
             if (!response.ok) {
-                console.error('Query user notes failed:', response.status, text);
-                return { success: false, entries: [], message: `查询失败: ${response.status}` };
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                console.error('[Notion] Query user notes failed:', response.status, detail);
+                return { success: false, entries: [], message: `查询失败: ${detail || response.status}` };
             }
 
             const data = JSON.parse(text);
@@ -1400,12 +1406,10 @@ export const FeishuManager = {
 
             const text = await response.text();
             if (!response.ok) {
-                try {
-                    const errJson = JSON.parse(text);
-                    return { success: false, message: `连接失败: ${errJson.msg || errJson.error || response.status}` };
-                } catch {
-                    return { success: false, message: `连接失败: ${response.status}` };
-                }
+                const detail = /^\s*<(?:!doctype|html|head|body)\b/i.test(text)
+                    ? summarizeHtmlErrorBody(text).headline
+                    : (() => { try { return formatUnknownError(JSON.parse(text), ''); } catch { return text.trim().slice(0, 120); } })();
+                return { success: false, message: `连接失败: ${detail || response.status}` };
             }
 
             const data = JSON.parse(text);
