@@ -5,7 +5,6 @@ import React from 'react';
 import { OSProvider } from './context/OSContext';
 import { MusicProvider } from './context/MusicContext';
 import PhoneShell from './components/PhoneShell';
-import BuildBadge from './components/BuildBadge';
 import CanaryDot from './components/CanaryDot';
 import DevDebugPanel from './components/DevDebugPanel';
 import Amsg2DebugPanel from './components/Amsg2DebugPanel';
@@ -59,7 +58,6 @@ const App: React.FC = () => {
           </OSProvider>
         </div>
       </div>
-      <BuildBadge />
       <CanaryDot />
       <VRBroadcast />
       <WorldBroadcast />
