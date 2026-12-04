@@ -21,7 +21,7 @@
     - `custom?: DateObserveCustomField[]`：**追加的自定义维度**（最多 6 个），`{ id, label, hint?, enabled? }`。
       与默认维度不同，自定义维度的 `label` **同时是线格式字段名和 HUD 标签**——解析时按 label 精确匹配回该维度，
       所以 `extractObservation` 必须收到 `custom` 才能解析（DateSession 传 `char.dateObserve?.custom`）。空 label 或禁用的不注入/不解析。
-- `DateState.observation?: DateObservation`：当前批次的观测，存进 savedDateState，恢复会话时回填 HUD。
+- `DateState.observation?: DateObservation`：旧版恢复快照的兼容字段。当前见面不再保存／恢复播放快照；观测随消息正文持久化，进入与回看时从正文解析。
 
 ## 样式与自定义（`datePrompts.ts` + `ObserveHUD.tsx` + `ObserveSettings.tsx`）
 
@@ -32,8 +32,11 @@
   新增样式 = 往 `THEMES` 加一项 + `OBSERVE_STYLES`（设置面板选择器用，含名称/简介/预览色块）加一项。
 - **设置入口**：`ObserveSettings.tsx`（嵌在 DateSettings）——总开关、样式选择（带实时预览）、
   每个维度的启用开关 + 显示标签 + 生成提示、「一键重置」（清空 `style` + `fields` 回默认，保留 `enabled`）。
+  与行动选择、离开提醒共用一张设置卡片，标题展开详情、右侧开关独立启停；总开关与维度开关复用 `DateSettingSwitch`，仅统一显示与交互，不改变提示词、观测解析或存储字段。
 
 ## 数据流
+
+开场调用 `buildObserveBlock(char, true)` 与开场专用译文示例，观测后只要求第三人称散文，不混入 VN 标签要求。独立感知页也调用 `extractObservation`，显示观测卡并剥离朗读译文；进入会话仍保存完整原文，历史回看不会丢失观测或译文。正式互动保持逐行 VN 协议。
 
 ```
 开关 ON

@@ -16,7 +16,12 @@
  */
 
 import { PLATE_CONSOLIDATE_RESULT_KIND } from './amsgPlateJob';
+import { listUserSpaces } from './userSpaces';
 import { SCHEDULE_CHANGE_RESULT_KIND } from './amsgScheduleResult';
+import { FIRE_SKIP_RESULT_KIND } from './amsgFireSkipResult';
+import { INSTANT_API_CALLS_RESULT_KIND } from './amsgApiCallRecords';
+import { AMSG_RESCUE_RESULT_KIND } from './amsgRescueState';
+import { CLOUD_GEN_RESULT_KIND } from './amsgCloudGenJob';
 
 const HEADER = '[amsg2:result]';
 
@@ -42,7 +47,7 @@ let dispatchChain: Promise<unknown> = Promise.resolve();
  *
  * 队是全局一条、所有 resultKind 共用的，所以「卡住」的代价不是这一条晚落地，而是**后面
  * 每一条都永远排不上**。而 handler 干的是 IndexedDB 的活儿：连接被别的标签页 block 住
- * （instant push 那次超时的连接风暴就是这么来的）、事务卡在那儿不 settle，都是真实发生
+ * （IndexedDB 连接风暴时就出过这种事）、事务卡在那儿不 settle，都是真实发生
  * 过的形态，promise 一辈子不 resolve。超时之后按「这条没处理成」算——账不销，下次上线
  * 还会拉回来重试；卡住那次的活儿还在后台跑，但至少不再挡着别人。
  *
@@ -98,6 +103,11 @@ const guardDispatch = async (payload: unknown, context?: AmsgResultContext): Pro
 };
 
 const dispatchOne = async (payload: unknown, context?: AmsgResultContext): Promise<boolean> => {
+  const charId = (payload as any)?.charId ?? (payload as any)?.metadata?.charId;
+  if (typeof charId === 'string' && listUserSpaces().length > 1) {
+    const { DB } = await import('./db');
+    if (!await DB.getCharacter(charId)) return false;
+  }
   const resultKind = readResultKind(payload);
   if (!resultKind) {
     console.warn(`${HEADER} 收到一条没有 resultKind 的结果，丢弃`, payload);
@@ -106,13 +116,38 @@ const dispatchOne = async (payload: unknown, context?: AmsgResultContext): Promi
 
   try {
     switch (resultKind) {
+      case 'assistant-actions': {
+        const { applyAmsgActionResult } = await import('./amsgActionResult');
+        return await applyAmsgActionResult(payload);
+      }
       case PLATE_CONSOLIDATE_RESULT_KIND: {
         const { applyPlateConsolidateResult } = await import('./memoryPalace/roomPlateCloud');
         return await applyPlateConsolidateResult(payload, context);
       }
+      case CLOUD_GEN_RESULT_KIND: {
+        // 代跑（本机拼、云端代跑）的结果：各功能的落地函数自己锁自己的数据，底账挡重放。
+        const { applyCloudGenResult } = await import('./cloudGen/results');
+        return await applyCloudGenResult(payload, context);
+      }
       case SCHEDULE_CHANGE_RESULT_KIND: {
         const { applyScheduleChangeResult } = await import('./amsgScheduleResultApply');
         return await applyScheduleChangeResult(payload, context);
+      }
+      case FIRE_SKIP_RESULT_KIND: {
+        const { applyFireSkipResult } = await import('./amsgFireSkipResultApply');
+        return await applyFireSkipResult(payload, context);
+      }
+      case INSTANT_API_CALLS_RESULT_KIND: {
+        const { applyInstantApiCallResult } = await import('./amsgApiCallLog');
+        return await applyInstantApiCallResult(payload);
+      }
+      case AMSG_RESCUE_RESULT_KIND: {
+        // Worker 发现救援模式刚被打开时推给所有设备的那条。立刻去问一次留痕、弹警告；
+        // 问不到也记下「那时它开着」。消化一次就够，后面靠 /config-check 的留痕，所以总能销账。
+        const { handleRescuePush } = await import('./amsgRescueProbe');
+        const sentAt = typeof (payload as any)?.timestamp === 'number' ? (payload as any).timestamp : undefined;
+        await handleRescuePush(context?.createdAt ?? sentAt ?? Date.now());
+        return true;
       }
       default:
         // 认不出来的多半是**前端比 worker 旧**：worker 可以脱开前端单独更新（fork 的

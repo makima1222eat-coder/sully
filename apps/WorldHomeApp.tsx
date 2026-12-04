@@ -33,7 +33,12 @@ import { safeFetchJson } from '../utils/safeApi';
 import { WORLD_API_KEY, WORLD_CUSTOM_STYLE_KEY } from '../utils/worldHome/localBackup';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { trackEvent } from '../utils/analytics';
-import type { WorldProfile, WorldEpisode, WorldHomeMode, WorldTimeMode, WorldHouse, WorldThread, WorldChatMessage, WorldNarrativeStyle, CharacterProfile, WorldCharBeat, APIConfig, ApiPreset } from '../types';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
+import { useLocalBackHandler } from '../hooks/useLocalBackHandler';
+import ApiSlotEditor from '../components/settings/ApiSlotEditor';
+import { isBlankApiSlot, resolveAuxiliaryApi } from '../utils/apiSlots';
+import { pickDialogueApi } from '../utils/characterApi';
+import type { WorldProfile, WorldEpisode, WorldHomeMode, WorldTimeMode, WorldHouse, WorldThread, WorldChatMessage, WorldNarrativeStyle, CharacterProfile, WorldCharBeat, APIConfig, ApiPreset, DialogueApiConfig } from '../types';
 
 /**
  * 家园里「生成内容」的可编辑/删除目标（手机里的动态/备忘/聊天）。
@@ -56,55 +61,51 @@ const persistSavedStyles = (list: string[]) => {
     try { localStorage.setItem(CUSTOM_STYLE_KEY, JSON.stringify(list.slice(0, 12))); } catch { /* ignore */ }
 };
 
-/** 家园全局 API（所有世界共用一份；不设=跟随全局聊天默认）。存 localStorage。 */
-const loadWorldApi = (): { baseUrl: string; apiKey: string; model: string } | null => {
-    try { const s = localStorage.getItem(WORLD_API_KEY); const c = s ? JSON.parse(s) : null; return c?.baseUrl ? c : null; } catch { return null; }
+/** 家园全局 API（所有世界共用一份；不设=跟随全局聊天默认）。存 localStorage，保留完整槽位与 presetId。 */
+const loadWorldApi = (): DialogueApiConfig | null => {
+    try {
+        const s = localStorage.getItem(WORLD_API_KEY);
+        const c = s ? (JSON.parse(s) as Partial<DialogueApiConfig>) : null;
+        return c && !isBlankApiSlot(c) ? pickDialogueApi(c as DialogueApiConfig) : null;
+    } catch { return null; }
 };
-const persistWorldApi = (cfg: { baseUrl: string; apiKey: string; model: string } | null) => {
-    try { if (cfg?.baseUrl) localStorage.setItem(WORLD_API_KEY, JSON.stringify(cfg)); else localStorage.removeItem(WORLD_API_KEY); } catch { /* ignore */ }
+const persistWorldApi = (cfg: DialogueApiConfig | null) => {
+    try {
+        if (cfg && !isBlankApiSlot(cfg)) localStorage.setItem(WORLD_API_KEY, JSON.stringify(pickDialogueApi(cfg)));
+        else localStorage.removeItem(WORLD_API_KEY);
+    } catch { /* ignore */ }
 };
 
-/** 家园全局 API 设置弹窗（学彼方：跟随全局默认 / 选「设置」里保存的预设；所有世界共用）。 */
+/** 家园全局 API 设置弹窗（所有世界共用）。 */
 const WorldApiSettings: React.FC<{
     apiConfig: APIConfig;
     apiPresets: ApiPreset[];
-    current: { baseUrl: string; apiKey: string; model: string } | null;
-    onChoose: (cfg: { baseUrl: string; apiKey: string; model: string } | null) => void;
+    current: DialogueApiConfig | null;
+    onChoose: (cfg: DialogueApiConfig | null) => void;
     onClose: () => void;
-}> = ({ apiConfig, apiPresets, current, onChoose, onClose }) => {
-    const host = (u?: string) => { try { return u ? new URL(u).host : '—'; } catch { return u || '—'; } };
-    const follow = !current?.baseUrl;
-    const sameAs = (c: APIConfig) => !follow && current!.baseUrl === c.baseUrl && current!.model === c.model && current!.apiKey === c.apiKey;
+}> = ({ current, onChoose, onClose }) => {
+    useLocalBackHandler(() => {
+        onClose();
+        return true;
+    }, 80);
+
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm p-4" onClick={onClose}>
-            <div className="w-full max-w-md bg-[#f7f3ea] rounded-3xl p-4 max-h-[80%] overflow-y-auto no-scrollbar shadow-2xl" onClick={e => e.stopPropagation()}>
-                <div className="flex items-center justify-between mb-1">
+            <div className="w-full max-w-md bg-[#f7f3ea] rounded-3xl p-4 max-h-[82%] overflow-y-auto no-scrollbar shadow-2xl" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-3">
                     <h3 className="text-[15px] font-black text-stone-800 font-serif">家园 · API</h3>
                     <button onClick={onClose} className="p-1.5 rounded-full hover:bg-black/5"><X size={16} weight="bold" className="text-stone-500" /></button>
                 </div>
-                <p className="text-[11px] text-stone-400 leading-relaxed mb-3">家园演绎比较费 API，可在这里单独指定一份（<b className="text-stone-500">所有世界共用</b>）；不设则跟随全局聊天默认。</p>
-                <button onClick={() => onChoose(null)} className={`w-full flex items-center gap-2 rounded-xl p-3 mb-1.5 text-left border transition-all ${follow ? 'bg-stone-900 border-stone-900 text-white shadow' : 'bg-white border-stone-200 text-stone-700'}`}>
-                    <div className="flex-1 min-w-0">
-                        <div className="text-[12.5px] font-bold">跟随全局默认</div>
-                        <div className={`text-[10px] truncate ${follow ? 'text-white/60' : 'text-stone-400'}`}>{apiConfig?.model || '未配置'} · {host(apiConfig?.baseUrl)}</div>
-                    </div>
-                    {follow && <span className="text-[10px] font-bold shrink-0">✓ 使用中</span>}
-                </button>
-                {apiPresets.length === 0 ? (
-                    <p className="text-[10.5px] text-stone-400 px-1 py-1.5">「设置」里还没有保存的 API 预设——去设置里存几个模型，这里就能直接选。</p>
-                ) : apiPresets.map(p => {
-                    const on = sameAs(p.config);
-                    return (
-                        <button key={p.id} onClick={() => onChoose({ baseUrl: p.config.baseUrl, apiKey: p.config.apiKey, model: p.config.model })}
-                            className={`w-full flex items-center gap-2 rounded-xl p-3 mb-1.5 text-left border transition-all ${on ? 'bg-stone-900 border-stone-900 text-white shadow' : 'bg-white border-stone-200 text-stone-700'}`}>
-                            <div className="flex-1 min-w-0">
-                                <div className="text-[12.5px] font-bold truncate">{p.name}</div>
-                                <div className={`text-[10px] truncate ${on ? 'text-white/60' : 'text-stone-400'}`}>{p.config.model} · {host(p.config.baseUrl)}</div>
-                            </div>
-                            {on && <span className="text-[10px] font-bold shrink-0">✓ 使用中</span>}
-                        </button>
-                    );
-                })}
+                <div className="bg-white rounded-2xl p-4 shadow-sm border border-stone-200/80">
+                    <ApiSlotEditor
+                        slotName="家园"
+                        value={current}
+                        onCommit={(next) => onChoose(next ?? null)}
+                        followButtonLabel="跟随全局默认"
+                        helperText="家园演绎调用较多，可在此为所有世界指定独立预设或自定义接口；未设置则跟随全局主对话 API。"
+                        meta={{ appId: 'world_home', appName: '家园' }}
+                    />
+                </div>
             </div>
         </div>
     );
@@ -242,6 +243,7 @@ const PhoneModal: React.FC<{
     /** 编辑/删除生成内容（动态/备忘/聊天）；newText=null 表示删除 */
     onEditContent?: (target: WHEditTarget, newText: string | null) => void | Promise<void>;
 }> = ({ ownerId, world, episodes, members, initialTab, onClose, onEditContent }) => {
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const [tab, setTab] = useState<'feed' | 'dm' | 'group' | 'memo'>(initialTab || 'feed');
     const owner = members.find(m => m.id === ownerId);
     const ownerName = owner?.name || '?';
@@ -402,7 +404,15 @@ const PhoneModal: React.FC<{
                                                                         <div key={ci} className="group flex items-start gap-1">
                                                                             <p className="flex-1 text-[10.5px] leading-snug text-slate-600"><span className="font-bold text-slate-700">{c.from}</span>：{c.text}</p>
                                                                             {onEditContent && (
-                                                                                <button onClick={() => onEditContent({ type: 'comment', key: f.key, idx: ci }, null)}
+                                                                                <button onClick={async () => {
+                                                                                    const ok = await requestConfirm({
+                                                                                        title: `删除 ${c.from} 的这条评论？`,
+                                                                                        message: '删除后无法恢复。',
+                                                                                        confirmText: '确认删除',
+                                                                                        variant: 'danger',
+                                                                                    });
+                                                                                    if (ok) await onEditContent({ type: 'comment', key: f.key, idx: ci }, null);
+                                                                                }}
                                                                                     className="shrink-0 mt-px text-slate-300 active:text-rose-500 active:scale-90 transition" title="删除这条评论">
                                                                                     <X size={11} weight="bold" />
                                                                                 </button>
@@ -570,6 +580,7 @@ const PhoneModal: React.FC<{
                     </div>
                 </div>
             </div>
+            <div style={{ display: 'contents' }} onClick={e => e.stopPropagation()}>{confirmDialog}</div>
         </div>
     );
 };
@@ -587,6 +598,7 @@ const WorldEditor: React.FC<{
     onCancel: () => void;
     onDelete?: () => void;
 }> = ({ draft, characters, apiConfig, addToast, onSave, onCancel, onDelete }) => {
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const [w, setW] = useState<WorldProfile>(draft);
     const upd = (updates: Partial<WorldProfile>) => setW(prev => ({ ...prev, ...updates }));
     // 「住进这个世界的角色」多选的分组筛选（只影响显示哪些可选项，已选成员不受影响）
@@ -638,7 +650,15 @@ const WorldEditor: React.FC<{
         setSavedStyles(next); persistSavedStyles(next);
         addToast('文风已收藏，下次创建世界能直接选', 'success');
     };
-    const removeSavedStyle = (txt: string) => {
+    const removeSavedStyle = async (txt: string) => {
+        const preview = txt.length > 24 ? `${txt.slice(0, 24)}…` : txt;
+        const ok = await requestConfirm({
+            title: '删除这条收藏文风？',
+            message: `「${preview}」将从常用文风中移除（不影响当前编辑区已填的文字）。`,
+            confirmText: '确认删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
         const next = savedStyles.filter(s => s !== txt);
         setSavedStyles(next); persistSavedStyles(next);
     };
@@ -819,7 +839,7 @@ const WorldEditor: React.FC<{
                                 {savedStyles.map((s, i) => (
                                     <span key={i} className={`group flex items-center gap-1 max-w-full text-[10.5px] px-2 py-1 rounded-full border transition-all ${w.narrativeStyleCustom === s ? 'bg-stone-900 border-stone-900 text-white' : 'bg-white border-stone-200 text-stone-600'}`}>
                                         <button onClick={() => upd({ narrativeStyleCustom: s })} className="truncate max-w-[180px] text-left">{s.slice(0, 28)}{s.length > 28 ? '…' : ''}</button>
-                                        <button onClick={() => removeSavedStyle(s)} className="opacity-50 hover:opacity-100 shrink-0"><X size={11} weight="bold" /></button>
+                                        <button onClick={() => void removeSavedStyle(s)} className="opacity-50 hover:opacity-100 shrink-0"><X size={11} weight="bold" /></button>
                                     </span>
                                 ))}
                             </div>
@@ -984,6 +1004,7 @@ const WorldEditor: React.FC<{
                     保存世界
                 </button>
             </div>
+            {confirmDialog}
         </div>
     );
 };
@@ -1269,8 +1290,7 @@ const WorldView: React.FC<{
         setRerollTarget(null); setRerollDir('');
     };
 
-    // 手动把某角色最新一拍补发到「和 ta 的聊天」（保底）：重 roll 后不会自动注入 world_card，
-    // 删掉旧卡片想换上新观测、或当时漏注入时，点这里补一张进上下文与记忆。
+    // 手动补发漏掉的观测卡片；重演会自动原地同步已有卡片。
     const injectBeatToChat = async (charId: string) => {
         if (!latest) { addToast('还没有可发送的观测', 'error'); return; }
         const beat = latest.beats.find(b => b.charId === charId);
@@ -1302,7 +1322,7 @@ const WorldView: React.FC<{
 
     /** 修改世界并刷新（决策/伏笔引爆都走这里）。 */
     const mutateWorld = async (updates: Partial<WorldProfile>) => {
-        await DB.saveWorld({ ...world, ...updates, updatedAt: Date.now() });
+        await DB.updateWorld(world.id, { ...updates, updatedAt: Date.now() });
         onWorldUpdated();
     };
 
@@ -1316,7 +1336,7 @@ const WorldView: React.FC<{
             const fr = { ...world.feedReactions };
             if (comments.length === 0 && !rx.likes) delete fr[target.key];
             else fr[target.key] = { ...rx, comments };
-            await DB.saveWorld({ ...world, feedReactions: fr, updatedAt: Date.now() });
+            await DB.updateWorld(world.id, { feedReactions: fr, updatedAt: Date.now() });
             onWorldUpdated();
             addToast('已删除', 'success');
             return;
@@ -1355,7 +1375,7 @@ const WorldView: React.FC<{
             }
             const updatedEp: WorldEpisode = { ...ep, beats: ep.beats.map(b => b.charId === target.charId ? newBeat : b) };
             await DB.saveWorldEpisode(updatedEp);
-            if (reactionUpdate) await DB.saveWorld({ ...world, feedReactions: reactionUpdate, updatedAt: Date.now() });
+            if (reactionUpdate) await DB.updateWorld(world.id, { feedReactions: reactionUpdate, updatedAt: Date.now() });
             await loadEpisodes();
             if (reactionUpdate) onWorldUpdated();
         } else {
@@ -1465,7 +1485,7 @@ const WorldView: React.FC<{
                     <div className="w-full max-w-[320px] rounded-2xl bg-[#f7f3ea] shadow-2xl overflow-hidden" onClick={e => e.stopPropagation()}>
                         <div className="px-4 pt-4 pb-3">
                             <div className="text-[14px] font-black text-stone-800 flex items-center gap-1.5"><Sparkle size={15} weight="fill" className="text-violet-500" />重演 {rerollTarget.charName} 这一段</div>
-                            <p className="text-[10.5px] text-stone-400 mt-1.5 leading-relaxed">会重新生成 ta 这一轮的演绎。可以给个大致方向（选填），留空就完全重写。</p>
+                            <p className="text-[10.5px] text-stone-400 mt-1.5 leading-relaxed">会替换 ta 这一轮的剧情、发出的私信与群消息、伏笔及关系变化，并同步聊天里的观测卡片。其他人的这一段保持原样。可以给个重写方向（选填）。</p>
                             <textarea value={rerollDir} onChange={e => setRerollDir(e.target.value)} rows={3}
                                 className="mt-2.5 w-full px-3 py-2 rounded-xl bg-white border border-stone-200 text-[12px] text-stone-800 focus:outline-none focus:border-violet-300 resize-none"
                                 placeholder="比如：让 ta 这次主动去找 XX 摊牌 / 心情写得更低落些 / 别提工作的事…" />
@@ -1825,7 +1845,7 @@ const WorldView: React.FC<{
                                     <div key={ep.id} className={`rounded-2xl border overflow-hidden ${t.panel}`}>
                                         <button className="w-full flex items-center gap-2.5 p-3 text-left" onClick={() => setOpenEpisodeId(open ? null : ep.id)}>
                                             <div className="w-8 h-8 rounded-xl shrink-0 flex items-center justify-center font-black text-[11px] text-amber-950" style={{ background: 'linear-gradient(135deg,#ffd76e,#ffb347)' }}>
-                                                {ep.round}
+                                                {ep.observationNumber ?? ep.round}
                                             </div>
                                             <div className="flex-1 min-w-0">
                                                 <div className={`text-[12px] font-black font-serif ${t.textMain}`}>{ep.storyTime}
@@ -1894,16 +1914,24 @@ const WorldView: React.FC<{
 // ============================================================
 // 主组件
 // ============================================================
-const WorldHomeApp: React.FC<{ embedded?: boolean; onFullscreen?: (full: boolean) => void }> = ({ embedded, onFullscreen }) => {
+const WorldHomeApp: React.FC<{ embedded?: boolean; launchWorldId?: string; onLaunchConsumed?: () => void; onFullscreen?: (full: boolean) => void }> = ({ embedded, launchWorldId, onLaunchConsumed, onFullscreen }) => {
     const { closeApp, characters, addToast, apiConfig, apiPresets } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const [worlds, setWorlds] = useState<WorldProfile[]>([]);
+    const [worldsLoaded, setWorldsLoaded] = useState(false);
+    const appliedLaunch = useRef(false);
     const [view, setView] = useState<'list' | 'edit' | 'world'>('list');
     const [activeId, setActiveId] = useState<string | null>(null);
     const [draft, setDraft] = useState<WorldProfile | null>(null);
     // 家园全局 API（所有世界共用一份；不设=跟随全局聊天默认）
-    const [worldApi, setWorldApi] = useState<{ baseUrl: string; apiKey: string; model: string } | null>(loadWorldApi);
+    const [worldApi, setWorldApi] = useState<DialogueApiConfig | null>(loadWorldApi);
     const [showApiSettings, setShowApiSettings] = useState(false);
-    const resolvedApi = useMemo(() => (worldApi?.baseUrl ? { ...apiConfig, ...worldApi } : apiConfig), [worldApi, apiConfig]);
+    useEffect(() => {
+        const sync = () => setWorldApi(loadWorldApi());
+        window.addEventListener('sully:api-preset-updated', sync);
+        return () => window.removeEventListener('sully:api-preset-updated', sync);
+    }, []);
+    const resolvedApi = useMemo(() => resolveAuxiliaryApi(worldApi, apiConfig, apiPresets), [worldApi, apiConfig, apiPresets]);
 
     const reload = useCallback(async () => {
         const all = await DB.getWorlds();
@@ -1912,8 +1940,16 @@ const WorldHomeApp: React.FC<{ embedded?: boolean; onFullscreen?: (full: boolean
             if (migrateWorldDaySegs(w)) await DB.saveWorld(w).catch(() => {});
         }
         setWorlds(all);
+        setWorldsLoaded(true);
     }, []);
     useEffect(() => { reload(); }, [reload]);
+    useEffect(() => {
+        if (!worldsLoaded || !launchWorldId || appliedLaunch.current) return;
+        appliedLaunch.current = true;
+        if (worlds.some(world => world.id === launchWorldId)) { setActiveId(launchWorldId); setView('world'); }
+        else addToast('这个家园世界已不存在，请重新设置悬浮球槽位', 'error');
+        onLaunchConsumed?.();
+    }, [worldsLoaded, worlds, launchWorldId, addToast, onLaunchConsumed]);
     // 内嵌进「小小窝」时：开始玩（进世界/编辑）就让外层隐去三栏，回列表恢复
     useEffect(() => { if (embedded) onFullscreen?.(view !== 'list'); }, [embedded, view, onFullscreen]);
 
@@ -1931,7 +1967,12 @@ const WorldHomeApp: React.FC<{ embedded?: boolean; onFullscreen?: (full: boolean
     };
 
     const saveWorld = async (w: WorldProfile) => {
-        await DB.saveWorld(w);
+        const existing = worlds.some(item => item.id === w.id);
+        if (existing && draft) {
+            const patch = Object.fromEntries(Object.entries(w).filter(([key, value]) =>
+                JSON.stringify(value) !== JSON.stringify((draft as any)[key]))) as Partial<WorldProfile>;
+            await DB.updateWorld(w.id, patch);
+        } else await DB.saveWorld(w);
         // 调度表对账：所有世界的离线 tick 设置一起重建
         const all = await DB.getWorlds();
         WorldScheduler.reconcile(toTickEntries(all));
@@ -1943,6 +1984,14 @@ const WorldHomeApp: React.FC<{ embedded?: boolean; onFullscreen?: (full: boolean
     };
 
     const deleteWorld = async (id: string) => {
+        const target = worlds.find(w => w.id === id);
+        const ok = await requestConfirm({
+            title: `删除世界「${target?.name || '未命名世界'}」？`,
+            message: '该世界及其全部演绎历史、角色手机记录都将一并删除，无法恢复。',
+            confirmText: '确认删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
         await DB.deleteWorld(id);
         const all = await DB.getWorlds();
         WorldScheduler.reconcile(toTickEntries(all));
@@ -2099,6 +2148,7 @@ const WorldHomeApp: React.FC<{ embedded?: boolean; onFullscreen?: (full: boolean
                     topSafe={!!embedded}
                 />
             )}
+            {confirmDialog}
         </div>
     );
 };

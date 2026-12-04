@@ -1,23 +1,121 @@
+import { resolveCharacterUser } from './userPersona';
+import { BUILTIN_SULLY_ID, BUILTIN_SULLY_IDENTITY } from './sullyIdentity';
+import {getDailyScheduleForChar} from './dailySchedule';
+import {getLastInnerState} from './emotionState';
+import { readableContextMemories } from './contextMemories';
+import { getCachedUserHolidayReminder, type UserHolidayConfig } from './userHolidays';
+import { getUserLocationContext } from './userLocation';
 
-import { CharacterProfile, UserProfile, DailySchedule } from '../types';
+import { CharacterProfile, UserProfile, DailySchedule, MountedWorldbook } from '../types';
 import { normalizeUserImpression } from './impression';
+import {buildHomePetContext} from './homePetContext';
+import { buildHomeDefinitionContext } from './homeDefinitionContext';
 import { isScheduleFeatureOn } from './scheduleFeature';
 import { buildScheduleInjection as buildScheduleInjectionText } from './scheduleInjection';
-import { TIME_FRAMING_CONVERSATIONAL } from './timeFramingNote';
+import { TIME_AWARENESS_NOTE, TIME_FRAMING_CONVERSATIONAL } from './timeFramingNote';
+import { buildUserClockHint } from './amsgFirePack';
+
+const DEVICE_TZ = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 import { resolveCharTimeZone, nowInTimeZone, tzAwarenessNote, interactionGapNote } from './timezone';
 import {
+    isWorldbookEntryActive,
+    expandWorldbookMacros,
     formatWorldbookSection,
+    injectWorldbookDepthEntries,
+    type WorldbookSystemSections,
+    type ResolvedWorldbookEntry,
     resolveWorldbookEntries,
     splitWorldbookSections,
     type WorldbookScanMessage,
 } from './worldbook';
+import { buildSARModulePrompt } from './vrWorld/sarModuleRuntime';
+import { filterWorldbooksForScene, isWorldbookSceneAllowed, type WorldbookSceneId } from './worldbookScenes';
 
 /**
  * Memory Central
  * 负责统一构建所有 App 共用的基础角色上下文 (System Prompt)。
  * 包含：身份设定、用户画像、世界观、核心记忆、详细记忆、以及角色内心看法。
  */
+/** 跳过时间感知时，抹掉已持久化或刚拼好的记忆宫殿注入文本里的现实日期与相对天数标注。 */
+const stripMemoryPalaceDateStamps = (text: string): string => text
+    .replace(/\(\d{4}年\d{1,2}月\d{1,2}日[^,\n)]*,\s*(重要性(?:\s+|[:：]))/g, '($1')
+    .replace(/^(\s*-\s*)\[\d{4}年\d{1,2}月\d{1,2}日[^\]]*\]\s*/gm, '$1')
+    .replace(/（对应日期：[^）]+）/g, '')
+    .replace(/（剩余 \d+ 天）/g, '')
+    .replace(/\(\d{4}-\d{2}-\d{2} \([^\n)]*\),\s*(importance[: ]+)/g, '($1')
+    .replace(/^(\s*-\s*)\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*/gm, '$1')
+    .replace(/\(\d+ days remaining\)/g, '');
+
+export interface EmotionContextOptions { surface?: 'chat' | 'home'; innerState?: string }
+
+/**
+ * 角色这一轮能不能知道用户正在放哪首歌。歌名块和音乐互动工具都按这一个判断走，
+ * 否则会出现「工具说对方在听这首、却不告诉是哪首」，模型只能编。
+ * 一起听算用户主动分享，开关关着也让角色知道。
+ */
+export function canCharSeeUserListening(
+    char: CharacterProfile,
+    userListening: { songName: string } | null | undefined,
+    isListeningTogether?: boolean,
+): boolean {
+    if (!userListening?.songName) return false;
+    return (char.musicProfile?.canReadUserMusic ?? true) || !!isListeningTogether;
+}
+
+/** 提示词里的「《歌名》— 歌手」。本地导入的音频常常没有歌手，这时只写《歌名》。 */
+const songTitle = (name: string, artists?: string): string =>
+    artists?.trim() ? `《${name}》— ${artists}` : `《${name}》`;
+
+function characterInstructions(char: CharacterProfile): string {
+    const persona = char.systemPrompt || '你是一个温柔、拟人化的AI伴侣。';
+    return char.id === BUILTIN_SULLY_ID ? persona + '\n\n' + BUILTIN_SULLY_IDENTITY : persona;
+}
+
 export const ContextBuilder = {
+    /** 所有入口共用：只读取现有日程，不触发生成；按角色当地日期读取。 */
+    buildCurrentScheduleContext: async (
+        char: CharacterProfile,
+        allowScheduleChange = false,
+        snapshot?: Promise<DailySchedule | null>,
+        options?: { skipTimeAwareness?: boolean },
+    ): Promise<string> => {
+        if (options?.skipTimeAwareness || !isScheduleFeatureOn(char)) return '';
+        const schedule = await (snapshot ?? getDailyScheduleForChar(char));
+        if (!schedule) return '';
+        return buildScheduleInjectionText(schedule, undefined, nowInTimeZone(resolveCharTimeZone(char)), {
+            includeFullDay: true, includeClock: char.timeAwarenessEnabled !== false,
+            includeChangeInstruction: allowScheduleChange,
+        });
+    },
+    buildEmotionContext: (char: CharacterProfile, options?: EmotionContextOptions): string => {
+        if ((options?.surface !== 'chat' && options?.surface !== 'home') || !isScheduleFeatureOn(char) || !char.emotionConfig?.enabled) return '';
+        const inner = options.innerState ?? getLastInnerState(char.id);
+        return (char.buffInjection ? char.buffInjection + '\n\n' : '')
+            + (inner.trim() ? '### 当前内心想法\n' + inner.trim() + '\n（这是你的内心状态，不是台词，不必说出口；让它自然影响你的回应。）\n\n' : '');
+    },
+    /** Read-only eligibility preview: never samples probability or performs recall. 不属于该场景的条目也列出，标成 otherScene、不计入。 */
+    inspectWorldbooks: (char: CharacterProfile, user: UserProfile, history: WorldbookScanMessage[], scene: WorldbookSceneId) =>
+        (char.mountedWorldbooks || []).map(book => {
+            const content = expandWorldbookMacros(book.content || '', char.name, user.name);
+            const n = Number(book.probability);
+            const probability = book.useProbability ? (Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 100) : 100;
+            const matches = isWorldbookEntryActive({ ...book, useProbability: false }, history);
+            const status = book.bookDisabled ? 'bookDisabled' : book.disable ? 'disabled' : !isWorldbookSceneAllowed(book, scene) ? 'otherScene'
+                : !content.trim() ? 'empty' : probability === 0 ? 'zero'
+                : !matches ? 'waiting' : probability < 100 ? 'probability' : 'readable';
+            return { book, content, probability, status };
+        }).sort((a, b) => (Number.isFinite(a.book.order) ? Number(a.book.order) : 100) - (Number.isFinite(b.book.order) ? Number(b.book.order) : 100)),
+
+
+    /**
+     * SAR 模块的唯一上下文出口。调用方按自身输出格式选择 chat/date，避免把模块规则
+     * 复制进每个 App，也避免误改基础人设、记忆召回或情绪状态本身。
+     */
+    buildSARModuleContext: (
+        char: CharacterProfile,
+        user: UserProfile,
+        surface: 'chat' | 'date' | 'home',
+    ): string => buildSARModulePrompt(char, user, surface),
 
     /**
      * 构建角色设定+记忆上下文（角色名、核心指令、世界观 + 月度总结 & 当月日度总结）
@@ -25,7 +123,7 @@ export const ContextBuilder = {
      *
      * @param options.skipMemories 跳过月度总结和日度记录（开启记忆宫殿时用向量记忆替代）
      */
-    buildRoleSettingsContext: (char: CharacterProfile, options?: { skipMemories?: boolean }): string => {
+    buildRoleSettingsContext: async (char: CharacterProfile, options?: { skipMemories?: boolean }): Promise<string> => {
         let context = `[System: Character Role Settings]\n\n`;
 
         // 1. 角色名
@@ -34,7 +132,7 @@ export const ContextBuilder = {
 
         // 2. 核心指令（完整，不截断）
         context += `### Core Directives\n`;
-        context += `${char.systemPrompt || 'You are a gentle, lifelike AI companion.'}\n\n`;
+        context += `${characterInstructions(char)}\n\n`;
 
         // 2b. 自我领悟词条（常驻自我认知，影响情绪评估）
         if (char.selfInsights && char.selfInsights.length > 0) {
@@ -92,6 +190,7 @@ export const ContextBuilder = {
             }
         }
 
+        context += await ContextBuilder.buildCurrentScheduleContext(char);
         return context;
     },
 
@@ -99,231 +198,25 @@ export const ContextBuilder = {
      * 构建核心人设上下文
      * @param char 角色档案
      * @param user 用户档案
-     * @param includeDetailedMemories 是否包含激活月份的详细 Log (默认 true)
+     * @param includeDetailedMemories 是否包含神经链接激活月份的详细 Log (默认 true)，不控制向量召回
      * @param memoryPalaceContext 外部注入的记忆宫殿文本（优先级低于 char.memoryPalaceInjection）
      * @param groupOptions 群聊场景下的去重选项：避免和 buildGroupSharedScene 产出的共享块重复
      * @returns 标准化的 Markdown 格式 System Prompt
      */
-    buildCoreContext: (
-        char: CharacterProfile,
-        user: UserProfile,
-        includeDetailedMemories: boolean = true,
-        memoryPalaceContext?: string,
-        groupOptions?: {
-            skipUserProfile?: boolean;
-            skipWorldview?: boolean;
-            skipWorldbookIds?: Set<string>;
-            headerOverride?: string;
-        },
-        timeOptions?: {
-            /** 传入「最后一次和用户互动的时间戳」→ 统一注入「距离上次联系多久」（受 timeAwarenessEnabled 控制）。 */
-            lastInteractionTs?: number;
-            /** 抑制整段时间感知（当前时间/时差/距上次联系）。见面纯架空（dateTimeAwarenessEnabled=false）时用。 */
-            skipTimeAwareness?: boolean;
-            /** 正有人在跟角色实时对话（私聊 / 见面）。见 buildTimeAwarenessBlock 同名字段。 */
-            conversational?: boolean;
-            /** Recent messages used to activate keyword-based worldbook entries. */
-            worldbookMessages?: WorldbookScanMessage[];
-        },
-        layout?: {
-            /**
-             * 把「每轮/每分钟都会变」的三块（当前时间、记忆宫殿召回、情绪 buff）从本函数输出里
-             * 摘出去，由调用方通过 buildVolatileCoreState 拿到后放到消息数组末尾。
-             * 目的：让 system prompt 前缀稳定，吃到中转的 prompt 前缀缓存（TTFT 直降）。
-             * 只有聊天主路径（chatPrompts.buildSystemPromptParts）用；其他 App 不传，行为不变。
-             */
-            deferVolatile?: boolean;
-        },
-    ): string => {
-        const skipBookIds = groupOptions?.skipWorldbookIds;
-        const filteredBooks = (char.mountedWorldbooks || []).filter(wb => !skipBookIds || !skipBookIds.has(wb.id));
-        const worldbookSections = splitWorldbookSections(resolveWorldbookEntries(
-            filteredBooks,
-            timeOptions?.worldbookMessages || [],
-            char.name,
-            user.name,
-        ));
+    buildCoreContext: async (...args: CoreContextArgs): Promise<string> => (await buildCharacterContext({
+        char: args[0], user: args[1], includeDetailedMemories: args[2],
+        memoryPalaceContext: args[3], groupOptions: args[4], timeOptions: args[5], layout: args[6],
+        // 位置参数入口的场景写在 timeOptions.worldbookScene；漏写由 contextPipeline.test.ts 的静态检查拦下。
+        scene: args[5]?.worldbookScene,
+    })).coreContext,
 
-        let context = formatWorldbookSection(worldbookSections.beforeCharacter, 'Worldbook · Before Character Card');
-        context += `${groupOptions?.headerOverride ?? '[System: Roleplay Configuration]'}\n\n`;
+    /** 一次完成世界书触发、核心上下文和消息深度摆放；history 不传时完整放入核心文本。 */
+    buildCharacterContext,
+    buildCharacterRequest,
+    buildWorldbookRequest,
+    buildGroupWorldbookRequest,
 
-        // 1. 核心身份 (Identity)
-        context += `### Your Identity (Character)\n`;
-        context += `- Name: ${char.name}\n`;
-        // Change: Explicitly label description as User Note to avoid literal interpretation
-        context += `- User Note/Nickname: ${char.description || 'None'}\n`;
-        context += `  (Note: this is what the user calls you or their impression of you, possibly metaphorical. If it (e.g. "happy puppy") conflicts with your core settings, the core settings win — don't actually roleplay as an animal unless your core settings say you are one.)\n`;
-        context += `- Core Personality/Directives:\n${char.systemPrompt || 'You are a gentle, lifelike AI companion.'}\n\n`;
 
-        // 1a. 真实时间感知 (Time Awareness) — 跟随 timeAwarenessEnabled 设置，默认开启。
-        // 统一在 buildCoreContext 注入，让所有调用方（私聊/查手机/人际关系/通话/约会…）都知道"现在"。
-        // deferVolatile 时不在这里输出（时间精确到分钟、每轮都变，会打断 prompt 前缀缓存），
-        // 改由调用方经 buildVolatileCoreState 放到消息数组末尾。
-        if (!layout?.deferVolatile) {
-            context += ContextBuilder.buildTimeAwarenessBlock(char, timeOptions);
-        }
-
-        // 1b. 自我领悟词条 (Self Insights) — 消化过程中反刍产生的常驻自我认知
-        // 像情绪底色一样影响角色的行为和感受，注入在角色设定紧下方
-        if (char.selfInsights && char.selfInsights.length > 0) {
-            context += `### Inner Understanding (Self Insights)\n`;
-            context += `These are things you gradually figured out during solitary reflection; they have become part of you:\n`;
-            char.selfInsights.forEach(insight => {
-                context += `- ${insight}\n`;
-            });
-            context += `\n`;
-        }
-
-        // 2. 世界观 (Worldview) - New Centralized Logic
-        if (char.worldview && char.worldview.trim() && !groupOptions?.skipWorldview) {
-            context += `### Worldview & Settings (World Settings)\n${char.worldview}\n\n`;
-        }
-
-        context += formatWorldbookSection(worldbookSections.afterCharacter, 'Extended Settings (Worldbooks)');
-        context += formatWorldbookSection(worldbookSections.beforeExamples, 'Worldbook · Before Example Messages');
-        context += formatWorldbookSection(worldbookSections.afterExamples, 'Worldbook · After Example Messages');
-
-        // 3. 用户画像 (User Profile)
-        // 群聊场景下：用户画像已在共享场景块顶部，这里跳过避免重复
-        if (!groupOptions?.skipUserProfile) {
-            context += `### Your Interlocutor (User)\n`;
-            context += `- Name: ${user.name}\n`;
-            context += `- Bio/Notes: ${user.bio || 'None'}\n\n`;
-        }
-
-        // 4. [NEW] 印象档案 (Private Impression)
-        // 这是角色对用户的私密看法，只有角色知道
-        const imp = normalizeUserImpression(char.impression);
-        if (imp) {
-            context += `### [Private File: ${user.name} As I See Them] (Private Impression)\n`;
-            context += `(Note: the following is your honest, inner view of them. Never tell the user directly, but let it shape your attitude.)\n`;
-            context += `- Core assessment: ${imp.personality_core.summary}\n`;
-            context += `- Interaction style: ${imp.personality_core.interaction_style}\n`;
-            context += `- Traits I've observed: ${imp.personality_core.observed_traits.join(', ')}\n`;
-            context += `- Their likes: ${imp.value_map.likes.join(', ')}\n`;
-            if (imp.behavior_profile.emotion_summary) context += `- Their emotional patterns: ${imp.behavior_profile.emotion_summary}\n`;
-            if (imp.emotion_schema.triggers.positive.length) context += `- Positive triggers (what makes them happy): ${imp.emotion_schema.triggers.positive.join(', ')}\n`;
-            context += `- Emotional landmines (negative triggers): ${imp.emotion_schema.triggers.negative.join(', ')}\n`;
-            if (imp.emotion_schema.stress_signals.length) context += `- Stress signals (signs something is off with them): ${imp.emotion_schema.stress_signals.join(', ')}\n`;
-            context += `- Comfort zone: ${imp.emotion_schema.comfort_zone}\n`;
-            context += `- Recently observed changes: ${imp.observed_changes ? imp.observed_changes.map(c => typeof c === 'string' ? c : (c as any)?.description ? `[${(c as any).period}] ${(c as any).description}` : JSON.stringify(c)).join('; ') : 'None'}\n\n`;
-        }
-
-        // 4b. 底色认知（记忆宫殿门牌）— 常驻语义层
-        // 与召回记忆不同：这是每轮都在的"你早已知道的背景"，不走相似度抽取。
-        // 必须用 memoryPalaceEnabled 把关，理由同下方 5b：注入字段会被 saveCharacter
-        // 持久化，宫殿关闭后 injectMemoryPalace 不再刷新它，不校验就会注入残留。
-        if (char.memoryPalaceEnabled && char.roomPlatesInjection && char.roomPlatesInjection.trim()) {
-            context += `${char.roomPlatesInjection}\n`;
-        }
-
-        // 5. 记忆库 (Memory Bank)
-        context += `### Memory System (Memory Bank)\n`;
-        let memoryContent = "";
-
-        // 5a. 长期核心记忆 (Refined Memories)
-        if (char.refinedMemories && Object.keys(char.refinedMemories).length > 0) {
-            memoryContent += `**Long-term Key Memories**:\n`;
-            Object.entries(char.refinedMemories).sort().forEach(([date, summary]) => { 
-                memoryContent += `- [${date}]: ${summary}\n`; 
-            });
-        }
-
-        // 5b. 激活的详细记忆 (Active Detailed Logs)
-        if (includeDetailedMemories && char.activeMemoryMonths && char.activeMemoryMonths.length > 0 && char.memories) {
-            let details = "";
-            char.activeMemoryMonths.forEach(monthKey => {
-                // monthKey format: YYYY-MM
-                // Robust Date Matching: Normalize memory date separators to '-' and compare prefix
-                // This ensures compatibility with 'YYYY/MM/DD', 'YYYY年MM月DD日', and 'YYYY-MM-DD'
-                const logs = char.memories.filter(m => {
-                    // 1. Replace separators / or 年 or 月 with -
-                    // 2. Remove '日'
-                    // 3. Ensure single digit months/days are padded (e.g. 2024-1-1 -> 2024-01-01) for strict matching, 
-                    //    but simplest is to just check startsWith after rough normalization.
-                    let normDate = m.date.replace(/[\/年月]/g, '-').replace('日', '');
-                    
-                    // Basic fix for "2024-1-1" vs "2024-01" matching issues
-                    const parts = normDate.split('-');
-                    if (parts.length >= 2) {
-                        const y = parts[0];
-                        const mo = parts[1].padStart(2, '0');
-                        normDate = `${y}-${mo}`;
-                    }
-                    
-                    return normDate.startsWith(monthKey);
-                });
-                
-                if (logs.length > 0) {
-                    details += `\n> Detailed memories [${monthKey}]:\n`;
-                    logs.forEach(m => {
-                        details += `  - ${m.date} (${m.mood || 'rec'}): ${m.summary}\n`;
-                    });
-                }
-            });
-            if (details) {
-                memoryContent += `\n**Currently Active Detailed Memories (Active Recall)**:${details}`;
-            }
-        }
-
-        if (!memoryContent) {
-            memoryContent = "(No specific memories yet — go by the current conversation.)";
-        }
-        context += `${memoryContent}\n\n`;
-
-        // 5b. 记忆宫殿 (Memory Palace) — 向量检索结果
-        // 仅在 includeDetailedMemories 时注入，与详细日志同级
-        // buildCoreContext(false) 的调用点（情绪评估、轻量上下文等）靠月度总结即可
-        // 必须用 memoryPalaceEnabled 把关：injectMemoryPalace 在关闭时直接 return、
-        // 既不刷新也不清空 char.memoryPalaceInjection，而该字段又会被 saveCharacter
-        // 持久化。若此处不校验总开关，关闭后旧的召回结果仍会被注入进 system prompt，
-        // 表现为"宫殿已关、后台无召回，角色却还在精准复述记忆"。与下方 Buff 注入同理。
-        // deferVolatile：召回结果每轮都变 → 移交 buildVolatileCoreState。
-        if (!layout?.deferVolatile && includeDetailedMemories && char.memoryPalaceEnabled) {
-            const mpContext = char.memoryPalaceInjection || memoryPalaceContext;
-            if (mpContext && mpContext.trim()) {
-                context += `${mpContext}\n\n`;
-            }
-        }
-
-        // 6. 情绪底色 Buff (Emotion Buff Injection)
-        // 放在角色设定之后，使所有调用 ContextBuilder 的 App 都能感知情绪状态
-        // 总开关关闭时完全跳过，防止残留 buff 继续污染 prompt
-        // deferVolatile：buff 每轮情绪评估后都可能变 → 移交 buildVolatileCoreState。
-        if (!layout?.deferVolatile && isScheduleFeatureOn(char) && char.emotionConfig?.enabled && char.buffInjection) {
-            context += `${char.buffInjection}\n\n`;
-            console.log(`🎭 [Context] Buff injected for ${char.name}:\n`, char.buffInjection);
-            console.log(`🎭 [Context] Active buffs:`, JSON.stringify(char.activeBuffs || [], null, 2));
-        }
-
-        context += formatWorldbookSection(worldbookSections.authorsNoteTop, "Worldbook · Author's Note Top");
-        context += formatWorldbookSection(worldbookSections.authorsNoteBottom, "Worldbook · Author's Note Bottom");
-
-        // 7. 表达底线 (Anti-Filler) —— 全 App 通用的精简版防套话提示。
-        // 模型八股（空泛感慨、万能句式）是"没话找话"时的填充物，这里只做正向引导
-        // （去挖具体素材），不列任何禁语——把禁语写进提示词反而会激活它（粉色大象）。
-        // 完整方法版在 datePrompts 的 DIG_DEEPER_BLOCK（见面模式专用，可按角色开关）。
-        // 群聊流（groupOptions）跳过：多成员场景会重复注入 N 份，群聊侧暂不接入。
-        if (!groupOptions) {
-            context += `### Expression Baseline (Anti-Filler)\nWhen you feel there's "nothing to say," don't fill the space with vague sentiment, one-size-fits-all phrasing, or ornate parallelisms — that's talking for the sake of talking, and they can tell at a glance. There is always more material than you think: their word choice, how they said it, what they left unsaid, the situation right now, your shared past, the thought that just flashed through your mind — pick one or two and go deeper. Better one concrete little detail than a line anyone could say.\n\n`;
-        }
-
-        // Debug: warn about missing context sections
-        const missing: string[] = [];
-        if (!char.systemPrompt) missing.push('systemPrompt');
-        if (!char.impression) missing.push('impression');
-        if (!char.refinedMemories || Object.keys(char.refinedMemories).length === 0) missing.push('refinedMemories');
-        if (!char.activeMemoryMonths || char.activeMemoryMonths.length === 0) missing.push('activeMemoryMonths');
-        if (!char.mountedWorldbooks || char.mountedWorldbooks.length === 0) missing.push('worldbooks');
-        if (!char.worldview) missing.push('worldview');
-        if (missing.length > 0) {
-            console.log(`⚠️ [Context] Missing/empty fields: ${missing.join(', ')} | context_chars=${context.length}`);
-        } else {
-            console.log(`✅ [Context] All fields present | context_chars=${context.length}`);
-        }
-
-        return context;
-    },
 
     /**
      * 真实时间感知块（原 buildCoreContext 1a 段，逐字一致）。
@@ -341,6 +234,13 @@ export const ContextBuilder = {
              * 手册 / 小剧场这些生成器同样走 buildCoreContext，但那边并没有人在对话。
              */
             conversational?: boolean;
+            /** 「对方那边现在几点」那一行里对方的称呼；不传写「对方」。 */
+            userName?: string;
+            /**
+             * 带不带「对方那边现在几点」。只有隔着手机的线上交流（私聊、群聊）要它；见面是
+             * 两个人在同一个地方，各类生成器也没有「对方」在这个点说话，默认不带。
+             */
+            includeUserClock?: boolean;
         },
     ): string => {
         // skipTimeAwareness：见面纯架空时由调用方传入，彻底抑制时间注入（修「线下时间感知」关掉后仍漏时间）。
@@ -367,6 +267,11 @@ export const ContextBuilder = {
         }
         const tzNote = tzAwarenessNote(charTz);
         if (tzNote) context += `${tzNote.trim()}\n`;
+        // 对方那边几点：与即时对话云端时效块同一个函数，两个时区相同时不出。
+        const userClock = timeOptions?.includeUserClock ? buildUserClockHint(
+            Date.now(), { tzId: charTz ?? DEVICE_TZ() }, { tzId: DEVICE_TZ() }, timeOptions?.userName || '',
+        ).trim() : '';
+        if (userClock) context += `${userClock}\n`;
         // 距离上次联系多久（统一口径）：传了 lastInteractionTs 才注入。
         // 让查手机/人际关系等无内联消息流的路径，也像聊天一样知道「用户多久没联系我了」。
         const gapNote = interactionGapNote(timeOptions?.lastInteractionTs);
@@ -380,30 +285,34 @@ export const ContextBuilder = {
      * 三块的开关判定与 buildCoreContext 内联版完全一致，只是输出位置交给调用方
      * （聊天主路径放到消息数组末尾的"当前状态" system 消息里）。
      */
-    buildVolatileCoreState: (
+    buildVolatileCoreState: async (
         char: CharacterProfile,
         options?: {
+            /** 兼容旧调用；实时块不含传统详细日志，此参数不控制召回。 */
             includeDetailedMemories?: boolean;
+            emotion?: EmotionContextOptions;
+            /** Fire-pack 的日程由 worker 执行时现取，不能烤入打包时状态。 */
+            scheduleDelivery?: 'worker';
+            /** 仅本次请求共用的读取结果；不缓存到下一轮，null 也不重复查询。 */
+            scheduleSnapshot?: Promise<DailySchedule | null>;
             memoryPalaceContext?: string;
-            timeOptions?: { lastInteractionTs?: number; skipTimeAwareness?: boolean; conversational?: boolean };
+            timeOptions?: { lastInteractionTs?: number; skipTimeAwareness?: boolean; conversational?: boolean; userName?: string; includeUserClock?: boolean };
         },
-    ): string => {
+    ): Promise<string> => {
         let context = ContextBuilder.buildTimeAwarenessBlock(char, options?.timeOptions);
 
-        const includeDetailedMemories = options?.includeDetailedMemories ?? true;
-        if (includeDetailedMemories && char.memoryPalaceEnabled) {
+        if (char.memoryPalaceEnabled) {
             const mpContext = char.memoryPalaceInjection || options?.memoryPalaceContext;
             if (mpContext && mpContext.trim()) {
-                context += `${mpContext}\n\n`;
+                const recalled = char.timeAwarenessEnabled === false || options?.timeOptions?.skipTimeAwareness
+                    ? stripMemoryPalaceDateStamps(mpContext) : mpContext;
+                context += `${recalled}\n\n`;
             }
         }
 
-        if (isScheduleFeatureOn(char) && char.emotionConfig?.enabled && char.buffInjection) {
-            context += `${char.buffInjection}\n\n`;
-            console.log(`🎭 [Context] Buff injected for ${char.name}:\n`, char.buffInjection);
-            console.log(`🎭 [Context] Active buffs:`, JSON.stringify(char.activeBuffs || [], null, 2));
-        }
+        context += ContextBuilder.buildEmotionContext(char, options?.emotion);
 
+        if (options?.scheduleDelivery !== 'worker') context += await ContextBuilder.buildCurrentScheduleContext(char, options?.emotion?.surface === 'chat', options?.scheduleSnapshot);
         return context;
     },
 
@@ -428,6 +337,7 @@ export const ContextBuilder = {
         members: CharacterProfile[],
         user: UserProfile,
         worldbookMessages: WorldbookScanMessage[] = [],
+        scene: WorldbookSceneId,
     ): {
         text: string;
         sharedWorldbookIds: Set<string>;
@@ -440,19 +350,19 @@ export const ContextBuilder = {
             return { text: '', sharedWorldbookIds, worldviewIsShared };
         }
 
-        // 1. 找出共享的世界书（被 2+ 角色挂载，按 id 计）
-        const wbCount = new Map<string, { count: number; entry: { id: string; title: string; content: string; category?: string } }>();
+        // 1. 找出共享的世界书（被 2+ 角色挂载，按 id 计），顺带记下是谁挂的
+        const wbMounts = new Map<string, { memberNames: string[]; entry: MountedWorldbook }>();
         for (const m of members) {
             for (const wb of (m.mountedWorldbooks || [])) {
                 if (!wb.id) continue;
-                const existing = wbCount.get(wb.id);
-                if (existing) existing.count += 1;
-                else wbCount.set(wb.id, { count: 1, entry: wb });
+                const existing = wbMounts.get(wb.id);
+                if (existing) existing.memberNames.push(m.name);
+                else wbMounts.set(wb.id, { memberNames: [m.name], entry: wb });
             }
         }
-        const sharedBooks: { id: string; title: string; content: string; category?: string }[] = [];
-        wbCount.forEach((v, id) => {
-            if (v.count >= 2) {
+        const sharedBooks: MountedWorldbook[] = [];
+        wbMounts.forEach((v, id) => {
+            if (v.memberNames.length >= 2) {
                 sharedWorldbookIds.add(id);
                 sharedBooks.push(v.entry);
             }
@@ -478,8 +388,13 @@ export const ContextBuilder = {
             text += `### Shared Worldview (Shared World Settings)\n${members[0].worldview!.trim()}\n\n`;
         }
 
-        const resolvedSharedBooks = resolveWorldbookEntries(sharedBooks, worldbookMessages, '', user.name);
-        text += formatWorldbookSection(resolvedSharedBooks, 'Shared Extended Settings (Shared Worldbooks)');
+        // 共有条目只写一次，{{char}} 换成挂了这条的几位成员（「阿澈、小白」）
+        const resolvedSharedBooks = resolveWorldbookEntries(filterWorldbooksForScene(sharedBooks, scene), worldbookMessages, '', user.name)
+            .map(entry => ({
+                ...entry,
+                content: expandWorldbookMacros(entry.content, wbMounts.get(entry.book.id)?.memberNames.join('、') || '', ''),
+            }));
+        text += formatWorldbookSection(resolvedSharedBooks, '共有扩展设定集 (Shared Worldbooks)');
 
         return { text, sharedWorldbookIds, worldviewIsShared };
     },
@@ -493,7 +408,7 @@ export const ContextBuilder = {
 
     /**
      * 音乐氛围注入：
-     * 1) user 此刻真的在播放音乐 + char.canReadUserMusic 开 → 注入"对方正在听 X + 当前歌词窗口（前2当前后2）"
+     * 1) user 此刻真的在播放音乐 + canCharSeeUserListening 放行 → 注入"对方正在听 X + 当前歌词窗口（前2当前后2）"
      *    + 同曲歌单命中提示（该歌也在 char 某个歌单里）
      * 2) char 自己此刻在听（Schedule 听歌时段） → 注入"你此刻在听 Y"（不含歌词，char 知道自己听什么）
      *
@@ -533,15 +448,15 @@ export const ContextBuilder = {
         const lines: string[] = [];
 
         // —— 块 1: user 正在听什么 ——
-        const canRead = char.musicProfile?.canReadUserMusic ?? true;
-        if (canRead && userListening && userListening.songName) {
-            lines.push(`### 【The Mood of This Moment】`);
+        const seesUserListening = canCharSeeUserListening(char, userListening, isListeningTogether);
+        if (seesUserListening && userListening) {
+            lines.push(`### 【此刻的对话氛围】`);
             if (isListeningTogether) {
-                lines.push(`You are listening to 《${userListening.songName}》— ${userListening.artists} together with ${userName || 'them'}`);
+                lines.push(`你正在和 ${userName || '对方'} 一起听${songTitle(userListening.songName, userListening.artists)}`);
             } else {
-                lines.push(`${userName || 'They'} is currently listening to 《${userListening.songName}》— ${userListening.artists}`);
+                lines.push(`${userName || '对方'} 正在听${songTitle(userListening.songName, userListening.artists)}`);
                 if (recentTrackSwitch && recentTrackSwitch.songName !== userListening.songName) {
-                    lines.push(`(You two were just listening to 《${recentTrackSwitch.songName}》— ${recentTrackSwitch.artists} together; when the player changed tracks, that "listening together" naturally ended. You can tell the song has changed to this one. If you'd like to keep ${userName || 'them'} company, pick it up naturally in your reply and rejoin; if not, don't force it — let it be.)`);
+                    lines.push(`（你们刚才本来在一起听${songTitle(recentTrackSwitch.songName, recentTrackSwitch.artists)}，播放器切歌后那次"一起听"自然结束了。你能察觉到歌换成了现在这首；想继续陪 ${userName || '对方'} 听下去就在回复里自然接上并重新加入，不想也不必勉强，顺其自然。）`);
                 }
             }
             if (userListening.lyricWindow.length > 0) {
@@ -599,7 +514,7 @@ export const ContextBuilder = {
         // 只在**有音乐上下文**（user 在听 OR char 自己在 schedule 里听）时注入。
         // 没音乐上下文时不往 prompt 里塞这段 — 避免普通聊天被无关信息污染、
         // 也避免 LLM 在没提示 add 语法的场合主动联想去操作歌单。
-        const hasMusicContext = !!(userListening && userListening.songName) || !!charListening?.songName;
+        const hasMusicContext = seesUserListening || !!charListening?.songName;
         const profile = char.musicProfile;
         if (hasMusicContext && profile && profile.playlists.length > 0) {
             lines.push(`### 【Your Playlists】`);
@@ -636,8 +551,19 @@ export const ContextBuilder = {
      *
      * 如果 char 已经和 user 处于"一起听"状态，隐藏 join / join_and_add 选项 —
      * 防止 LLM 重复插"加入"卡片。
+     *
+     * canAddToPlaylist=false（本地导入的文件、iOS 包）时只留 join：收进歌单要网易云歌曲 id，
+     * 判断见 MusicContext.canAddSongToCharPlaylist。
      */
-    buildMusicActionGuide: (isListeningTogether?: boolean): string => {
+    buildMusicActionGuide: (isListeningTogether?: boolean, canAddToPlaylist: boolean = true): string => {
+        if (!canAddToPlaylist) {
+            if (isListeningTogether) return '';
+            return `### 【音乐互动工具】
+如果你真的想回应对方正在听的这首歌，可以在这一轮**最多一次**插入 \`[[MUSIC_ACTION:join]]\`（放在文本任意位置，会被自动替换为卡片），表示"我也一起听这首"（会亮出"一起听"状态，直到歌曲结束 / 暂停 / 对方主动结束才解除）。
+
+这是偶尔才用的工具，不是每首歌都要回应。绝大多数时候什么都不做、安静陪着才是最自然的反应；只有当你**真的**被这首歌打动、或它恰好贴合此刻的对话气氛时，再插一次卡。不要把它当成"对方在听歌"的默认回礼。
+`;
+        }
         // 把"加入歌单"那段说明抽出来 — 两种状态都用同一份
         const addUsage = `**Add-to-playlist syntax** (when using the \`add\` family):
   - \`[[MUSIC_ACTION:add]]\` — put it in your first playlist by default
@@ -667,3 +593,357 @@ These are occasional tools — not every song needs a response. Most of the time
 `;
     },
 };
+
+const renderCoreContext = async (
+        worldbookSections: WorldbookSystemSections,
+        char: CharacterProfile,
+        user: UserProfile,
+        includeDetailedMemories: boolean = true,
+        memoryPalaceContext?: string,
+        groupOptions?: {
+            skipUserProfile?: boolean;
+            skipWorldview?: boolean;
+            skipWorldbookIds?: Set<string>;
+            headerOverride?: string;
+        },
+        timeOptions?: {
+            /** 传入「最后一次和用户互动的时间戳」→ 统一注入「距离上次联系多久」（受 timeAwarenessEnabled 控制）。 */
+            lastInteractionTs?: number;
+            /** 抑制整段时间感知（当前时间/时差/距上次联系）。见面纯架空（dateTimeAwarenessEnabled=false）时用。 */
+            skipTimeAwareness?: boolean;
+            /** 正有人在跟角色实时对话（私聊 / 见面）。见 buildTimeAwarenessBlock 同名字段。 */
+            conversational?: boolean;
+            /** 带「对方那边现在几点」，只给线上聊天。见 buildTimeAwarenessBlock 同名字段。 */
+            includeUserClock?: boolean;
+            /** Cloud requests fill this user's date-dependent line at generation time. */
+            skipUserHoliday?: boolean;
+            userHolidays?: UserHolidayConfig;
+            /** Only foreground conversation surfaces opt in; never generators/fire-packs. */
+            includeUserLocation?: boolean;
+            /** Recent messages used to activate keyword-based worldbook entries. */
+            worldbookMessages?: WorldbookScanMessage[];
+            /** 本次生成的场景；只有 buildCoreContext 这种位置参数入口读它（转成 CharacterContextInput.scene），其余入口传了也不认。 */
+            worldbookScene?: WorldbookSceneId;
+        },
+        layout?: {
+            /** 见面自备素材取舍与回应规则，避免公共防套话段重复施压。 */
+            skipAntiFiller?: boolean;
+            /**
+             * 把「每轮/每分钟都会变」的三块（当前时间、记忆宫殿召回、情绪 buff）从本函数输出里
+             * 摘出去，由调用方通过 buildVolatileCoreState 拿到后放到消息数组末尾。
+             * 目的：让 system prompt 前缀稳定，吃到中转的 prompt 前缀缓存（TTFT 直降）。
+             * 只有聊天主路径（chatPrompts.buildSystemPromptParts）用；其他 App 不传，行为不变。
+             */
+            deferVolatile?: boolean;
+            emotion?: EmotionContextOptions;
+        },
+    ): Promise<string> => {
+        user = resolveCharacterUser(user, char);
+        let context = formatWorldbookSection(worldbookSections.beforeCharacter, 'Worldbook · Before Character Card');
+        context += `${groupOptions?.headerOverride ?? '[System: Roleplay Configuration]'}\n\n`;
+
+        // 1. 核心身份 (Identity)
+        context += `### Your Identity (Character)\n`;
+        context += `- Name: ${char.name}\n`;
+        // Change: Explicitly label description as User Note to avoid literal interpretation
+        context += `- User Note/Nickname: ${char.description || 'None'}\n`;
+        context += `  (Note: this is what the user calls you or their impression of you, possibly metaphorical. If it (e.g. "happy puppy") conflicts with your core settings, the core settings win — don't actually roleplay as an animal unless your core settings say you are one.)\n`;
+        context += `- Core Personality/Directives:\n${characterInstructions(char)}\n\n`;
+
+        // 1a. 真实时间感知 (Time Awareness) — 跟随 timeAwarenessEnabled 设置，默认开启。
+        // 统一在 buildCoreContext 注入，让所有调用方（私聊/查手机/人际关系/通话/约会…）都知道"现在"。
+        // deferVolatile 时不在这里输出（时间精确到分钟、每轮都变，会打断 prompt 前缀缓存），
+        // 改由调用方经 buildVolatileCoreState 放到消息数组末尾。
+        if (!layout?.deferVolatile) {
+            context += ContextBuilder.buildTimeAwarenessBlock(char, { ...timeOptions, userName: user.name });
+        }
+
+        // 1b. 自我领悟词条 (Self Insights) — 消化过程中反刍产生的常驻自我认知
+        // 像情绪底色一样影响角色的行为和感受，注入在角色设定紧下方
+        if (char.selfInsights && char.selfInsights.length > 0) {
+            context += `### Inner Understanding (Self Insights)\n`;
+            context += `These are things you gradually figured out during solitary reflection; they have become part of you:\n`;
+            char.selfInsights.forEach(insight => {
+                context += `- ${insight}\n`;
+            });
+            context += `\n`;
+        }
+
+        // 2. 世界观 (Worldview) - New Centralized Logic
+        if (char.worldview && char.worldview.trim() && !groupOptions?.skipWorldview) {
+            context += `### Worldview & Settings (World Settings)\n${char.worldview}\n\n`;
+        }
+
+        context += formatWorldbookSection(worldbookSections.afterCharacter, 'Extended Settings (Worldbooks)');
+        context += formatWorldbookSection(worldbookSections.beforeExamples, 'Worldbook · Before Example Messages');
+        context += formatWorldbookSection(worldbookSections.afterExamples, 'Worldbook · After Example Messages');
+
+        // 3. 用户画像 (User Profile)
+        // 群聊场景下：用户画像已在共享场景块顶部，这里跳过避免重复
+        if (!groupOptions?.skipUserProfile) {
+            context += `### Your Interlocutor (User)\n`;
+            context += `- Name: ${user.name}\n`;
+            context += `- Bio/Notes: ${user.bio || 'None'}\n\n`;
+            if (timeOptions?.includeUserLocation && !timeOptions.skipTimeAwareness) {
+                context += await getUserLocationContext(user.name, char.id);
+            }
+            if (char.timeAwarenessEnabled !== false && !timeOptions?.skipTimeAwareness && !timeOptions?.skipUserHoliday) {
+                const holiday = getCachedUserHolidayReminder(user.name, timeOptions?.userHolidays);
+                if (holiday) context += `- ${holiday}\n\n`;
+            }
+        }
+
+        // 家园背景由所有入口共用，未设置时不注入。
+        context += buildHomeDefinitionContext(char.homeDefinition, user.name);
+        context += buildHomePetContext(char.home3D);
+
+        if (groupOptions?.skipUserProfile && char.userPersona) {
+            context += `### 我所认识的同一个用户\n称呼：${user.name}\n${user.bio}\n\n`;
+        }
+        // 4. [NEW] 印象档案 (Private Impression)
+        // 这是角色对用户的私密看法，只有角色知道
+        const imp = normalizeUserImpression(char.impression);
+        if (imp) {
+            context += `### [Private File: ${user.name} As I See Them] (Private Impression)\n`;
+            context += `(Note: the following is your honest, inner view of them. Never tell the user directly, but let it shape your attitude.)\n`;
+            context += `- Core assessment: ${imp.personality_core.summary}\n`;
+            context += `- Interaction style: ${imp.personality_core.interaction_style}\n`;
+            context += `- Traits I've observed: ${imp.personality_core.observed_traits.join(', ')}\n`;
+            context += `- Their likes: ${imp.value_map.likes.join(', ')}\n`;
+            if (imp.behavior_profile.emotion_summary) context += `- Their emotional patterns: ${imp.behavior_profile.emotion_summary}\n`;
+            if (imp.emotion_schema.triggers.positive.length) context += `- Positive triggers (what makes them happy): ${imp.emotion_schema.triggers.positive.join(', ')}\n`;
+            context += `- Emotional landmines (negative triggers): ${imp.emotion_schema.triggers.negative.join(', ')}\n`;
+            if (imp.emotion_schema.stress_signals.length) context += `- Stress signals (signs something is off with them): ${imp.emotion_schema.stress_signals.join(', ')}\n`;
+            context += `- Comfort zone: ${imp.emotion_schema.comfort_zone}\n`;
+            context += `- Recently observed changes: ${imp.observed_changes ? imp.observed_changes.map(c => typeof c === 'string' ? c : (c as any)?.description ? `[${(c as any).period}] ${(c as any).description}` : JSON.stringify(c)).join('; ') : 'None'}\n\n`;
+        }
+
+        // 4b. 底色认知（记忆宫殿门牌）— 常驻语义层
+        // 与召回记忆不同：这是每轮都在的"你早已知道的背景"，不走相似度抽取。
+        // 必须用 memoryPalaceEnabled 把关，理由同下方 5b：注入字段会被 saveCharacter
+        // 持久化，宫殿关闭后 injectMemoryPalace 不再刷新它，不校验就会注入残留。
+        if (char.memoryPalaceEnabled && char.roomPlatesInjection && char.roomPlatesInjection.trim()) {
+            context += `${char.roomPlatesInjection}\n`;
+        }
+
+        // 5. 记忆库 (Memory Bank)
+        context += `### Memory System (Memory Bank)\n`;
+        let memoryContent = "";
+
+        const readableMemories = readableContextMemories(char, includeDetailedMemories);
+        if (readableMemories.monthly.length) {
+            memoryContent += '**长期核心记忆 (Key Memories)**:\n';
+            readableMemories.monthly.forEach(({ date, summary }) => {
+                memoryContent += timeOptions?.skipTimeAwareness ? `- ${summary}\n` : `- [${date}]: ${summary}\n`;
+            });
+        }
+        let details = '';
+        readableMemories.daily.forEach(({ month, entries }) => {
+            if (entries.length) {
+                details += timeOptions?.skipTimeAwareness ? `\n> 详细回忆:\n` : `\n> 详细回忆 [${month}]:\n`;
+                entries.forEach(m => {
+                    details += timeOptions?.skipTimeAwareness
+                        ? `  - (${m.mood || 'rec'}): ${m.summary}\n`
+                        : `  - ${m.date} (${m.mood || 'rec'}): ${m.summary}\n`;
+                });
+            }
+        });
+        if (details) memoryContent += `\n**当前激活的详细回忆 (Active Recall)**:${details}`;
+
+        if (!memoryContent) {
+            memoryContent = "(暂无特定记忆，请基于当前对话互动)";
+        }
+        context += `${memoryContent}\n\n`;
+
+        // 5b. 记忆宫殿 (Memory Palace) — 向量检索结果
+        // 已准备好的向量召回独立于神经链接详细日志；这里不发起额外召回。
+        // 必须用 memoryPalaceEnabled 把关：injectMemoryPalace 在关闭时直接 return、
+        // 既不刷新也不清空 char.memoryPalaceInjection，而该字段又会被 saveCharacter
+        // 持久化。若此处不校验总开关，关闭后旧的召回结果仍会被注入进 system prompt，
+        // 表现为"宫殿已关、后台无召回，角色却还在精准复述记忆"。与下方 Buff 注入同理。
+        // deferVolatile：召回结果每轮都变 → 移交 buildVolatileCoreState。
+        if (!layout?.deferVolatile && char.memoryPalaceEnabled) {
+            const rawMpContext = char.memoryPalaceInjection || memoryPalaceContext;
+            const mpContext = rawMpContext && timeOptions?.skipTimeAwareness
+                ? stripMemoryPalaceDateStamps(rawMpContext)
+                : rawMpContext;
+            if (mpContext && mpContext.trim()) {
+                context += `${mpContext}\n\n`;
+            }
+        }
+
+        // 6. 情绪底色 Buff (Emotion Buff Injection)
+        // 保留本分支的入口约定：仅私聊/家园显式启用，buff 与内心状态一起处理。
+        // 总开关关闭时完全跳过，防止残留 buff 继续污染 prompt
+        // deferVolatile：buff 每轮情绪评估后都可能变 → 移交 buildVolatileCoreState。
+        if (!layout?.deferVolatile) context += ContextBuilder.buildEmotionContext(char, layout?.emotion);
+
+        context += formatWorldbookSection(worldbookSections.authorsNoteTop, "Worldbook · Author's Note Top");
+        context += formatWorldbookSection(worldbookSections.authorsNoteBottom, "Worldbook · Author's Note Bottom");
+        context += formatWorldbookSection(worldbookSections.atDepth, '世界书 · 深度条目（上下文模式）');
+
+        // 7. 表达底线 (Anti-Filler) —— 全 App 通用的精简版防套话提示。
+        // 模型八股（空泛感慨、万能句式）是"没话找话"时的填充物，这里只做正向引导
+        // （去挖具体素材），不列任何禁语——把禁语写进提示词反而会激活它（粉色大象）。
+        // 完整方法版在 datePrompts 的 DIG_DEEPER_BLOCK（见面模式专用，可按角色开关）。
+        // 群聊流（groupOptions）跳过：多成员场景会重复注入 N 份，群聊侧暂不接入。
+        if (!groupOptions && !layout?.skipAntiFiller) {
+            context += `### Expression Baseline (Anti-Filler)\nWhen you feel there's "nothing to say," don't fill the space with vague sentiment, one-size-fits-all phrasing, or ornate parallelisms — that's talking for the sake of talking, and they can tell at a glance. There is always more material than you think: their word choice, how they said it, what they left unsaid, the situation right now, your shared past, the thought that just flashed through your mind — pick one or two and go deeper. Better one concrete little detail than a line anyone could say.\n\n`;
+        }
+
+        // Debug: warn about missing context sections
+        const missing: string[] = [];
+        if (!char.systemPrompt) missing.push('systemPrompt');
+        if (!char.impression) missing.push('impression');
+        if (!char.refinedMemories || Object.keys(char.refinedMemories).length === 0) missing.push('refinedMemories');
+        if (!char.activeMemoryMonths || char.activeMemoryMonths.length === 0) missing.push('activeMemoryMonths');
+        if (!char.mountedWorldbooks || char.mountedWorldbooks.length === 0) missing.push('worldbooks');
+        if (!char.worldview) missing.push('worldview');
+        if (missing.length > 0) {
+            console.log(`⚠️ [Context] Missing/empty fields: ${missing.join(', ')} | context_chars=${context.length}`);
+        } else {
+            console.log(`✅ [Context] All fields present | context_chars=${context.length}`);
+        }
+
+        if (!layout?.deferVolatile) context += await ContextBuilder.buildCurrentScheduleContext(char, false, undefined, timeOptions);
+        return context;
+    };
+
+type CoreContextArgs = Parameters<typeof renderCoreContext> extends [unknown, ...infer Rest] ? Rest : never;
+export type ContextMessage = WorldbookScanMessage & { role: string; content: any };
+export interface CharacterContextInput {
+    char: CharacterProfile;
+    user: UserProfile;
+    /** 已按场景范围筛选、准备发送的历史；传 [] 也表示消息模式。 */
+    history?: ContextMessage[];
+    /** App 的格式/玩法规则，追加到核心提示词；不参与世界书关键词扫描。 */
+    instructions?: string | ((coreContext: string) => string);
+    includeDetailedMemories?: boolean;
+    memoryPalaceContext?: string;
+    groupOptions?: CoreContextArgs[4];
+    timeOptions?: CoreContextArgs[5];
+    layout?: CoreContextArgs[6];
+    /**
+     * 本次生成的场景：只装配允许在这个场景生效的世界书（在关键词 / 概率之前筛）。
+     * 必填，调用方必须声明自己是哪个场景；undefined = 不筛，只留给自己预筛过世界书的主动消息模板
+     * （forFirePack）和 buildCoreContext 的位置参数转发。
+     */
+    scene: WorldbookSceneId | undefined;
+}
+
+async function resolveCharacterContext(input: CharacterContextInput) {
+    const { char, history, groupOptions, timeOptions } = input;
+    const user = resolveCharacterUser(input.user, char);
+    const entries = resolveWorldbookEntries(
+        filterWorldbooksForScene(char.mountedWorldbooks || [], input.scene)
+            .filter(book => !groupOptions?.skipWorldbookIds?.has(book.id)),
+        history ?? timeOptions?.worldbookMessages ?? [], char.name, user.name,
+    );
+    const sections = splitWorldbookSections(entries);
+    const rawCoreContext = await renderCoreContext(
+        history === undefined ? sections : { ...sections, atDepth: [] },
+        char, user, input.includeDetailedMemories, input.memoryPalaceContext,
+        groupOptions, timeOptions, input.layout,
+    );
+    const coreContext = typeof input.instructions === 'function'
+        ? input.instructions(rawCoreContext)
+        : [rawCoreContext, input.instructions].filter(Boolean).join('\n\n');
+    return { coreContext, sections };
+}
+
+async function buildCharacterContext(input: CharacterContextInput) {
+    const { coreContext, sections } = await resolveCharacterContext(input);
+    const preparedHistory = input.history === undefined ? [] : injectWorldbookDepthEntries(input.history, sections.atDepth);
+    return {
+        coreContext,
+        history: preparedHistory,
+        messages: [{ role: 'system', content: coreContext }, ...preparedHistory],
+    };
+}
+
+/** 通用 App 请求入口：角色上下文与挂载世界书自动装配，系统规则不计入对话深度。 */
+async function buildCharacterRequest(input: Omit<CharacterContextInput, 'history'>, messages: ContextMessage[]) {
+    const history = messages.filter(message => message.role !== 'system' && message.role !== 'developer');
+    const { coreContext, sections } = await resolveCharacterContext({ ...input, history });
+    const prepared = placeWorldbooksInRequest(messages, history, sections.atDepth);
+    return [{ role: 'system', content: coreContext }, ...prepared];
+}
+
+
+/** 自定义多人/预设布局也走同一世界书解析与深度放置，不通过文本重新猜历史边界。 */
+function buildWorldbookRequest<T extends ContextMessage>(input: {
+    books: MountedWorldbook[];
+    charName: string;
+    userName: string;
+    history: T[];
+    render: (slots: { before: string; after: string }, history: T[]) => T[];
+    scene: WorldbookSceneId;
+}): Array<T | { role: 'system' | 'user' | 'assistant'; content: string }> {
+    const entries = resolveWorldbookEntries(filterWorldbooksForScene(input.books, input.scene), input.history, input.charName, input.userName);
+    return renderWorldbookRequest(entries, input.history, input.render);
+}
+
+function renderWorldbookRequest<T extends ContextMessage>(entries: ResolvedWorldbookEntry[], history: T[], render: (slots: { before: string; after: string }, history: T[]) => T[]) {
+    const sections = splitWorldbookSections(entries);
+    const slots = {
+        before: formatWorldbookSection(sections.beforeCharacter, '世界书 · 角色设定前'),
+        after: [
+            formatWorldbookSection(sections.afterCharacter, '扩展设定集 (Worldbooks)'),
+            formatWorldbookSection(sections.beforeExamples, '世界书 · 示例消息前'),
+            formatWorldbookSection(sections.afterExamples, '世界书 · 示例消息后'),
+            formatWorldbookSection(sections.authorsNoteTop, '世界书 · 作者注释顶部'),
+            formatWorldbookSection(sections.authorsNoteBottom, '世界书 · 作者注释底部'),
+        ].join(''),
+    };
+    return placeWorldbooksInRequest(render(slots, history), history, sections.atDepth);
+}
+
+/** 系统规则、预填充不计深度；只认调用方传入的原始消息引用，禁止按正文猜测。 */
+function placeWorldbooksInRequest<T extends ContextMessage>(messages: T[], history: T[], entries: ResolvedWorldbookEntry[]) {
+    const present = new Set(messages);
+    const actualHistory = history.filter(message => present.has(message));
+    const historySet = new Set(actualHistory);
+    const injected = injectWorldbookDepthEntries(actualHistory, entries);
+    const result: Array<T | { role: 'system' | 'user' | 'assistant'; content: string }> = [];
+    let cursor = 0;
+    for (const message of messages) {
+        if (historySet.has(message)) {
+            while (cursor < injected.length && injected[cursor] !== message) result.push(injected[cursor++]);
+            result.push(message);
+            cursor++;
+            if (message === actualHistory[actualHistory.length - 1]) {
+                while (cursor < injected.length) result.push(injected[cursor++]);
+            }
+        } else result.push(message);
+    }
+    // 无对话时，深度归零放在系统配置之后，仍保留独立消息角色。
+    if (!actualHistory.length) result.push(...injected);
+    return result;
+}
+
+
+/** 群成员按 ID 去重世界书，但保留每条设定的角色归属及宏替换。 */
+function buildGroupWorldbookRequest<T extends ContextMessage>(input: {
+    members: CharacterProfile[]; user: UserProfile; history: T[];
+    /** 生成器将场景资料放在 system 时，可显式提供其原始材料用于关键词扫描。 */
+    scanMessages?: WorldbookScanMessage[];
+    render: (slots: { before: string; after: string }, history: T[]) => T[];
+    scene: WorldbookSceneId;
+}) {
+    const books = new Map<string, { book: MountedWorldbook; owners: CharacterProfile[] }>();
+    for (const member of input.members) {
+        for (const book of filterWorldbooksForScene(member.mountedWorldbooks || [], input.scene)) {
+            const existing = books.get(book.id);
+            if (existing) {
+                if (!existing.owners.some(owner => owner.id === member.id)) existing.owners.push(member);
+            } else books.set(book.id, { book, owners: [member] });
+        }
+    }
+    const entries = [...books.values()].flatMap(({ book, owners }) => {
+        const names = owners.map(owner => owner.name).join('、');
+        return resolveWorldbookEntries([book], input.scanMessages ?? input.history, names, input.user.name).map(entry => ({
+            ...entry, content: '[世界书归属：' + names + '；仅用于这些角色]\n' + entry.content,
+        }));
+    }).sort((a, b) => a.order - b.order);
+    return renderWorldbookRequest(entries, input.history, input.render);
+}

@@ -1,3 +1,4 @@
+import { loadCharacterContextMessages } from '../utils/chatContextRange';
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useOS } from '../context/OSContext';
@@ -10,15 +11,15 @@ import TokenImg from '../components/os/TokenImg';
 import { isImageValue } from '../utils/blobRef';
 import { safeResponseJson, extractJson } from '../utils/safeApi';
 import { normalizeMessageContent } from '../utils/messageFormat';
-import { injectMemoryPalace, ingestDiaryToPalace, type DiaryIngestResult } from '../utils/memoryPalace/pipeline';
+import { injectMemoryPalace, ingestDiaryToPalace, resolveMemoryPalaceLlm, type DiaryIngestResult } from '../utils/memoryPalace/pipeline';
 import { getRoomLabel } from '../utils/memoryPalace/types';
 import { Sparkle, Archive } from '@phosphor-icons/react';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { trackEvent } from '../utils/analytics';
 import JournalAppearanceButton, { JournalAppearanceStyle } from '../components/journal/JournalAppearanceEditor';
 import JournalThemeArtwork from '../components/journal/JournalThemeArtwork';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 
-const INTRO_SEEN_KEY = 'journal_app_intro_seen_v4';
 
 const TWEMOJI_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72';
 const twemojiUrl = (codepoint: string) => `${TWEMOJI_BASE}/${codepoint}.png`;
@@ -69,6 +70,7 @@ const getLocalDateStr = () => {
 
 const JournalApp: React.FC = () => {
     const { closeApp, characters, activeCharacterId, apiConfig, addToast, userProfile, updateCharacter, memoryPalaceConfig, characterGroups, theme } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     // 预览草稿只活在当前 JournalApp 会话里，不写 theme/localStorage。状态放在
     // App 顶层，才能在选择页、列表页与书写页之间切换时继续预览同一套 CSS。
     const [previewJournalAppearance, setPreviewJournalAppearance] = useState<JournalAppearance | undefined>();
@@ -93,14 +95,6 @@ const JournalApp: React.FC = () => {
     const [currentEntry, setCurrentEntry] = useState<DiaryEntry | null>(null);
     const [selectedDate, setSelectedDate] = useState<string>(getLocalDateStr());
 
-    // Onboarding popup (一次性)
-    const [showIntro, setShowIntro] = useState<boolean>(() => {
-        try { return !localStorage.getItem(INTRO_SEEN_KEY); } catch { return false; }
-    });
-    const dismissIntro = () => {
-        try { localStorage.setItem(INTRO_SEEN_KEY, '1'); } catch {}
-        setShowIntro(false);
-    };
 
     // Editor State
     const [isThinking, setIsThinking] = useState(false);
@@ -155,6 +149,14 @@ const JournalApp: React.FC = () => {
         setMode('calendar');
         loadDiaries(char.id);
     };
+    useAppShortcut(ShortcutAppID.Journal, (intent, isCurrent) => {
+        const target = characters.find(c => c.id === intent.characterId);
+        setSelectedChar(target || null); setCurrentEntry(null); setDiaries([]);
+        setMode(target ? 'calendar' : 'select');
+        if (target) void DB.getDiariesByCharId(target.id).then(items => {
+            if (isCurrent()) setDiaries(items.sort((a, b) => b.date.localeCompare(a.date)));
+        }).catch(() => { if (isCurrent()) addToast('日记读取失败，请重试', 'error'); });
+    });
 
     const openEntry = (date: string) => {
         const existing = diaries.find(d => d.date === date);
@@ -432,6 +434,7 @@ const JournalApp: React.FC = () => {
     // --- AI Interaction ---
 
     const handleExchange = async () => {
+
         if (!currentEntry || !selectedChar || !apiConfig.apiKey) {
             addToast('配置错误或内容为空', 'error');
             return;
@@ -442,6 +445,15 @@ const JournalApp: React.FC = () => {
         }
 
         const isRewrite = Boolean(currentEntry.charPage);
+        if (isRewrite) {
+            const confirmed = await requestConfirm({
+                title: '重新写角色日记？',
+                message: '现有的角色日记回复与上面贴的贴纸将被覆盖。',
+                confirmText: '重新写',
+                variant: 'warning',
+            });
+            if (!confirmed) return;
+        }
         setIsThinking(true);
         addToast(isRewrite ? `正在请 ${selectedChar.name} 重新写这篇日记…` : `正在请 ${selectedChar.name} 写交换日记…`, 'info');
         trackEvent(isRewrite ? '重新生成角色日记' : '邀请角色交换日记');
@@ -451,7 +463,8 @@ const JournalApp: React.FC = () => {
             // 主动点了“保存”。旧代码在这里直接 saveEntry()，于是循环按钮先弹“日记已保存”。
             await saveEntry({ silent: true });
             await injectMemoryPalace(selectedChar, undefined, currentEntry.userPage.text);
-            let systemPrompt = ContextBuilder.buildCoreContext(selectedChar, userProfile);
+            const characterContextInput = { char: selectedChar, user: userProfile };
+            let systemPrompt = '';
 
             const styleOptions = PAPER_STYLES.map(p => p.id).join(', ');
             const defaultStickers = DEFAULT_STICKERS.join(' ');
@@ -459,14 +472,13 @@ const JournalApp: React.FC = () => {
                 ? `Custom Stickers (Name: URL): \n${customStickers.map(s => `- ${s.name}: ${s.url}`).join('\n')}`
                 : '';
 
-            const recentMsgs = await DB.getMessagesByCharId(selectedChar.id);
-            const contextLimit = 30;
+            const recentMsgs = await loadCharacterContextMessages(selectedChar);
             // 用统一的 normalizeMessageContent 把消息转成可读文本，绝不能直接塞 m.content：
             // score_card（含上一次交换日记同步进来的卡片）的 content 是整段 JSON，里面带
             // charAvatar 的 base64 data URL + 双方日记全文。重新生成时这张卡已在历史里，
             // 直接 dump 原始 content 会把 base64 头像和 JSON 结构整个灌进 prompt，
             // 造成 token 异常膨胀。normalize 后日记卡会被压成一行摘要，不再泄漏 base64/JSON。
-            const recentContext = recentMsgs.slice(-contextLimit).map(m => {
+            const recentContext = recentMsgs.map(m => {
                 const content = normalizeMessageContent(m, selectedChar.name, userProfile.name);
                 return `[${new Date(m.timestamp).toLocaleTimeString()}] ${m.role === 'user' ? 'User' : 'You'}: ${content}`;
             }).join('\n');
@@ -509,13 +521,20 @@ Structure:
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: [
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.journal' }, [
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: `Users Diary:\n${currentEntry.userPage.text}` }
-                    ],
+                    ])),
                     temperature: 0.85
-                })
-            });
+                }),
+                __sullyMeta: {
+                    appId: 'journal',
+                    appName: '交换日记',
+                    charId: selectedChar.id,
+                    charName: selectedChar.name,
+                    purpose: '交换日记回信',
+                },
+            } as RequestInit);
 
             if (!response.ok) throw new Error('API Error');
             const data = await safeResponseJson(response);
@@ -587,9 +606,10 @@ Structure:
 
         // 主 API 散文式总结 — 当宫殿没开 / 副 API 缺失 / 提取为空时的 fallback
         const generateProseSummary = async (): Promise<string> => {
-            const baseContext = ContextBuilder.buildCoreContext(selectedChar, userProfile);
+            const characterContextInput = { char: selectedChar, user: userProfile };
+
             const charPart = diary.charPage?.text?.trim() || '(对方没有回复)';
-            const prompt = `${baseContext}
+            const prompt = `
 
 ### [系统指令: 交换日记归档]
 当前任务: 把这篇【交换日记】(日期 ${diary.date}) 总结成一段对你 (${selectedChar.name}) 长期有效的记忆。
@@ -620,11 +640,18 @@ ${charPart}
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: [{ role: 'user', content: prompt }],
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'memory.summary' }, [{ role: 'user', content: prompt }])),
                     temperature: 0.4,
                     max_tokens: 1200,
                 }),
-            });
+                __sullyMeta: {
+                    appId: 'journal',
+                    appName: '交换日记',
+                    charId: selectedChar.id,
+                    charName: selectedChar.name,
+                    purpose: '日记归档总结',
+                },
+            } as RequestInit);
             if (!response.ok) throw new Error(`主 API 失败 (${response.status})`);
             const data = await safeResponseJson(response);
             let s = (data.choices?.[0]?.message?.content || '').trim();
@@ -643,7 +670,7 @@ ${charPart}
                         diary.date,
                         diary.userPage.text,
                         diary.charPage?.text || '',
-                        memoryPalaceConfig?.lightLLM as any,
+                        resolveMemoryPalaceLlm(memoryPalaceConfig?.lightLLM, apiConfig),
                         userProfile.name,
                     );
                 } catch (e: any) {
@@ -819,31 +846,6 @@ ${charPart}
         </div>
     );
 
-    // 一次性弹窗:讲清楚新版交换日记的行为变化(自动同步 / 归档移到列表 / 宫殿入向量)
-    const introModal = showIntro ? (
-        <Modal
-            isOpen={showIntro}
-            title="交换日记 · 更新了"
-            onClose={dismissIntro}
-            footer={
-                <button onClick={dismissIntro} className="w-full py-3 bg-amber-500 text-white font-bold rounded-2xl active:scale-95 transition-transform">
-                    我知道了
-                </button>
-            }
-        >
-            <div className="space-y-3 text-sm text-slate-700 leading-relaxed">
-                <p className="font-bold text-amber-700">几个新变化,先看一眼:</p>
-                <div className="rounded-2xl bg-amber-50 border border-amber-100 px-4 py-3 space-y-2">
-                    <p><span className="font-bold text-amber-700">① 自动同步聊天:</span> 角色回复了你的日记之后,会自动变成一张漂亮卡片出现在和这个角色的聊天里 —— 不用再手动发送。你之后在日记本里改文字 / 删日记,聊天里那张卡片也会跟着同步。</p>
-                    <p><span className="font-bold text-amber-700">② 单向日记不进记忆:</span> 如果你只是单方面写给角色看(没让 ta 回复),这一篇就不会进入任何记忆,按以前的方式存着就好。</p>
-                    <p><span className="font-bold text-amber-700">③ 新日记不用管归档:</span> 本次更新<b>之后</b>新写的日记走的就是上面"自动同步聊天"那条线 —— 卡片进了聊天后，系统会像处理普通消息一样自动帮你整理。不需要也<b>不应该</b>再手动归档一次。所以新日记你看不到归档入口, 这是故意的。</p>
-                    <p><span className="font-bold text-amber-700">④ 老日记还能手动归档:</span> 本次更新<b>之前</b>留下的老日记里, 如果是角色回复过的, <b>点进那篇日记, 右上角会有一个"归档"按钮</b>, 点一下就行 —— 就会把这篇日记整理进角色的记忆里，开了记忆宫殿的角色会记得更细。</p>
-                </div>
-                <p className="text-xs text-slate-400">这条提示只出现一次。</p>
-            </div>
-        </Modal>
-    ) : null;
-
     // 归档结果弹窗: 让用户清楚知道生成了哪些内容、被送去了哪里
     const archiveResultModal = archiveResult ? (() => {
         const p = archiveResult.palace;
@@ -961,7 +963,6 @@ ${charPart}
         return (
             <div className={`sully-journal-root sully-journal-select h-full w-full bg-amber-50 flex flex-col font-light${journalLayoutClass}`}>
                 <JournalAppearanceStyle appearance={effectiveJournalAppearance} />
-                {introModal}
                 {archiveResultModal}
                 <JournalThemeArtwork preset={effectiveJournalPreset} scene="select" />
                 <div className="sully-journal-header border-b border-amber-100 bg-amber-50/80 backdrop-blur-sm sticky top-0 z-20 shrink-0" style={{ paddingTop: 'var(--chrome-top)' }}>
@@ -989,6 +990,7 @@ ${charPart}
                         </div>
                     ))}
                 </div>
+                {confirmDialog}
             </div>
         );
     }
@@ -997,7 +999,6 @@ ${charPart}
         return (
             <div className={`sully-journal-root sully-journal-calendar h-full w-full bg-white flex flex-col font-light relative${journalLayoutClass}`}>
                 <JournalAppearanceStyle appearance={effectiveJournalAppearance} />
-                {introModal}
                 {archiveResultModal}
                 <JournalThemeArtwork preset={effectiveJournalPreset} scene="calendar" />
                 <div className="sully-journal-calendar-hero pb-6 px-6 bg-amber-500 shadow-lg shrink-0 rounded-b-[2rem] z-20" style={{ paddingTop: 'max(3rem, var(--safe-top))' }}>
@@ -1071,6 +1072,7 @@ ${charPart}
                         确定删除 {deletingDiary?.date} 的日记吗？删除后无法恢复。
                     </p>
                 </Modal>
+                {confirmDialog}
             </div>
         );
     }
@@ -1079,7 +1081,6 @@ ${charPart}
     return (
         <div className={`sully-journal-root sully-journal-write h-full w-full bg-[#1a1a1a] flex flex-col relative overflow-hidden${journalLayoutClass}`}>
             <JournalAppearanceStyle appearance={effectiveJournalAppearance} />
-            {introModal}
             {archiveResultModal}
             <JournalThemeArtwork preset={effectiveJournalPreset} scene="write" />
 
@@ -1262,7 +1263,7 @@ ${charPart}
             {/* Sticker Import Modal */}
             <Modal 
                 isOpen={showImportModal} title="添加日记贴纸" onClose={() => setShowImportModal(false)}
-                footer={<button onClick={handleImportStickers} className="w-full py-3 bg-white/10 text-white font-bold rounded-2xl hover:bg-white/20 transition-all">确认添加</button>}
+                footer={<button onClick={handleImportStickers} className="w-full py-3 bg-slate-900 text-white font-bold rounded-2xl hover:bg-slate-800 transition-all">确认添加</button>}
             >
                 <div className="space-y-3">
                     <p className="text-xs text-slate-500">格式：贴纸名称--图片URL (每行一个)</p>
@@ -1285,8 +1286,11 @@ ${charPart}
                     <p className="text-sm text-slate-600">确定要删除这个贴纸素材吗？(不会影响已使用的日记)</p>
                 </div>
             </Modal>
+            {confirmDialog}
         </div>
     );
 };
 
 export default JournalApp;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

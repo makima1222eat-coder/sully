@@ -1,322 +1,53 @@
+import { renderContent } from './renderChatText';
+import { ChatLocationPin } from './ChatLocationPin';
+import { SullyHelpCard } from './SullyHelpCard';
+import { BUILTIN_SULLY_ID } from '../../utils/sullyIdentity';
+import { avatarDecorationImageStyle, isAnniversaryFrame } from '../../utils/anniversaryGifts';
 
 
 
-import React, { useEffect, useRef, useState } from 'react';
-import { Message, ChatTheme } from '../../types';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import ChatSendProgress from './ChatSendProgress';
+import ChatAvatarTimestamp, { AVATAR_TIMESTAMP_HEIGHT, ChatDayDivider } from './ChatAvatarTimestamp';
+import GroupTopicDate from './GroupTopicDate';
+import type { ChatSendPhase } from '../../utils/chatSendProgress';
+import { createPortal } from 'react-dom';
+const AivenFishSaleReceipt = React.lazy(() => import('../../apps/vrWorld/AivenFishSaleReceipt').then(module => ({ default: module.AivenFishSaleReceipt })));
+import { Message, ChatTheme, type OSTheme } from '../../types';
 import InnerVoiceBubble from './InnerVoiceBubble';
 import { phoneFieldToText } from '../../utils/phoneEvidence';
 import { tryParseLifeSimResetCard } from '../../utils/lifeSimChatCard';
 import { VALID_INTERJECTION_TAGS, cleanVoiceMarkupForDisplay } from '../../utils/minimaxTts';
 import { stripFishCuesForDisplay } from '../../utils/fishAudioTts';
 import { formatStatCount } from '../../utils/videoParser';
+import { buildXhsNoteLink } from '../../utils/xhsNoteLink';
 import { trackEvent } from '../../utils/analytics';
 import { resolveBubbleCornerRadii, shouldHideBubbleTail } from '../../utils/bubbleAppearance';
+import { formatChatTimeDivider, formatChatTimestamp } from '../../utils/chatMessageGrouping';
+import { isReducedBlurActive } from '../../utils/blurPolicy';
 import { isImageValue, useBlobRefUrl } from '../../utils/blobRef';
 import { buildReplySnapshotContent } from '../../utils/applyAssistantPostProcessing';
+import { stripLeakedSourceTags } from '../../utils/sanitize';
 import TokenImg from '../os/TokenImg';
+import EmojiImage from './EmojiImage';
+import ChatImage from './ChatImage';
+import { SARSpeechSwitch } from '../sar/SARSpeechSwitch';
 import McdCard from './McdCard';
 import HtmlCard from './HtmlCard';
 import LuckinCard from './LuckinCard';
 import LuckinCheckoutCard from './LuckinCheckoutCard';
 import QixiEventCardView from './QixiEventCard';
 
-// 思考链卡片支持的 12 种风格预设 — 同时被 MessageItem 与 ThinkingChainSettingsModal 复用
-export type ThinkingChainStyleId = 'echo' | 'whisper' | 'minimal' | 'ink' | 'neon' | 'terminal' | 'stellar' | 'tama' | 'pixel' | 'muji' | 'ins' | 'custom';
-export interface ThinkingChainStyleSpec {
-    bg: string;            // 卡片背景（可以是 CSS gradient）
-    border: string;        // 边框色
-    accent: string;        // 标题/装饰点缀
-    text: string;          // 正文颜色
-    subtext: string;       // 副标题/状态文字
-    glow?: string;         // 右上角微光 radial 颜色（可选）
-    fadeColor?: string;    // 展开滚动区上下软渐变颜色（可选）
-    fontFamily: string;    // 正文字体
-    showCorners: boolean;  // 四角装饰括号
-    showDivider: boolean;  // 标题下分隔线
-    titleZh: string;       // 中文标题
-    titleEn: string;       // 英文副标题
-    listenLabel: string;   // 折叠态右侧文字
-    silenceLabel: string;  // 展开态右侧文字
-    quoteLeft: string;     // 折叠态首句左引号
-    quoteRight: string;    // 折叠态首句右引号
-    italic: boolean;       // 是否斜体
-    radius: string;        // 圆角
-    /** 边框宽度（默认 1px）——像素框/电子鸡壳等拟态风格用粗框 */
-    borderWidth?: string;
-    /** 卡片投影完全覆盖（不设则走 glow 默认逻辑）——硬像素影/ins 软影/机壳圈 */
-    cardShadow?: string;
-    /** 卡片内部整面覆盖层：扫描线（CRT）/ 点阵（液晶屏） */
-    overlay?: 'scanlines' | 'dotMatrix';
-    /** 破格装饰：溢出卡片边框的风格化元素（印章/霓虹括角/终端红绿灯/星子/机壳按钮…），由 PsycheDecor 渲染 */
-    decoKind?: 'inkSeal' | 'neonGlitch' | 'termHud' | 'starScatter' | 'tamaShell' | 'pixelArrow' | 'insHeart';
-}
-
-const SERIF = '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "STKaiti", "KaiTi", serif';
-const SANS = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif';
-const MONO = '"JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, "Courier New", monospace';
-const PIXEL = '"Zpix", "Fusion Pixel 12px", "DotGothic16", "Silver", "Courier New", monospace';
-
-export const THINKING_CHAIN_PRESETS: Record<Exclude<ThinkingChainStyleId, 'custom'>, ThinkingChainStyleSpec> = {
-    echo: {
-        bg: 'linear-gradient(135deg, #2a1f3d 0%, #1d1530 45%, #2a1834 100%)',
-        border: 'rgba(201, 169, 106, 0.35)',
-        accent: '#c9a96a',
-        text: '#e9d9b8',
-        subtext: 'rgba(233, 217, 184, 0.62)',
-        glow: 'rgba(201, 169, 106, 0.28)',
-        fadeColor: '#1d1530',
-        fontFamily: SERIF,
-        showCorners: true,
-        showDivider: true,
-        titleZh: '心象',
-        titleEn: 'PSYCHE',
-        listenLabel: '凝望',
-        silenceLabel: '移开视线',
-        quoteLeft: '「',
-        quoteRight: '」',
-        italic: true,
-        radius: '4px',
-    },
-    whisper: {
-        bg: 'linear-gradient(135deg, rgba(251, 247, 242, 0.96) 0%, rgba(245, 238, 247, 0.86) 50%, rgba(248, 240, 240, 0.92) 100%)',
-        border: 'rgba(216, 196, 200, 0.55)',
-        accent: '#9a7d83',
-        text: '#5b4b50',
-        subtext: 'rgba(154, 125, 131, 0.7)',
-        glow: 'rgba(212, 184, 192, 0.35)',
-        fadeColor: '#fbf7f2',
-        fontFamily: SERIF,
-        showCorners: false,
-        showDivider: true,
-        titleZh: '心象',
-        titleEn: 'PSYCHE',
-        listenLabel: '凝望',
-        silenceLabel: '移开视线',
-        quoteLeft: '「',
-        quoteRight: '」',
-        italic: true,
-        radius: '14px',
-    },
-    minimal: {
-        bg: '#ffffff',
-        border: 'rgba(15, 23, 42, 0.12)',
-        accent: '#475569',
-        text: '#1e293b',
-        subtext: 'rgba(71, 85, 105, 0.6)',
-        fadeColor: '#ffffff',
-        fontFamily: SANS,
-        showCorners: false,
-        showDivider: false,
-        titleZh: '心象',
-        titleEn: 'PSYCHE',
-        listenLabel: '凝望',
-        silenceLabel: '移开视线',
-        quoteLeft: '"',
-        quoteRight: '"',
-        italic: false,
-        radius: '10px',
-    },
-    ink: {
-        bg: 'linear-gradient(160deg, #f9f6ee 0%, #f2ecdf 60%, #ece4d4 100%)',
-        border: 'rgba(70, 60, 48, 0.28)',
-        accent: '#4a4238',
-        text: '#3d3830',
-        subtext: 'rgba(74, 66, 56, 0.55)',
-        fadeColor: '#f4efe3',
-        fontFamily: SERIF,
-        showCorners: false,
-        showDivider: true,
-        titleZh: '墨迹',
-        titleEn: 'INK',
-        listenLabel: '展卷',
-        silenceLabel: '收卷',
-        quoteLeft: '「',
-        quoteRight: '」',
-        italic: false,
-        radius: '2px',
-        decoKind: 'inkSeal',
-    },
-    neon: {
-        bg: 'linear-gradient(135deg, #0b1026 0%, #10173a 55%, #1a0f2e 100%)',
-        border: 'rgba(94, 234, 212, 0.4)',
-        accent: '#5eead4',
-        text: '#c8f4ff',
-        subtext: 'rgba(94, 234, 212, 0.6)',
-        glow: 'rgba(94, 234, 212, 0.32)',
-        fadeColor: '#10173a',
-        fontFamily: SANS,
-        showCorners: true,
-        showDivider: false,
-        titleZh: '脑域',
-        titleEn: 'NEURO-LINK',
-        listenLabel: '接入',
-        silenceLabel: '断开',
-        quoteLeft: '⟨',
-        quoteRight: '⟩',
-        italic: false,
-        radius: '8px',
-        overlay: 'scanlines',
-        decoKind: 'neonGlitch',
-    },
-    terminal: {
-        bg: '#0b120d',
-        border: 'rgba(74, 222, 128, 0.35)',
-        accent: '#4ade80',
-        text: '#a7e8b4',
-        subtext: 'rgba(74, 222, 128, 0.55)',
-        glow: 'rgba(74, 222, 128, 0.18)',
-        fadeColor: '#0b120d',
-        fontFamily: MONO,
-        showCorners: false,
-        showDivider: true,
-        titleZh: '内核',
-        titleEn: 'KERNEL.LOG',
-        listenLabel: 'tail -f',
-        silenceLabel: '^C',
-        quoteLeft: '$ ',
-        quoteRight: '',
-        italic: false,
-        radius: '6px',
-        decoKind: 'termHud',
-    },
-    stellar: {
-        bg: 'linear-gradient(180deg, #0d1b2a 0%, #16263c 60%, #22344e 100%)',
-        border: 'rgba(168, 199, 250, 0.35)',
-        accent: '#a8c7fa',
-        text: '#dce8ff',
-        subtext: 'rgba(168, 199, 250, 0.62)',
-        glow: 'rgba(168, 199, 250, 0.3)',
-        fadeColor: '#16263c',
-        fontFamily: SERIF,
-        showCorners: false,
-        showDivider: true,
-        titleZh: '星语',
-        titleEn: 'STELLAR',
-        listenLabel: '仰望',
-        silenceLabel: '垂眸',
-        quoteLeft: '「',
-        quoteRight: '」',
-        italic: true,
-        radius: '12px',
-        decoKind: 'starScatter',
-    },
-    // 拓麻歌子：粉壳 + 液晶点阵屏，框本身拟态成电子宠物机
-    tama: {
-        bg: 'linear-gradient(180deg, #d6e2c2 0%, #c8d6b0 100%)',
-        border: '#f2a5c4',
-        accent: '#44562f',
-        text: '#3f5230',
-        subtext: 'rgba(68, 86, 47, 0.6)',
-        fadeColor: '#cfdbb9',
-        fontFamily: PIXEL,
-        showCorners: false,
-        showDivider: true,
-        titleZh: '心宠',
-        titleEn: 'TMGC-LOG',
-        listenLabel: '喂食',
-        silenceLabel: '哄睡',
-        quoteLeft: '▶',
-        quoteRight: '',
-        italic: false,
-        radius: '16px',
-        borderWidth: '3px',
-        cardShadow: '0 0 0 3px rgba(242, 165, 196, 0.35), 0 3px 8px rgba(120, 80, 100, 0.18)',
-        overlay: 'dotMatrix',
-        decoKind: 'tamaShell',
-    },
-    // 像素：JRPG 对话框，白粗框 + 硬像素投影
-    pixel: {
-        bg: '#23255e',
-        border: '#ffffff',
-        accent: '#ffd75e',
-        text: '#f2f3ff',
-        subtext: 'rgba(242, 243, 255, 0.65)',
-        fadeColor: '#23255e',
-        fontFamily: PIXEL,
-        showCorners: false,
-        showDivider: false,
-        titleZh: '任务',
-        titleEn: 'QUEST.LOG',
-        listenLabel: '继续',
-        silenceLabel: '合上',
-        quoteLeft: '『',
-        quoteRight: '』',
-        italic: false,
-        radius: '2px',
-        borderWidth: '3px',
-        cardShadow: '4px 4px 0 rgba(0, 0, 0, 0.4)',
-        decoKind: 'pixelArrow',
-    },
-    // 性冷淡：暖灰米白、细线、留白，什么装饰都不要
-    muji: {
-        bg: '#f7f6f3',
-        border: 'rgba(60, 60, 54, 0.14)',
-        accent: '#8a8a84',
-        text: '#4d4d48',
-        subtext: 'rgba(90, 90, 84, 0.5)',
-        fadeColor: '#f7f6f3',
-        fontFamily: SANS,
-        showCorners: false,
-        showDivider: true,
-        titleZh: '独白',
-        titleEn: 'MONOLOGUE',
-        listenLabel: '展开',
-        silenceLabel: '收起',
-        quoteLeft: '',
-        quoteRight: '',
-        italic: false,
-        radius: '6px',
-    },
-    // ins：白卡软影 feed 风，右上一颗小红心
-    ins: {
-        bg: '#ffffff',
-        border: 'rgba(0, 0, 0, 0.07)',
-        accent: '#e1306c',
-        text: '#262626',
-        subtext: '#8e8e8e',
-        fadeColor: '#ffffff',
-        fontFamily: SANS,
-        showCorners: false,
-        showDivider: false,
-        titleZh: '碎碎念',
-        titleEn: 'STORIES',
-        listenLabel: '查看',
-        silenceLabel: '收起',
-        quoteLeft: '“',
-        quoteRight: '”',
-        italic: false,
-        radius: '16px',
-        cardShadow: '0 4px 16px rgba(0, 0, 0, 0.07)',
-        decoKind: 'insHeart',
-    },
-};
-
-export function resolveThinkingChainStyle(
-    styleId?: ThinkingChainStyleId,
-    customColors?: { bg?: string; accent?: string; text?: string },
-): ThinkingChainStyleSpec {
-    if (styleId === 'custom') {
-        const bg = customColors?.bg || '#1f2937';
-        const accent = customColors?.accent || '#fbbf24';
-        const text = customColors?.text || '#f1f5f9';
-        return {
-            ...THINKING_CHAIN_PRESETS.echo,
-            bg,
-            border: accent,
-            accent,
-            text,
-            subtext: text,
-            glow: accent,
-            fadeColor: bg,
-            titleZh: '心象',
-            titleEn: 'PSYCHE',
-            listenLabel: '凝望',
-            silenceLabel: '移开视线',
-        };
-    }
-    return THINKING_CHAIN_PRESETS[styleId || 'echo'] || THINKING_CHAIN_PRESETS.echo;
-}
-
+import {SERIF, resolveThinkingChainStyle, type ThinkingChainStyleId, type ThinkingChainStyleSpec} from '../../utils/psycheAppearance';
+export {THINKING_CHAIN_PRESETS,resolveThinkingChainStyle} from '../../utils/psycheAppearance';
+export type {ThinkingChainStyleId,ThinkingChainStyleSpec} from '../../utils/psycheAppearance';
+import {ChatCardSurface} from './ChatCardSurface';
+import {FriendFeedNote} from './FriendFeedNote';
+import { ChatTranslationText } from './ChatSubtitleLayer';
+import type { ChatTranslationStyle } from '../../utils/chatTranslationStyle';
+import FriendFeedShareCard from './FriendFeedShareCard';
+import ThinkingActionsMenu from './ThinkingActionsMenu';
+import { readThinkingTranslation, thinkingTranslationPairs, type ThinkingTranslation } from '../../utils/thinkingTranslation';
 // 心象卡片的「破格」装饰：溢出卡片边框的风格化元素。
 // 必须渲染在卡片（overflow-hidden）的兄弟层、且父容器 relative + 不裁剪，才能真的探出边框。
 // 被 ThinkingChainBlock 与设置弹窗的 StylePreview 共用；compact 用于迷你预览缩小尺寸。
@@ -433,23 +164,39 @@ export const InnerVoiceBlock: React.FC<{ voice: string }> = ({ voice }) => {
 // 多风格通过 resolveThinkingChainStyle() 统一渲染；齿轮触发 onOpenSettings 进入设置弹窗。
 export const ThinkingChainBlock: React.FC<{
     chain: string;
+    initiallyExpanded?: boolean;
     styleId?: ThinkingChainStyleId;
     customColors?: { bg?: string; accent?: string; text?: string };
     onOpenSettings?: () => void;
-}> = ({ chain, styleId, customColors, onOpenSettings }) => {
-    const [expanded, setExpanded] = useState(false);
+    translation?: ThinkingTranslation;
+    onTranslate?: () => Promise<ThinkingTranslation>;
+}> = ({ chain, styleId, customColors, onOpenSettings, initiallyExpanded=false, translation, onTranslate }) => {
+    const [expanded, setExpanded] = useState(initiallyExpanded);
+    const [actionsOpen, setActionsOpen] = useState(false);
+    const [result, setResult] = useState<ThinkingTranslation>();
+    const [translationView, setTranslationView] = useState<'translation' | 'original' | 'parallel'>('translation');
+    const [translating, setTranslating] = useState(false);
+    const [translationError, setTranslationError] = useState('');
+    const alive = useRef(true);
+    const translationBusy = useRef(false);
     const [copyState, setCopyState] = useState<'idle' | 'ready' | 'ok' | 'error'>('idle');
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const pointerIdRef = useRef<number | null>(null);
-    const pointerTypeRef = useRef<React.PointerEvent<HTMLDivElement>['pointerType']>('');
     const pointerStartRef = useRef({ x: 0, y: 0 });
     const longPressReadyRef = useRef(false);
     const suppressNextClickRef = useRef(false);
     const trimmed = (chain || '').trim();
+    const latestChain = useRef(trimmed);
+    latestChain.current = trimmed;
+    const translatedText = readThinkingTranslation(trimmed, result) || readThinkingTranslation(trimmed, translation);
+    const showingTranslation = !!translatedText && translationView !== 'original';
+    const pairs = useMemo(() => thinkingTranslationPairs(trimmed, readThinkingTranslation(trimmed, result) ? result : translation), [trimmed, result, translation]);
+    const showingParallel = showingTranslation && translationView === 'parallel';
+    const displayedText = showingParallel ? pairs.map(row => row.source + '\n' + row.text).join('\n\n') : (showingTranslation ? translatedText : trimmed) || trimmed;
     const spec = resolveThinkingChainStyle(styleId, customColors);
-    const firstLine = trimmed.replace(/\s+/g, ' ').slice(0, 38);
-    const hasMore = trimmed.length > 38;
+    const firstLine = displayedText.replace(/\s+/g, ' ').slice(0, 38);
+    const hasMore = displayedText.length > 38;
 
     const clearCopyTimer = () => {
         if (copyTimerRef.current) {
@@ -458,10 +205,16 @@ export const ThinkingChainBlock: React.FC<{
         }
     };
 
-    useEffect(() => () => {
-        clearCopyTimer();
-        if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    useEffect(() => {
+        alive.current = true;
+        return () => {
+            alive.current = false;
+            clearCopyTimer();
+            if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+        };
     }, []);
+    useEffect(() => { setTranslationError(''); setTranslating(false); translationBusy.current = false; }, [trimmed]);
+    useEffect(() => { if (!actionsOpen) suppressNextClickRef.current = false; }, [actionsOpen]);
 
     if (!trimmed) return null;
 
@@ -469,14 +222,14 @@ export const ThinkingChainBlock: React.FC<{
         let success = false;
         try {
             if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
-            await navigator.clipboard.writeText(trimmed);
+            await navigator.clipboard.writeText(displayedText);
             success = true;
         } catch {
             // iOS PWA / 非安全上下文可能拒绝 Clipboard API，保留 textarea 兜底。
             let textarea: HTMLTextAreaElement | null = null;
             try {
                 textarea = document.createElement('textarea');
-                textarea.value = trimmed;
+                textarea.value = displayedText;
                 textarea.setAttribute('readonly', '');
                 textarea.style.position = 'fixed';
                 textarea.style.opacity = '0';
@@ -504,20 +257,18 @@ export const ThinkingChainBlock: React.FC<{
         if (copyState === 'ready') setCopyState('idle');
     };
 
-    // 必须由 pointerup / touchend / contextmenu 这类真实用户手势直接调用。
-    // Safari 会拒绝在长按 setTimeout 回调里发起的剪贴板写入。
-    const finishLongPressCopy = () => {
+    const finishLongPress = () => {
         if (!longPressReadyRef.current) return false;
         clearCopyTimer();
         longPressReadyRef.current = false;
         suppressNextClickRef.current = true;
-        void copyThinkingChain();
+        setCopyState('idle');
+        setActionsOpen(true);
         return true;
     };
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
         e.stopPropagation();
-        pointerTypeRef.current = e.pointerType;
         if (e.button !== 0) return;
         pointerIdRef.current = e.pointerId;
         pointerStartRef.current = { x: e.clientX, y: e.clientY };
@@ -544,7 +295,7 @@ export const ThinkingChainBlock: React.FC<{
         e.stopPropagation();
         if (pointerIdRef.current !== e.pointerId) return;
         pointerIdRef.current = null;
-        if (!finishLongPressCopy()) resetLongPress();
+        if (!finishLongPress()) resetLongPress();
     };
 
     const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -552,9 +303,25 @@ export const ThinkingChainBlock: React.FC<{
         if (pointerIdRef.current !== e.pointerId) return;
         pointerIdRef.current = null;
         clearCopyTimer();
-        // iOS 弹出原生选区时可能先派发 pointercancel，随后仍会派发 touchend。
-        // 此时保留 ready，让 touchend 仍可在真实用户手势中执行复制。
+        // iOS 长按可能先派发 pointercancel，随后仍会派发 touchend。
         if (e.pointerType !== 'touch' || !longPressReadyRef.current) resetLongPress();
+    };
+
+    const translate = async () => {
+        setActionsOpen(false); setExpanded(true);
+        if (translatedText) { setTranslationView(translationView === 'original' ? 'translation' : 'original'); return; }
+        if (!onTranslate || translationBusy.current) return;
+        const source = trimmed;
+        translationBusy.current = true;
+        setTranslating(true); setTranslationError('');
+        try {
+            const translated = await onTranslate();
+            if (alive.current && latestChain.current === source) { setResult(translated); setTranslationView('translation'); }
+        } catch (error) {
+            if (alive.current && latestChain.current === source) setTranslationError(error instanceof Error ? error.message : '翻译失败，请重试。');
+        } finally {
+            if (alive.current && latestChain.current === source) { setTranslating(false); translationBusy.current = false; }
+        }
     };
 
     const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -570,7 +337,7 @@ export const ThinkingChainBlock: React.FC<{
     const copyStatusLabel = copyState === 'ok'
         ? '已复制'
         : copyState === 'ready'
-            ? '松开复制'
+            ? '松开查看操作'
             : copyState === 'error'
                 ? '请用系统复制'
                 : expanded ? spec.silenceLabel : spec.listenLabel;
@@ -580,8 +347,8 @@ export const ThinkingChainBlock: React.FC<{
             className="sully-psyche relative mb-2 w-full max-w-full select-text cursor-pointer group"
             role="button"
             tabIndex={0}
-            aria-label="心象：点击展开，长按复制全文"
-            title="长按复制心象全文"
+            aria-label="心象：点击展开，长按选择复制或翻译"
+            title="长按选择复制或翻译"
             onClick={handleClick}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -589,17 +356,18 @@ export const ThinkingChainBlock: React.FC<{
             onPointerCancel={handlePointerCancel}
             onTouchEnd={(e) => {
                 e.stopPropagation();
-                finishLongPressCopy();
+                finishLongPress();
             }}
             onContextMenu={(e) => {
                 e.stopPropagation();
-                // 触屏保留 Safari 原生蓝色选区与复制菜单，作为剪贴板权限受限时的兜底。
-                if (pointerTypeRef.current !== 'mouse') return;
                 e.preventDefault();
+                resetLongPress();
                 suppressNextClickRef.current = false;
-                void copyThinkingChain();
+                setActionsOpen(true);
             }}
             onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); setActionsOpen(true); return; }
                 if (e.key !== 'Enter' && e.key !== ' ') return;
                 e.preventDefault();
                 setExpanded(v => !v);
@@ -608,7 +376,7 @@ export const ThinkingChainBlock: React.FC<{
                 touchAction: 'pan-y',
                 userSelect: 'text',
                 WebkitUserSelect: 'text',
-                WebkitTouchCallout: 'default',
+                WebkitTouchCallout: 'none',
             }}
         >
             <div
@@ -669,18 +437,20 @@ export const ThinkingChainBlock: React.FC<{
                     >
                         {spec.titleZh}
                     </span>
-                    <span className="text-[8.5px] tracking-[0.32em] opacity-70" style={{ color: spec.text }}>
+                    <span className="sully-psyche-subtitle text-[8.5px] tracking-[0.32em] opacity-70" style={{ color: spec.text }}>
                         {spec.titleEn}
                     </span>
                     {spec.showCorners && (
                         <span aria-hidden className="text-[7px] mx-0.5" style={{ color: spec.border }}>◆</span>
                     )}
                     <span
-                        className="ml-auto text-[10px] tracking-[0.18em] transition-opacity opacity-65 group-hover:opacity-100"
+                        className="sully-psyche-status ml-auto text-[10px] tracking-[0.18em] transition-opacity opacity-65 group-hover:opacity-100"
                         style={{ color: spec.subtext }}
                     >
                         {copyStatusLabel}
                     </span>
+                    <button type="button" aria-label="心象操作" style={{ color: spec.subtext, background: 'none', border: 0, minWidth: 28, minHeight: 28, padding: 0 }}
+                        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); setActionsOpen(true); }}>···</button>
                 </div>
 
                 {/* 装饰横线 */}
@@ -705,35 +475,49 @@ export const ThinkingChainBlock: React.FC<{
                 )}
                 {expanded && (
                     <div className="relative mt-1.5">
-                        {/* 上下软渐变盖掉系统滚动条; fadeColor 跟卡片背景一致 */}
-                        {spec.fadeColor && (
-                            <>
-                                <div aria-hidden className="absolute top-0 left-0 right-0 h-3 pointer-events-none z-10" style={{ background: `linear-gradient(to bottom, ${spec.fadeColor} 0%, transparent 100%)` }} />
-                                <div aria-hidden className="absolute bottom-0 left-0 right-0 h-3 pointer-events-none z-10" style={{ background: `linear-gradient(to top, ${spec.fadeColor} 0%, transparent 100%)` }} />
-                            </>
-                        )}
                         <div
                             className={`sully-psyche-body no-scrollbar relative pl-3 pr-1 py-2 text-[12.5px] leading-[1.85] whitespace-pre-wrap break-words max-h-72 overflow-auto ${spec.italic ? 'italic' : ''}`}
                             style={{
                                 color: spec.text,
                                 fontFamily: spec.fontFamily,
                                 borderLeft: `1px solid ${spec.border}`,
+                                // Fade the text itself so CSS outfits can freely change the card background.
+                                maskImage: spec.fadeColor ? 'linear-gradient(to bottom, transparent, black 12px, black calc(100% - 12px), transparent)' : undefined,
+                                WebkitMaskImage: spec.fadeColor ? 'linear-gradient(to bottom, transparent, black 12px, black calc(100% - 12px), transparent)' : undefined,
                                 textShadow: spec.glow ? '0 0 6px rgba(0, 0, 0, 0.4)' : undefined,
                             }}
                             onClick={(e) => e.stopPropagation()}
                         >
-                            {trimmed}
+                            {showingParallel ? <div className="sully-psyche-parallel">{pairs.map((row, index) => <div key={index} className="sully-psyche-parallel-pair">
+                                <p className="sully-psyche-parallel-original">{row.source}</p><p className="sully-psyche-parallel-translation" lang="zh-CN">{row.text}</p>
+                            </div>)}</div> : displayedText}
                         </div>
+                        {(onTranslate || translatedText) && <div className="sully-psyche-translation-tools" style={{ color: spec.subtext }} onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
+                            {translating ? <span role="status">翻译中…</span> : translatedText ? <div className="sully-psyche-view-switch" role="group" aria-label="心象显示方式">
+                                {([['translation', '译文'], ['original', '原文'], ['parallel', '中英对照']] as const).map(([mode, label]) => <button key={mode} type="button" aria-pressed={translationView === mode} onClick={() => setTranslationView(mode)}>{label}</button>)}
+                            </div> : <span>长按可复制或翻译</span>}
+                            {translationError && <span role="alert" className="sully-psyche-translation-error">{translationError}</span>}
+                        </div>}
                     </div>
                 )}
             </div>
             {/* 破格装饰渲染在卡片外层（卡片自身 overflow-hidden 裁不掉它） */}
             <PsycheDecor spec={spec} />
+            {actionsOpen && <ThinkingActionsMenu translated={showingTranslation} parallel={showingParallel} hasTranslation={!!translatedText} busy={translating}
+                onClose={() => setActionsOpen(false)} onCopy={() => { setActionsOpen(false); void copyThinkingChain(); }}
+                onTranslate={onTranslate || translatedText ? () => { void translate(); } : undefined}
+                onSettings={onOpenSettings ? () => { setActionsOpen(false); onOpenSettings(); } : undefined} />}
         </div>
     );
 };
 
 // --- Forward Card with expand/collapse ---
+const renderChatOverlayPortal = (node: React.ReactNode, anchorEl: HTMLElement | null) => {
+    if (typeof document === 'undefined') return node;
+    const mountTarget = anchorEl?.closest('.home-phone-screen') || document.body;
+    return createPortal(node, mountTarget);
+};
+
 const ForwardCard: React.FC<{
     forwardData: any;
     commonLayout: (content: React.ReactNode) => JSX.Element;
@@ -741,6 +525,7 @@ const ForwardCard: React.FC<{
     selectionMode: boolean;
 }> = ({ forwardData, commonLayout, selectionMode }) => {
     const [expanded, setExpanded] = useState(false);
+    const cardRef = useRef<HTMLDivElement | null>(null);
 
     const handleCardClick = (e: React.MouseEvent) => {
         if (selectionMode) return;
@@ -748,12 +533,12 @@ const ForwardCard: React.FC<{
         setExpanded(true);
     };
 
-    const formatTime = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    const formatTime = formatChatTimestamp;
 
     return (
         <>
             {commonLayout(
-                <div className="w-64 bg-white rounded-2xl overflow-hidden shadow-sm border border-slate-100 active:scale-[0.98] transition-transform cursor-pointer" onClick={handleCardClick}>
+                <div ref={cardRef} className="sully-chat-card-face w-64 bg-white rounded-2xl overflow-hidden shadow-sm border border-slate-100 active:scale-[0.98] transition-transform cursor-pointer" onClick={handleCardClick}>
                     <div className="px-4 pt-3 pb-2 border-b border-slate-50">
                         <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4 text-primary"><path strokeLinecap="round" strokeLinejoin="round" d="M7.5 8.25h9m-9 3H12m-9.75 1.51c0 1.6 1.123 2.994 2.707 3.227 1.129.166 2.27.293 3.423.379.35.026.67.21.865.501L12 21l2.755-4.133a1.14 1.14 0 0 1 .865-.501 48.172 48.172 0 0 0 3.423-.379c1.584-.233 2.707-1.626 2.707-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0 0 12 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018Z" /></svg>
@@ -773,8 +558,8 @@ const ForwardCard: React.FC<{
             )}
 
             {/* Expanded Full-screen Overlay */}
-            {expanded && (
-                <div className="fixed inset-0 z-[100] bg-slate-50 flex flex-col animate-fade-in" style={{ paddingBottom: 'var(--safe-bottom)' }} onClick={(e) => e.stopPropagation()}>
+            {expanded && renderChatOverlayPortal(
+                <div className="fixed inset-0 z-[100] bg-slate-50 text-slate-800 flex flex-col animate-fade-in" style={{ paddingBottom: 'var(--safe-bottom)' }} onClick={(e) => e.stopPropagation()}>
                     {/* Header */}
                     <div className="pt-[calc(var(--safe-top)+0.75rem)] pb-3 px-4 bg-white border-b border-slate-100 shrink-0 flex items-center gap-3">
                         <button onClick={() => setExpanded(false)} className="p-2 -ml-2 rounded-full hover:bg-slate-100 text-slate-600">
@@ -795,9 +580,9 @@ const ForwardCard: React.FC<{
                                 <div key={i} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
                                     <div className={`max-w-[80%] ${isUser ? 'items-end' : 'items-start'} flex flex-col`}>
                                         <div className="text-[10px] text-slate-400 mb-1 px-1">{senderName} {msg.timestamp ? formatTime(msg.timestamp) : ''}</div>
-                                        <div className={`px-4 py-2.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap break-words ${isUser ? 'bg-primary text-white rounded-br-sm' : 'bg-white text-slate-700 rounded-bl-sm shadow-sm border border-slate-100'}`}>
+                                        <div className={`px-4 py-2.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] ${isUser ? 'bg-primary text-white rounded-br-sm' : 'bg-white text-slate-700 rounded-bl-sm shadow-sm border border-slate-100'}`}>
                                             {msg.type === 'image' ? (msg.content ? <TokenImg value={msg.content} className="max-w-[200px] rounded-xl" /> : <span className="italic opacity-60">[图片已丢失]</span>) :
-                                             msg.type === 'emoji' ? (msg.content ? <TokenImg value={msg.content} className="max-w-[100px]" /> : <span className="italic opacity-60">[表情已丢失]</span>) :
+                                             msg.type === 'emoji' ? (msg.content ? <EmojiImage value={msg.content} className="max-w-[100px]" /> : <span className="italic opacity-60">[表情已丢失]</span>) :
                                              msg.content}
                                         </div>
                                     </div>
@@ -805,7 +590,8 @@ const ForwardCard: React.FC<{
                             );
                         })}
                     </div>
-                </div>
+                </div>,
+                cardRef.current
             )}
         </>
     );
@@ -852,7 +638,7 @@ const LifeRecordCard: React.FC<{
     })();
 
     return commonLayout(
-        <div className="w-64 rounded-2xl overflow-hidden shadow-sm border border-white/70" style={{ background: style.bg }}>
+        <div className="sully-chat-card-face w-64 rounded-2xl overflow-hidden shadow-sm border border-white/70" style={{ background: style.bg }}>
             <div className="px-3.5 pt-3 pb-2.5">
                 <div className="flex items-center gap-2.5">
                     <div className="shrink-0 w-9 h-9 rounded-full bg-white/80 flex items-center justify-center text-lg shadow-sm"
@@ -887,13 +673,13 @@ const LifeRecordCard: React.FC<{
                 ) : canResolve ? (
                     <div className="mt-2.5 flex gap-2">
                         <button
-                            onClick={(e) => { e.stopPropagation(); onResolveLifeRecord?.(m, 'confirmed'); trackEvent('处理角色代记的生活记录', { result: 'confirmed' }); }}
+                            onClick={(e) => { e.stopPropagation(); onResolveLifeRecord?.(m, 'confirmed'); }}
                             className="flex-1 py-1.5 rounded-xl bg-white/85 text-emerald-600 text-[11px] font-bold shadow-sm active:scale-95 transition-transform"
                         >
                             ✓ 确认
                         </button>
                         <button
-                            onClick={(e) => { e.stopPropagation(); onResolveLifeRecord?.(m, 'rejected'); trackEvent('处理角色代记的生活记录', { result: 'rejected' }); }}
+                            onClick={(e) => { e.stopPropagation(); onResolveLifeRecord?.(m, 'rejected'); }}
                             className="flex-1 py-1.5 rounded-xl bg-white/60 text-slate-500 text-[11px] font-bold shadow-sm active:scale-95 transition-transform"
                         >
                             ✗ 否决
@@ -909,14 +695,15 @@ const LifeRecordCard: React.FC<{
 };
 
 const TransferCard: React.FC<{
+    initiallyOpen?: boolean;
     m: Message;
     isUser: boolean;
     charName: string;
     commonLayout: (content: React.ReactNode) => JSX.Element;
     selectionMode: boolean;
     onResolveTransfer?: (m: Message, action: 'accepted' | 'returned') => void;
-}> = ({ m, isUser, charName, commonLayout, selectionMode, onResolveTransfer }) => {
-    const [open, setOpen] = useState(false);
+}> = ({ m, isUser, charName, commonLayout, selectionMode, onResolveTransfer, initiallyOpen=false }) => {
+    const [open, setOpen] = useState(initiallyOpen);
     const meta = m.metadata || {};
     const amount = meta.amount;
     const note: string | undefined = meta.note;
@@ -930,12 +717,12 @@ const TransferCard: React.FC<{
     if (receipt) {
         const accepted = receipt === 'accepted';
         return commonLayout(
-            <div className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl shadow-sm border w-fit max-w-[240px] ${
+            <div data-status={receipt} className={`sully-chat-transfer-receipt flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl shadow-sm border w-fit max-w-[240px] ${
                 accepted
                     ? 'bg-gradient-to-br from-emerald-50 to-teal-50 border-emerald-100'
                     : 'bg-gradient-to-br from-slate-50 to-slate-100 border-slate-200'
             }`}>
-                <div className={`shrink-0 w-7 h-7 rounded-full flex items-center justify-center ${accepted ? 'bg-emerald-400/90 text-white' : 'bg-slate-300/90 text-white'}`}>
+                <div className={`sully-chat-transfer-icon shrink-0 w-7 h-7 rounded-full flex items-center justify-center ${accepted ? 'bg-emerald-400/90 text-white' : 'bg-slate-300/90 text-white'}`}>
                     {accepted ? (
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" strokeWidth={3} stroke="currentColor" className="w-3.5 h-3.5"><path strokeLinecap="round" strokeLinejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>
                     ) : (
@@ -943,11 +730,11 @@ const TransferCard: React.FC<{
                     )}
                 </div>
                 <div className="min-w-0">
-                    <div className={`text-xs font-semibold ${accepted ? 'text-emerald-700' : 'text-slate-600'}`}>
+                    <div className={`sully-chat-transfer-status text-xs font-semibold ${accepted ? 'text-emerald-700' : 'text-slate-600'}`}>
                         {actor}{accepted ? '已收款' : '退回了转账'}
                     </div>
                     {amount !== undefined && (
-                        <div className="text-[10px] text-slate-400">₩ {amount}</div>
+                        <div className="sully-chat-transfer-amount text-[10px] text-slate-400">₩ {amount}</div>
                     )}
                 </div>
             </div>
@@ -972,49 +759,50 @@ const TransferCard: React.FC<{
             {commonLayout(
                 <div
                     onClick={(e) => { if (selectionMode) return; e.stopPropagation(); setOpen(true); }}
-                    className={`w-64 rounded-2xl p-4 text-white shadow-lg relative overflow-hidden cursor-pointer active:scale-[0.98] transition-transform ${
+                    data-status={status} className={`sully-chat-transfer-card w-64 rounded-2xl p-4 text-white shadow-lg relative overflow-hidden cursor-pointer active:scale-[0.98] transition-transform ${
                         resolved ? 'bg-gradient-to-br from-amber-300/80 to-orange-400/80' : 'bg-gradient-to-br from-amber-400 to-orange-500'
                     }`}
                 >
-                    <div className="absolute top-0 right-0 p-4 opacity-20"><SullyPayMark className="w-12 h-12" /></div>
-                    <div className="flex items-center gap-3 mb-2">
-                        <div className="p-2 bg-white/20 rounded-full"><SullyPayMark className="w-5 h-5" /></div>
-                        <span className="font-medium text-white/90">Sully Pay</span>
+                    <div className="sully-chat-transfer-watermark absolute top-0 right-0 p-4 opacity-20"><SullyPayMark className="w-12 h-12" /></div>
+                    <div className="sully-chat-transfer-header flex items-center gap-3 mb-2">
+                        <div className="sully-chat-transfer-icon p-2 bg-white/20 rounded-full"><SullyPayMark className="w-5 h-5" /></div>
+                        <span className="sully-chat-transfer-brand font-medium text-white/90">Sully Pay</span>
                     </div>
-                    <div className="text-2xl font-bold tracking-tight mb-1">₩ {amount}</div>
+                    <div className="sully-chat-transfer-amount text-2xl font-bold tracking-tight mb-1">₩ {amount}</div>
                     {note ? (
-                        <div className="text-[11px] text-white/80 truncate mb-0.5">{note}</div>
+                        <div className="sully-chat-transfer-note text-[11px] text-white/80 truncate mb-0.5">{note}</div>
                     ) : null}
                     <div className="flex items-center justify-between">
-                        <div className="text-[10px] text-white/70">转账给{counterparty}</div>
+                        <div className="sully-chat-transfer-recipient text-[10px] text-white/70">转账给{counterparty}</div>
                         {statusBadge && (
-                            <span className="text-[9px] bg-white/25 backdrop-blur-sm px-1.5 py-0.5 rounded-full">{statusBadge}</span>
+                            <span className="sully-chat-transfer-status text-[9px] bg-white/25 backdrop-blur-sm px-1.5 py-0.5 rounded-full">{statusBadge}</span>
                         )}
                     </div>
                 </div>
             )}
 
             {open && (
-                <div className="fixed inset-0 z-[100] bg-black/40 backdrop-blur-sm flex items-center justify-center p-6 animate-fade-in" onClick={(e) => { e.stopPropagation(); setOpen(false); }}>
+                <div className="sully-chat-transfer-overlay fixed inset-0 z-[100] bg-black/40 backdrop-blur-sm flex items-center justify-center p-6 animate-fade-in" onClick={(e) => { e.stopPropagation(); setOpen(false); }}>
                     <div
-                        className="w-full max-w-[320px] bg-white rounded-3xl overflow-hidden shadow-2xl"
+                        className="sully-chat-transfer-dialog w-full max-w-[320px] bg-white text-slate-800 rounded-3xl overflow-hidden shadow-2xl"
+                        role="dialog" aria-modal="true" aria-label="转账详情"
                         onClick={(e) => e.stopPropagation()}
                     >
                         {/* 顶部金额区 */}
-                        <div className="bg-gradient-to-br from-amber-400 to-orange-500 px-6 pt-7 pb-8 text-white relative overflow-hidden">
+                        <div className="sully-chat-transfer-detail-header bg-gradient-to-br from-amber-400 to-orange-500 px-6 pt-7 pb-8 text-white relative overflow-hidden">
                             <div className="absolute -top-4 -right-4 opacity-15"><SullyPayMark className="w-28 h-28" /></div>
                             <div className="flex items-center gap-2 mb-5">
                                 <div className="p-1.5 bg-white/20 rounded-full"><SullyPayMark className="w-4 h-4" /></div>
                                 <span className="text-sm font-medium text-white/90">Sully Pay 转账</span>
                             </div>
                             <div className="text-[11px] text-white/70 mb-1">{isUser ? `你向${charName}转账` : `${charName}向你转账`}</div>
-                            <div className="text-4xl font-bold tracking-tight">₩ {amount}</div>
+                            <div className="sully-chat-transfer-detail-amount text-4xl font-bold tracking-tight">₩ {amount}</div>
                         </div>
 
                         {/* 详情区 */}
-                        <div className="px-6 py-5 space-y-3.5">
+                        <div className="sully-chat-transfer-detail-body px-6 py-5 space-y-3.5">
                             {note && (
-                                <div className="bg-slate-50 rounded-xl px-3.5 py-2.5">
+                                <div className="sully-chat-transfer-detail-note bg-slate-50 rounded-xl px-3.5 py-2.5">
                                     <div className="text-[10px] text-slate-400 mb-0.5">转账留言</div>
                                     <div className="text-sm text-slate-700 break-words">{note}</div>
                                 </div>
@@ -1040,11 +828,11 @@ const TransferCard: React.FC<{
                                 <div className="flex gap-3 pt-2">
                                     <button
                                         onClick={() => handleResolve('returned')}
-                                        className="flex-1 py-2.5 rounded-xl text-sm font-medium text-slate-500 bg-slate-100 active:scale-95 transition-transform"
+                                        className="sully-chat-transfer-return flex-1 py-2.5 rounded-xl text-sm font-medium text-slate-500 bg-slate-100 active:scale-95 transition-transform"
                                     >退回</button>
                                     <button
                                         onClick={() => handleResolve('accepted')}
-                                        className="flex-1 py-2.5 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-amber-400 to-orange-500 shadow-md active:scale-95 transition-transform"
+                                        className="sully-chat-transfer-accept flex-1 py-2.5 rounded-xl text-sm font-semibold text-white bg-gradient-to-r from-amber-400 to-orange-500 shadow-md active:scale-95 transition-transform"
                                     >接收</button>
                                 </div>
                             ) : (
@@ -1067,6 +855,7 @@ const TransferCard: React.FC<{
 
 const Like520ChatCard: React.FC<{ data: any }> = ({ data }) => {
     const [open, setOpen] = useState(false);
+    const cardRef = useRef<HTMLDivElement | null>(null);
     const stop = (e: React.MouseEvent | React.TouchEvent) => e.stopPropagation();
     const dateStr = (() => {
         try {
@@ -1079,6 +868,7 @@ const Like520ChatCard: React.FC<{ data: any }> = ({ data }) => {
         <>
             {/* 拍立得 / 复古剪贴本：照片 + 胶带 + 手写感落款 */}
             <div
+                ref={cardRef}
                 onClick={() => setOpen(true)}
                 style={{
                     width: 256,
@@ -1200,8 +990,9 @@ const Like520ChatCard: React.FC<{ data: any }> = ({ data }) => {
                 </div>
             </div>
 
-            {open && (
+            {open && renderChatOverlayPortal(
                 <div
+                    className="fixed"
                     onClick={() => setOpen(false)}
                     style={{
                         position: 'fixed', inset: 0, zIndex: 9999,
@@ -1278,7 +1069,8 @@ const Like520ChatCard: React.FC<{ data: any }> = ({ data }) => {
                             </div>
                         </div>
                     </div>
-                </div>
+                </div>,
+                cardRef.current
             )}
         </>
     );
@@ -1290,7 +1082,7 @@ const LifeSimResetCardView: React.FC<{ card: any }> = ({ card }) => {
 
     return (
         <div
-            className="w-72 overflow-hidden"
+            className="sully-chat-card-face w-72 overflow-hidden"
             style={{
                 border: '2px solid #8f674a',
                 borderRadius: 2,
@@ -1380,12 +1172,17 @@ const LifeSimResetCardView: React.FC<{ card: any }> = ({ card }) => {
 };
 
 interface MessageItemProps {
+    /** Static decoration fixtures only; never enables playback or message actions. */
+    previewExpanded?: boolean;
+    previewTransferOpen?: boolean;
     msg: Message;
     isFirstInGroup: boolean;
     isLastInGroup: boolean;
     activeTheme: ChatTheme;
     charAvatar: string;
+    onOpenCharacterProfile?: () => void;
     charName: string;
+    locationPinCharId?: string;
     userAvatar: string;
     /** 当前窗口里的最后一条消息；最新图片需要立即解码，避免移动端懒加载卡在滚动容器底部。 */
     isLatestMessage?: boolean;
@@ -1403,6 +1200,7 @@ interface MessageItemProps {
     // Translation (AI messages only, bilingual content parsed from %%BILINGUAL%%)
     translationEnabled?: boolean;
     translationExpanded?: boolean;
+    translationStyle?: ChatTranslationStyle;
     isShowingTarget?: boolean;
     onTranslateToggle?: (msgId: number) => void;
     // Voice TTS
@@ -1417,14 +1215,16 @@ interface MessageItemProps {
     bubbleVariant?: 'modern' | 'flat' | 'outline' | 'shadow' | 'wechat' | 'ios';
     messageSpacing?: 'compact' | 'default' | 'spacious';
     showTimestamp?: 'always' | 'hover' | 'never';
+    timestampPosition?: OSTheme['chatTimestampPosition'];
+    avatarPlacement?: OSTheme['chatAvatarPlacement'];
+    startsTimeSegment?: boolean;
+    timestampNow?: Date;
+    /** Only the user turn being handed to the Worker receives this prop. */
+    sendPhase?: ChatSendPhase;
     /** HTML / 心象 / 音乐卡片的出现位置（聊天细节微调 chatModuleAlign 合并后的生效值）。缺省 = 居中 */
     moduleAlign?: 'anchor' | 'center';
     /** 流式预览无缝接棒时，正式消息首帧已经可见，不应再次从透明态淡入。 */
     suppressEntranceAnimation?: boolean;
-    /** Instant Push 准备中：在用户气泡左侧渲染 dot pulse */
-    isPending?: boolean;
-    /** 是否开启 dot pulse 指示。关掉则 pending 期间不显示任何视觉 */
-    pendingIndicator?: boolean;
     /** 麦当劳菜单卡里点了"发送给角色"时调用 */
     onMcdSendCart?: (items: import('./McdCard').McdCartItem[]) => void;
     onMcdCandidate?: (item: import('./McdCard').McdCartItem) => void;
@@ -1435,21 +1235,28 @@ interface MessageItemProps {
     onResolveTransfer?: (m: Message, action: 'accepted' | 'returned') => void;
     /** 用户点「生活记录」卡 → 确认 / 否决（角色代记的记录） */
     onResolveLifeRecord?: (m: Message, action: 'confirmed' | 'rejected') => void;
+    /** 打开协同文件柜里的原始 Blob；消息本身只保存 assetId 引用。 */
+    onOpenCollaborationFile?: (m: Message) => void | Promise<void>;
     /** 思考链卡片视觉与交互 */
     thinkingChainOptions?: {
         styleId?: ThinkingChainStyleId;
         customColors?: { bg?: string; accent?: string; text?: string };
         onOpenSettings?: () => void;
+        onTranslate?: (message: Message) => Promise<ThinkingTranslation>;
     };
 }
 
 const MessageItem = React.memo(({
     msg: m,
+    previewExpanded = false,
+    previewTransferOpen = false,
     isFirstInGroup,
     isLastInGroup,
     activeTheme,
     charAvatar,
+    onOpenCharacterProfile,
     charName,
+    locationPinCharId,
     userAvatar,
     isLatestMessage = false,
     onMediaLoad,
@@ -1463,6 +1270,7 @@ const MessageItem = React.memo(({
     onSaveInnerVoice,
     translationEnabled,
     translationExpanded,
+    translationStyle = 'bubble',
     isShowingTarget,
     onTranslateToggle,
     voiceData,
@@ -1475,22 +1283,32 @@ const MessageItem = React.memo(({
     bubbleVariant = 'modern',
     messageSpacing = 'default',
     showTimestamp = 'always',
+    timestampPosition = 'below',
+    avatarPlacement = 'beside',
+    startsTimeSegment = false,
+    timestampNow,
+    sendPhase,
     moduleAlign = 'center',
     suppressEntranceAnimation = false,
-    isPending = false,
-    pendingIndicator = true,
     onMcdSendCart,
     onMcdCandidate,
     onLuckinSendCart,
     onLuckinCandidate,
     onResolveTransfer,
     onResolveLifeRecord,
+    onOpenCollaborationFile,
     thinkingChainOptions,
 }: MessageItemProps) => {
     const isUser = m.role === 'user';
+    const showSendProgress = isUser && !selectionMode && !!sendPhase && sendPhase !== 'accepted' && sendPhase !== 'cancelled';
     const isSystem = m.role === 'system' || !!m.metadata?.conversationAction;
-    const spacingClass = messageSpacing === 'compact' ? (isLastInGroup ? 'mb-3' : 'mb-0.5') : messageSpacing === 'spacious' ? (isLastInGroup ? 'mb-8' : 'mb-2.5') : (isLastInGroup ? 'mb-6' : 'mb-1.5');
-    const marginBottom = spacingClass;
+    const groupBottomGap = timestampPosition === 'top_center'
+        ? (messageSpacing === 'compact' ? 'mb-2.5' : messageSpacing === 'spacious' ? 'mb-6' : 'mb-3.5')
+        : (messageSpacing === 'compact' ? 'mb-3' : messageSpacing === 'spacious' ? 'mb-8' : 'mb-6');
+    const spacingClass = isLastInGroup
+        ? groupBottomGap
+        : (messageSpacing === 'compact' ? 'mb-0.5' : messageSpacing === 'spacious' ? 'mb-2.5' : 'mb-1.5');
+    const marginBottom = showSendProgress && (timestampPosition === 'top_center' || !isLastInGroup) ? 'mb-5' : spacingClass;
     const avatarSizeClass = avatarSize === 'small' ? 'w-7 h-7' : avatarSize === 'large' ? 'w-12 h-12' : 'w-9 h-9';
     const avatarRadiusClass = avatarShape === 'square' ? 'rounded-sm' : avatarShape === 'rounded' ? 'rounded-xl' : 'rounded-full';
     const avatarSizePx = avatarSize === 'small' ? 28 : avatarSize === 'large' ? 48 : 36;
@@ -1510,7 +1328,9 @@ const MessageItem = React.memo(({
     // 气泡底纹画在 CSS background-image 上，拿不到 <img> 那层的自动解析，只能在顶层
     // 无条件解析一次（hook 不能进条件分支）。挂件/头像挂件走 TokenImg，各自组件内解析。
     const bubbleBgUrl = useBlobRefUrl(styleConfig.backgroundImage);
-    const [showVoiceText, setShowVoiceText] = useState(false);
+    const [showVoiceText, setShowVoiceText] = useState(previewExpanded);
+    const [showSarTruth, setShowSarTruth] = useState(false);
+    const [openingCollaborationFile, setOpeningCollaborationFile] = useState(false);
     const [replyOffset, setReplyOffset] = useState(0);
     const [isReplyGestureActive, setIsReplyGestureActive] = useState(false);
     const [isReplyReady, setIsReplyReady] = useState(false);
@@ -1625,44 +1445,68 @@ const MessageItem = React.memo(({
         onClick: handleClick
     };
 
-    const formatTime = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    const formatTime = formatChatTimestamp;
+    const showTopTimeDivider = timestampPosition === 'top_center' && startsTimeSegment && showTimestamp !== 'never';
+    const showBelowTimestamp = timestampPosition === 'below' && isLastInGroup && showTimestamp !== 'never';
+    const showAvatarTime = timestampPosition === 'below_avatar' && showTimestamp !== 'never';
+    const isWechatTopCapsule = bubbleVariant === 'wechat';
+    const timeDividerNode = showTopTimeDivider ? (
+        <div className={`sully-chat-time-divider flex justify-center w-full px-3 mt-1.5 mb-3 select-none ${showTimestamp === 'hover' ? 'opacity-0 hover:opacity-100 transition-opacity' : ''}`}>
+            <span className={`sully-chat-timestamp text-[11px] leading-tight font-normal whitespace-nowrap ${isWechatTopCapsule ? 'bg-black/[0.05] text-[#7f7f7f] px-2.5 py-[3px] rounded-[4px]' : 'text-slate-400 px-2 py-0.5 rounded-md'}`}>
+                {formatChatTimeDivider(m.timestamp, timestampNow)}
+            </span>
+        </div>
+    ) : showAvatarTime && startsTimeSegment ? <ChatDayDivider timestamp={m.timestamp} now={timestampNow} /> : null;
 
     // Render Avatar with potential decoration/frame
     // Removed mb-5 from here, handled via absolute positioning in parent
-    const renderAvatar = (
-        src: string,
-        options?: { visible?: boolean; className?: string },
-    ) => {
-        const visible = options?.visible ?? shouldShowAvatar;
+    const renderAvatar = (src: string, turnAvatar = false) => {
+        const visible = turnAvatar || shouldShowAvatar;
+        const hasCaption = showAvatarTime && visible && turnAvatar === (avatarPlacement === 'above_group');
+        const opensProfile = visible && !isUser && !selectionMode && !!onOpenCharacterProfile;
+        const Wrap = opensProfile ? 'button' : 'div';
         return (
-            <div className={`relative ${avatarSizeClass} z-0 ${options?.className || ''}`}>
-                {visible && (
-                    <>
-                        <TokenImg
-                            value={src}
-                            className={`sully-chat-message-avatar-img w-full h-full ${avatarRadiusClass} object-cover shadow-sm ring-1 ring-black/5 relative z-0`}
-                            alt="avatar"
-                            loading="lazy"
-                            decoding="async"
-                        />
-                        {styleConfig.avatarDecoration && (
+            <>
+                <Wrap type={opensProfile ? 'button' : undefined}
+                    aria-label={opensProfile ? `查看${charName}的角色名片` : undefined}
+                    onClick={opensProfile ? (event: React.MouseEvent) => { event.stopPropagation(); onOpenCharacterProfile?.(); } : undefined}
+                    className={`${visible ? 'sully-chat-avatar-wrap' : ''} ${hasCaption ? 'block' : ''} relative ${avatarSizeClass} z-0 ${turnAvatar ? 'sully-chat-turn-avatar' : 'sully-chat-message-avatar'}`}>
+                    {visible && (
+                        <>
                             <TokenImg
-                                value={styleConfig.avatarDecoration}
-                                className="absolute pointer-events-none z-10 max-w-none"
-                                style={{
-                                    left: `${styleConfig.avatarDecorationX ?? 50}%`,
-                                    top: `${styleConfig.avatarDecorationY ?? 50}%`,
-                                    width: `${avatarSizePx * (styleConfig.avatarDecorationScale ?? 1)}px`,
-                                    height: 'auto',
-                                    transform: `translate(-50%, -50%) rotate(${styleConfig.avatarDecorationRotate ?? 0}deg)`,
-                                }}
+                                value={src}
+                                style={isAnniversaryFrame(styleConfig.avatarDecoration) ? { borderRadius: "50%" } : undefined}
+                                className={`sully-chat-message-avatar-img w-full h-full ${avatarRadiusClass} object-cover shadow-sm ring-1 ring-black/5 relative z-0`}
+                                alt="avatar"
+                                loading="lazy"
+                                decoding="async"
                             />
-                        )}
-                    </>
-                )}
-            </div>
+                            {styleConfig.avatarDecoration && (
+                                <TokenImg
+                                    value={styleConfig.avatarDecoration}
+                                    className="sully-chat-avatar-frame absolute pointer-events-none z-10 max-w-none"
+                                    style={avatarDecorationImageStyle(styleConfig, avatarSizePx)}
+                                />
+                            )}
+                        </>
+                    )}
+                </Wrap>
+                {hasCaption && <ChatAvatarTimestamp timestamp={m.timestamp} hover={showTimestamp === 'hover'} />}
+            </>
         );
     };
+
+    // Secrets are revealed on entering the home, or inspected in history management.
+    if (m.type === 'secret_note') return null;
+    if (m.type === 'friend_feed_card' && m.metadata?.friendFeedComment) {
+        return <div className={`w-full relative ${selectionMode ? 'pl-8' : ''}`} {...interactionProps}>
+            {selectionMode && <button type="button" aria-label="选择好友圈记录" aria-pressed={isSelected}
+                className="absolute left-1 top-2 text-xs" onClick={event => {event.stopPropagation(); onToggleSelect(m.id);}}>
+                {isSelected ? '☑' : '□'}
+            </button>}
+            <FriendFeedNote note={m.metadata.friendFeedComment}/>
+        </div>;
+    }
 
     // --- SYSTEM MESSAGE RENDERING ---
     if (isSystem) {
@@ -1707,7 +1551,7 @@ const MessageItem = React.memo(({
                             </div>
                         )}
                         <div className="w-full px-4 my-3" {...interactionProps}>
-                            <div className="w-72 mx-auto rounded-2xl overflow-hidden shadow-md" style={{ border: '1.5px solid rgba(217,180,120,0.35)', background: 'linear-gradient(180deg, #fff9ec 0%, #fffdf6 35%, #fdf2dc 100%)' }}>
+                            <div className="sully-chat-card-face w-72 mx-auto rounded-2xl overflow-hidden shadow-md" style={{ border: '1.5px solid rgba(217,180,120,0.35)', background: 'linear-gradient(180deg, #fff9ec 0%, #fffdf6 35%, #fdf2dc 100%)' }}>
                                 {/* Header — date stamp + char avatar */}
                                 <div className="px-4 pt-3 pb-2.5 flex items-center gap-2.5" style={{ borderBottom: '1px dashed rgba(200,160,100,0.3)', background: 'linear-gradient(135deg, rgba(245,210,150,0.25), rgba(240,195,130,0.15))' }}>
                                     {scoreData.charAvatar ? (
@@ -1774,7 +1618,7 @@ const MessageItem = React.memo(({
                             </div>
                         )}
                         <div className="w-full px-4 my-3" {...interactionProps}>
-                            <div className="w-72 mx-auto rounded-2xl overflow-hidden shadow-md" style={{ border: '1.5px solid rgba(200,185,190,0.4)', background: 'linear-gradient(180deg, #f0ebe8 0%, #fff 25%, #ece6e9 100%)' }}>
+                            <div className="sully-chat-card-face w-72 mx-auto rounded-2xl overflow-hidden shadow-md" style={{ border: '1.5px solid rgba(200,185,190,0.4)', background: 'linear-gradient(180deg, #f0ebe8 0%, #fff 25%, #ece6e9 100%)' }}>
                                 {/* Header */}
                                 <div className="px-4 pt-3 pb-2 flex items-center gap-2.5" style={{ borderBottom: '1px solid rgba(200,185,190,0.2)', background: 'linear-gradient(135deg, rgba(200,185,190,0.2), rgba(190,175,195,0.15))' }}>
                                     {scoreData.charAvatar ? (
@@ -1795,7 +1639,7 @@ const MessageItem = React.memo(({
                                     <div className="flex items-center gap-2">
                                         <span className="text-[9px] font-bold shrink-0" style={{ color: '#9b8a8e' }}>好感度</span>
                                         <div className="flex-1 h-1.5 rounded-full overflow-hidden" style={{ background: 'rgba(230,220,225,0.6)' }}>
-                                            <div className="h-full rounded-full" style={{ width: `${Math.min(Math.max((scoreData.finalAffinity + 100) / 200 * 100, 2), 100)}%`, background: isPositive ? 'linear-gradient(90deg, #c9b1bd, #b8909a)' : 'linear-gradient(90deg, #c8a0a8, #b87880)' }} />
+                                            <div className="sully-chat-meter-fill h-full rounded-full" style={{ width: `${Math.min(Math.max((scoreData.finalAffinity + 100) / 200 * 100, 2), 100)}%`, background: isPositive ? 'linear-gradient(90deg, #c9b1bd, #b8909a)' : 'linear-gradient(90deg, #c8a0a8, #b87880)' }} />
                                         </div>
                                         <span className="text-[9px] font-mono font-bold shrink-0" style={{ color: '#8b7a7e' }}>{scoreData.finalAffinity}</span>
                                     </div>
@@ -1842,7 +1686,7 @@ const MessageItem = React.memo(({
                         </div>
                     )}
                     <div className="w-full px-5 my-3" {...interactionProps}>
-                        <div className="rounded-3xl bg-gradient-to-br from-slate-50 to-slate-100/80 border border-slate-200/50 p-4 shadow-sm">
+                        <div className="sully-chat-card-face rounded-3xl bg-gradient-to-br from-slate-50 to-slate-100/80 border border-slate-200/50 p-4 shadow-sm">
                             <div className="flex items-center gap-3">
                                 <TokenImg value={memoAvatar} alt={memoTitle} className="h-9 w-9 rounded-full object-cover ring-1 ring-slate-200/80" loading="lazy" decoding="async" />
                                 <div className="min-w-0 flex-1">
@@ -1869,7 +1713,7 @@ const MessageItem = React.memo(({
                     </div>
                 )}
                 <div className="flex justify-center my-6 px-10 w-full" {...interactionProps}>
-                    <div className="flex items-center gap-1.5 bg-slate-200/40 backdrop-blur-md text-slate-500 px-3 py-1 rounded-full shadow-sm border border-white/20 select-none cursor-pointer active:scale-95 transition-transform">
+                    <div className="sully-chat-system-notice flex items-center gap-1.5 bg-white/60 bg-slate-200/40 backdrop-blur-md text-slate-500 px-3 py-1 rounded-full shadow-sm border border-slate-200/70 border-white/20 select-none cursor-pointer active:scale-95 transition-transform">
                         {/* Optional Icon based on content */}
                         <img src={displayText.includes('任务') ? 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/2728.png' :
                         displayText.includes('纪念日') || displayText.includes('Event') ? 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4c5.png' :
@@ -1883,28 +1727,32 @@ const MessageItem = React.memo(({
 
     if (m.type === 'interaction') {
         return (
-            <div className={`flex flex-col items-center ${marginBottom} w-full animate-fade-in relative transition-[padding] duration-300 ${selectionMode ? 'pl-8' : ''}`}>
-                {selectionMode && (
-                    <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                        <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                            {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+            <>
+                {timeDividerNode}
+                <div className={`flex flex-col items-center ${marginBottom} w-full animate-fade-in relative transition-[padding] duration-300 ${selectionMode ? 'pl-8' : ''}`}>
+                    {selectionMode && (
+                        <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
+                            <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
+                                {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                            </div>
+                        </div>
+                    )}
+                    {timestampPosition === 'below' && showTimestamp !== 'never' && (
+                        <div className={`sully-chat-timestamp text-[10px] text-slate-400 mb-1 opacity-70 ${showTimestamp === 'hover' ? 'opacity-0 hover:opacity-100 transition-opacity' : ''}`}>{formatTime(m.timestamp)}</div>
+                    )}
+                    <div className="group relative cursor-pointer active:scale-95 transition-transform" {...interactionProps}>
+                            <div className="sully-chat-poke text-[11px] text-slate-500 bg-white/60 bg-slate-200/50 backdrop-blur-sm px-4 py-1.5 rounded-full flex items-center gap-1.5 border border-slate-200/70 border-white/40 shadow-sm select-none">
+                            <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f449.png" alt="poke" className="w-4 h-4 group-hover:animate-bounce" />
+                            <span className="font-medium opacity-80">{isUser ? '你' : charName}</span>
+                            <span className="opacity-60">戳了戳</span>
+                            <span className="font-medium opacity-80">{isUser ? charName : '你'}</span>
                         </div>
                     </div>
-                )}
-                <div className="text-[10px] text-slate-400 mb-1 opacity-70">{formatTime(m.timestamp)}</div>
-                <div className="group relative cursor-pointer active:scale-95 transition-transform" {...interactionProps}>
-                        <div className="text-[11px] text-slate-500 bg-slate-200/50 backdrop-blur-sm px-4 py-1.5 rounded-full flex items-center gap-1.5 border border-white/40 shadow-sm select-none">
-                        <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f449.png" alt="poke" className="w-4 h-4 group-hover:animate-bounce" />
-                        <span className="font-medium opacity-80">{isUser ? '你' : charName}</span>
-                        <span className="opacity-60">戳了戳</span>
-                        <span className="font-medium opacity-80">{isUser ? charName : '你'}</span>
-                    </div>
                 </div>
-            </div>
+            </>
         );
     }
 
-    const showPendingDots = isUser && isPending && pendingIndicator;
     // HTML 卡片（280px 定宽模块）默认位置就是"视觉居中"的约定：包装层打上 sully-html-wrap，
     // 让「聊天细节微调」的贴边/缩进规则 :not() 绕开它——美化怎么开卡片都不挪窝。
     const isHtmlCard = m.type === 'html_card';
@@ -1931,9 +1779,12 @@ const MessageItem = React.memo(({
             <div className={selectionMode ? 'pointer-events-none' : ''}>
                 <ThinkingChainBlock
                     chain={String(m.metadata!.thinkingChain)}
+                    initiallyExpanded={previewExpanded}
                     styleId={thinkingChainOptions?.styleId}
                     customColors={thinkingChainOptions?.customColors}
                     onOpenSettings={thinkingChainOptions?.onOpenSettings}
+                    translation={m.metadata?.thinkingChainTranslation}
+                    onTranslate={thinkingChainOptions?.onTranslate ? () => thinkingChainOptions.onTranslate!(m) : undefined}
                 />
             </div>
         </div>
@@ -1944,12 +1795,13 @@ const MessageItem = React.memo(({
                 voice={String(m.metadata.innerVoice)}
                 onSave={onSaveInnerVoice ? voice => onSaveInnerVoice(m.id, voice) : undefined}
             />}
+            {timeDividerNode}
             {centerModules && thinkingChainNode && (
-                <div className="px-3 flex justify-center">
+                <div className="sully-chat-psyche-row px-3 flex justify-center">
                     <div className="w-[72%] max-w-[72%]">{thinkingChainNode}</div>
                 </div>
             )}
-            <div className={[
+            <div data-selecting={selectionMode || undefined} className={[
                 'sully-chat-message',
                 isUser
                     ? 'sully-chat-message-user justify-end'
@@ -1960,7 +1812,12 @@ const MessageItem = React.memo(({
                 `flex items-end ${marginBottom} px-3 group select-none relative transition-[padding] duration-300`,
                 selectionMode ? 'pl-12' : '',
             ].filter(Boolean).join(' ')}
-            style={{ '--sully-chat-message-avatar-size': `${avatarSizePx}px` } as React.CSSProperties}>
+            style={{
+                ...(locationPinCharId ? { marginBottom: 18 } : {}),
+                '--sully-chat-message-avatar-size': `${avatarSizePx}px`,
+                '--sully-chat-avatar-time-space': showAvatarTime ? `${AVATAR_TIMESTAMP_HEIGHT}px` : undefined,
+                minHeight: showAvatarTime && shouldShowAvatar && !isModuleCard && avatarPlacement === 'beside' ? avatarSizePx + AVATAR_TIMESTAMP_HEIGHT : undefined,
+            } as React.CSSProperties}>
                 {selectionMode && (
                     <div className="absolute left-3 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
                         <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
@@ -1972,30 +1829,15 @@ const MessageItem = React.memo(({
                 {/* 白框布局钩子：组首额外挂一份默认隐藏的头像；显示它即可做“每轮一次、头像在气泡上方”。 */}
                 {isFirstInGroup && !isModuleCard && (
                     <div className={`sully-chat-turn-avatar-slot hidden absolute top-0 z-0 ${isUser ? 'right-3' : (selectionMode ? 'left-14' : 'left-3')}`}>
-                        {renderAvatar(isUser ? userAvatar : charAvatar, {
-                            visible: true,
-                            className: 'sully-chat-turn-avatar',
-                        })}
+                        {renderAvatar(isUser ? userAvatar : charAvatar, true)}
                     </div>
                 )}
 
                 {/* HTML / 音乐卡片是独立模块，不继承普通消息外壳的角色头像。卡片内部自己的头像不受影响。 */}
                 {!isUser && !isModuleCard && (
                     <div className={`sully-chat-message-avatar-slot absolute bottom-0 z-0 ${selectionMode ? 'left-14' : 'left-3'} transition-[left] duration-300`}>
-                        {renderAvatar(charAvatar, { className: 'sully-chat-message-avatar' })}
+                        {renderAvatar(charAvatar)}
                     </div>
-                )}
-
-                {showPendingDots && (
-                    <span
-                        className="inline-flex items-center gap-[3px] mb-2 mr-0.5 select-none pointer-events-none"
-                        aria-label="发送准备中"
-                        role="status"
-                    >
-                        <span className="w-1 h-1 rounded-full bg-slate-400/70 animate-dot-pulse" />
-                        <span className="w-1 h-1 rounded-full bg-slate-400/70 animate-dot-pulse" style={{ animationDelay: '0.15s' }} />
-                        <span className="w-1 h-1 rounded-full bg-slate-400/70 animate-dot-pulse" style={{ animationDelay: '0.3s' }} />
-                    </span>
                 )}
 
                 {/*
@@ -2009,7 +1851,7 @@ const MessageItem = React.memo(({
                         className={`absolute -right-10 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full flex items-center justify-center pointer-events-none transition-all duration-150 ${isReplyReady ? 'bg-indigo-500 text-white shadow-md shadow-indigo-200' : 'bg-white/90 text-slate-400 shadow-sm'}`}
                         style={{
                             opacity: Math.min(1, Math.abs(replyOffset) / 36),
-                            transform: `translateY(-50%) scale(${isReplyReady ? 1 : 0.86})`,
+                            transform: replyOffset !== 0 ? `translateY(-50%) scale(${isReplyReady ? 1 : 0.86})` : undefined,
                         }}
                     >
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4">
@@ -2020,7 +1862,7 @@ const MessageItem = React.memo(({
                     <div
                         className={`relative flex flex-col ${isModuleCard && centerModules ? 'items-center' : (isUser ? 'items-end' : 'items-start')} min-w-0`}
                         style={{
-                            transform: `translateX(${replyOffset}px)`,
+                            transform: replyOffset !== 0 ? `translateX(${replyOffset}px)` : undefined,
                             transition: isReplyGestureActive ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
                             touchAction: 'pan-y',
                             userSelect: 'none',
@@ -2031,10 +1873,17 @@ const MessageItem = React.memo(({
                     >
                     {!centerModules && thinkingChainNode}
                     <div className={selectionMode ? 'pointer-events-none' : ''}>
-                        {content}
+                        {<ChatCardSurface message={m}>{content}</ChatCardSurface>}
                     </div>
-                    {isLastInGroup && showTimestamp !== 'never' && (
-                        <div className={`absolute top-full ${isUser ? 'right-0' : 'left-0'} mt-0.5 px-1 text-[9px] text-slate-400/80 font-medium whitespace-nowrap pointer-events-none ${showTimestamp === 'hover' ? 'opacity-0 group-hover:opacity-100 transition-opacity' : ''}`}>{formatTime(m.timestamp)}</div>
+                    {(showSendProgress || showBelowTimestamp) && (
+                        <div className={`sully-chat-timestamp-slot absolute top-full ${isUser ? 'right-0' : 'left-0'} mt-0.5 px-1 flex items-center gap-1 text-[9px] text-slate-400/80 font-medium whitespace-nowrap pointer-events-none`}>
+                            {showSendProgress && <ChatSendProgress phase={sendPhase!} />}
+                            {showBelowTimestamp && (
+                                <span className={`sully-chat-timestamp ${showTimestamp === 'hover' ? 'opacity-0 group-hover:opacity-100 transition-opacity' : ''}`}>
+                                    {formatTime(m.timestamp)}
+                                </span>
+                            )}
+                        </div>
                     )}
                     </div>
                 </div>
@@ -2042,7 +1891,8 @@ const MessageItem = React.memo(({
                 {/* 用户侧若存在导入/历史模块卡，也保持同一条“卡片不带消息外侧头像”规则。 */}
                 {isUser && !isModuleCard && (
                     <div className={`sully-chat-message-avatar-slot absolute right-3 bottom-0 z-0 transition-[left] duration-300`}>
-                        {renderAvatar(userAvatar, { className: 'sully-chat-message-avatar' })}
+                        {renderAvatar(userAvatar)}
+                        {locationPinCharId && <ChatLocationPin charId={locationPinCharId} />}
                     </div>
                 )}
             </div>
@@ -2060,6 +1910,10 @@ const MessageItem = React.memo(({
     }
 
     // --- Music Card Rendering (一起听 / 加入歌单) ---
+    if (m.type === 'sully_help_card' && m.role === 'assistant' && m.charId === BUILTIN_SULLY_ID) {
+        return commonLayout(<SullyHelpCard />);
+    }
+
     if (m.type === 'music_card' && m.metadata?.song) {
         const song = m.metadata.song as { songId: number; name: string; artists: string; albumPic: string };
         const intent = (m.metadata.intent || 'join') as 'join' | 'add' | 'join_and_add';
@@ -2099,7 +1953,7 @@ const MessageItem = React.memo(({
         );
 
         return commonLayout(
-            <div className="w-64 rounded-2xl overflow-hidden shadow-sm border cursor-pointer active:opacity-90 transition-opacity"
+            <div className="sully-chat-card-face w-64 rounded-2xl overflow-hidden shadow-sm border cursor-pointer active:opacity-90 transition-opacity"
                 style={{
                     borderColor: '#f3d9e6',
                     background: 'linear-gradient(135deg, #fff2f7 0%, #f5edff 55%, #eaf1ff 100%)',
@@ -2146,7 +2000,7 @@ const MessageItem = React.memo(({
                 )}
 
                 {/* Cover */}
-                <div className="relative w-full h-28 overflow-hidden">
+                <div className="sully-chat-card-banner relative w-full h-28 overflow-hidden">
                     {song.albumPic ? (
                         <TokenImg
                             value={song.albumPic}
@@ -2207,20 +2061,14 @@ const MessageItem = React.memo(({
     // --- XHS Card Rendering (小红书笔记卡片) ---
     if (m.type === 'xhs_card' && m.metadata?.xhsNote) {
         const note = m.metadata.xhsNote;
-        const openXhsNote = () => {
-            const nid = note.noteId || note.note_id || note.id;
-            if (!nid) return;
-            const token = note.xsecToken || note.xsec_token;
-            const url = `https://www.xiaohongshu.com/explore/${nid}${token ? `?xsec_token=${encodeURIComponent(token)}&xsec_source=pc_feed` : ''}`;
-            window.open(url, '_blank', 'noopener,noreferrer');
-        };
+        const noteUrl = buildXhsNoteLink(note, /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
+            || navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
         return commonLayout(
-            <div
-                onClick={openXhsNote}
-                className="w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100 cursor-pointer active:opacity-90 transition-opacity">
+            <a href={noteUrl} target="_blank" rel="noopener noreferrer"
+                className="sully-chat-card-face block no-underline w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100 cursor-pointer active:opacity-90 transition-opacity">
                 {/* Cover image */}
                 {note.coverUrl ? (
-                    <div className="relative w-full h-36 bg-slate-100 overflow-hidden">
+                    <div className="sully-chat-card-media relative w-full h-36 bg-slate-100 overflow-hidden">
                         <img
                             src={note.coverUrl}
                             alt=""
@@ -2250,7 +2098,7 @@ const MessageItem = React.memo(({
                         )}
                     </div>
                 ) : (
-                    <div className="h-14 bg-gradient-to-r from-red-400 to-pink-500 flex items-center justify-center">
+                    <div className="sully-chat-card-banner h-14 bg-gradient-to-r from-red-400 to-pink-500 flex items-center justify-center">
                         <span className="text-white/80 text-xs font-medium tracking-wide">小红书笔记</span>
                     </div>
                 )}
@@ -2274,8 +2122,14 @@ const MessageItem = React.memo(({
                     <div className="mt-2 pt-1.5 flex items-center gap-1 text-[9px] text-slate-300">
                         <span className="text-red-400 font-bold">小红书</span> <span>·</span> <span>{note.type === 'video' ? '视频' : '笔记'}{isUser ? '分享' : '推荐'}</span>
                     </div>
+                    <div className="mt-1 text-[10px] text-slate-400"
+                        onPointerDown={e => { if (!selectionMode) e.stopPropagation(); }}
+                        onContextMenu={e => { if (!selectionMode) e.stopPropagation(); }}
+                        style={{WebkitTouchCallout:'default'}}>
+                        {noteUrl ? '点击查看原帖 · 长按此处复制链接' : '这张卡片缺少有效链接，可按标题搜索原帖'}
+                    </div>
                 </div>
-            </div>
+            </a>
         );
     }
 
@@ -2298,10 +2152,10 @@ const MessageItem = React.memo(({
         return commonLayout(
             <div
                 onClick={openPage}
-                className="w-64 bg-white rounded-2xl overflow-hidden border border-slate-200/80 shadow-[0_2px_10px_rgba(0,0,0,0.05)] cursor-pointer active:opacity-90 transition-opacity">
+                className="sully-chat-card-face w-64 bg-white rounded-2xl overflow-hidden border border-slate-200/80 shadow-[0_2px_10px_rgba(0,0,0,0.05)] cursor-pointer active:opacity-90 transition-opacity">
                 {/* 封面图（og:image / 正文首图 / 视频封面），加载失败自动隐藏 */}
                 {wp.image && (
-                    <div className="relative w-full h-32 bg-slate-100 overflow-hidden">
+                    <div className="sully-chat-card-media relative w-full h-32 bg-slate-100 overflow-hidden">
                         <img
                             src={wp.image}
                             alt=""
@@ -2374,7 +2228,7 @@ const MessageItem = React.memo(({
                 ? `「${meta.mcdCandidate.name}」`
                 : '';
             return commonLayout(
-                <div className="w-60 rounded-2xl overflow-hidden border border-yellow-200 shadow-sm bg-gradient-to-br from-yellow-50 to-amber-50 select-none">
+                <div className="sully-chat-card-face w-60 rounded-2xl overflow-hidden border border-yellow-200 shadow-sm bg-gradient-to-br from-yellow-50 to-amber-50 select-none">
                     <div className="flex items-center gap-2 px-3 py-2 bg-gradient-to-r from-yellow-300 to-amber-300">
                         <span className="text-lg">🍟</span>
                         <div className="flex-1 min-w-0">
@@ -2425,7 +2279,7 @@ const MessageItem = React.memo(({
                 ? `「${meta.luckinCandidate.name}」`
                 : '';
             return commonLayout(
-                <div className="w-60 rounded-2xl overflow-hidden border border-blue-200 shadow-sm bg-gradient-to-br from-blue-50 to-sky-50 select-none">
+                <div className="sully-chat-card-face w-60 rounded-2xl overflow-hidden border border-blue-200 shadow-sm bg-gradient-to-br from-blue-50 to-sky-50 select-none">
                     <div className="flex items-center gap-2 px-3 py-2 bg-gradient-to-r from-blue-600 to-sky-500">
                         <span className="text-lg">🦌</span>
                         <div className="flex-1 min-w-0">
@@ -2473,16 +2327,53 @@ const MessageItem = React.memo(({
     if (m.type === 'vr_card') {
         const md: any = m.metadata || {};
         const roomNameMap: Record<string, string> = {
-            library: '图书馆', music: '听歌房', guestbook: '留言簿', gym: '娱乐室', postoffice: '邮局',
+            library: '图书馆', music: '听歌房', guestbook: '留言簿', gym: '娱乐室', postoffice: '邮局', theater: '剧院', signal: '信号坠落处', sar: 'SAR 活动空间',
         };
         const roomInfo = { name: roomNameMap[md.room] || '彼方' };
         const activity: string = md.activity || '在彼方度过了一段时间。';
         const excerpts: string[] = Array.isArray(md.annotationExcerpts) ? md.annotationExcerpts : [];
         const timeStr = new Date(m.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+        const sarNote: any = md.sarCabinetNote;
+        if (sarNote?.id) {
+            const card = (
+                <div className="w-72 max-w-[82vw]">
+                    <div className="sully-chat-card-face relative overflow-hidden border border-stone-400/65 shadow-[4px_6px_0_rgba(86,78,66,.18)]" style={{ background: '#f4eddf', color: '#3f4744' }}>
+                        <div className="absolute inset-y-0 left-0 w-1.5 bg-gradient-to-b from-teal-700/80 via-slate-500/60 to-rose-700/70" />
+                        <div className="px-4 pl-5 pt-3 pb-2.5 flex items-start gap-2 border-b border-stone-400/45">
+                            <span className="mt-0.5 text-[15px] text-teal-700">✦</span>
+                            <div className="min-w-0 flex-1">
+                                <div className="text-[8px] tracking-[0.22em] font-bold text-teal-800/65">彼方 · 角色柜中随笔</div>
+                                <div className="mt-1 text-[15px] leading-snug font-bold text-stone-800" style={{ fontFamily: "'Noto Serif SC',serif" }}>{sarNote.title || '一次芯片事故'}</div>
+                                <div className="mt-1 text-[9px] text-stone-500">{sarNote.actorName || charName || 'Ta'} 给 {sarNote.targetName || '另一位玩家'} 用了两枚芯片</div>
+                            </div>
+                            <span className="text-[8px] text-stone-400">{timeStr}</span>
+                        </div>
+                        <div className="px-4 pl-5 py-3">
+                            <div className="flex items-center gap-1.5 text-[9px] text-teal-800/75">
+                                <span className="px-1.5 py-1 border border-teal-800/20 bg-white/30">{sarNote.variantTitle}</span><i className="not-italic text-stone-400">×</i><span className="px-1.5 py-1 border border-teal-800/20 bg-white/30">{sarNote.storyTitle}</span>
+                            </div>
+                            <blockquote className="my-2.5 px-2.5 py-2 border-l-2 border-rose-700/45 bg-[#e8ddce] text-[11px] leading-relaxed text-stone-700" style={{ fontFamily: "'Noto Serif SC',serif" }}>“{sarNote.highlight}”</blockquote>
+                            <p className="text-[11px] leading-[1.65] text-stone-600">{activity}</p>
+                            <details className="group mt-2 border-t border-dashed border-stone-400/50 pt-2 [&_summary]:list-none [&::-webkit-details-marker]:hidden">
+                                <summary className="cursor-pointer select-none text-[9px] font-bold text-teal-800/70">展开完整事故与 TA 的随笔 <span className="inline-block transition-transform group-open:rotate-90">›</span></summary>
+                                <div className="mt-2 space-y-2.5">
+                                    <div><div className="text-[8px] tracking-[0.14em] text-stone-400">事情经过</div><p className="mt-1 whitespace-pre-wrap text-[11px] leading-[1.75] text-stone-600">{sarNote.story}</p></div>
+                                    <div className="border-t border-stone-300/70 pt-2"><div className="text-[8px] tracking-[0.14em] text-rose-800/55">柜中随笔</div><p className="mt-1 whitespace-pre-wrap text-[11px] leading-[1.75] text-stone-700" style={{ fontFamily: "'Noto Serif SC',serif" }}>{sarNote.notes}</p></div>
+                                </div>
+                            </details>
+                        </div>
+                        <div className="px-4 pl-5 py-1.5 border-t border-stone-400/40 flex items-center justify-between text-[8px] text-stone-500">
+                            <span>TA 自己玩过的一局</span><span className="font-bold text-rose-800/60">已收入角色柜子</span>
+                        </div>
+                    </div>
+                </div>
+            );
+            return commonLayout(card);
+        }
         const card = (
             <div className="w-64">
                 <div
-                    className="rounded-xl overflow-hidden border border-indigo-300/40 shadow-[0_4px_16px_rgba(60,40,120,0.22)]"
+                    className="sully-chat-card-face rounded-xl overflow-hidden border border-indigo-300/40 shadow-[0_4px_16px_rgba(60,40,120,0.22)]"
                     style={{ background: 'linear-gradient(155deg,#2a2350 0%,#1b1838 100%)' }}
                 >
                     {/* 头部：彼方 · 房间 */}
@@ -2511,6 +2402,12 @@ const MessageItem = React.memo(({
                             </div>
                         )}
                         {/* 留言簿：把角色在墙上留的原话也显示出来 */}
+                        {md.privateWords && <blockquote className="mt-2 border-l-2 border-teal-200/50 pl-2 text-[12px] leading-relaxed text-indigo-50 whitespace-pre-wrap">{md.privateWords}</blockquote>}
+                        {md.fishing?.sale && <React.Suspense fallback={null}><AivenFishSaleReceipt sale={md.fishing.sale} sellerName={charName || 'Ta'} sellerWords={md.fishing.sale.sellerWords}/></React.Suspense>}
+                        {(md.marketActivity || md.marketEventId) && <details className="mt-2 text-[11px] text-indigo-200/80">
+                            <summary className="cursor-pointer">展开经过与原话</summary>
+                            <p className="mt-2 whitespace-pre-wrap break-words leading-relaxed">{m.content}</p>
+                        </details>}
                         {Array.isArray(md.boardPosts) && md.boardPosts.length > 0 && (
                             <div className="mt-2 space-y-1">
                                 {md.boardPosts.map((p: any, i: number) => (
@@ -2538,7 +2435,7 @@ const MessageItem = React.memo(({
         const accent = '#b89bff';
         const card = (
             <div className="w-64">
-                <div className="relative rounded-2xl overflow-hidden border shadow-[0_8px_28px_rgba(40,30,70,0.45)]"
+                <div className="sully-chat-card-face relative rounded-2xl overflow-hidden border shadow-[0_8px_28px_rgba(40,30,70,0.45)]"
                     style={{ borderColor: 'rgba(184,155,255,0.3)', background: 'linear-gradient(160deg,#221c33 0%,#171327 55%,#100d1c 100%)' }}>
                     <div className="absolute -top-7 -right-5 w-24 h-24 rounded-full pointer-events-none" style={{ background: 'radial-gradient(circle,rgba(184,155,255,.4),transparent 70%)' }} />
                     <div className="absolute inset-0 pointer-events-none opacity-50" style={{ backgroundImage: 'radial-gradient(1px 1px at 22% 24%,#c9b8ec,transparent),radial-gradient(1px 1px at 62% 18%,#e7c9f0,transparent),radial-gradient(1px 1px at 42% 36%,#bcd0f0,transparent)' }} />
@@ -2577,7 +2474,7 @@ const MessageItem = React.memo(({
     if (m.type === 'group_topic_card') {
         const box: any = m.metadata?.groupTopicBox || {};
         const card = (
-            <div className="w-72 rounded-2xl overflow-hidden border border-violet-200/70 bg-gradient-to-br from-violet-50 via-white to-indigo-50 shadow-sm">
+            <div className="sully-chat-card-face w-72 rounded-2xl overflow-hidden border border-violet-200/70 bg-gradient-to-br from-violet-50 via-white to-indigo-50 shadow-sm">
                 <div className="px-4 pt-3 pb-2 border-b border-violet-100 flex items-center gap-2">
                     <span className="w-8 h-8 rounded-xl bg-violet-100 text-violet-600 flex items-center justify-center">💬</span>
                     <div className="min-w-0 flex-1">
@@ -2586,6 +2483,7 @@ const MessageItem = React.memo(({
                     </div>
                 </div>
                 <div className="px-4 py-3">
+                    <GroupTopicDate box={box} />
                     <p className="text-[12px] leading-6 text-slate-600 whitespace-pre-wrap max-h-48 overflow-y-auto no-scrollbar">{box.summary || m.content}</p>
                 </div>
                 <div className="px-4 py-2 border-t border-violet-100 text-[9px] text-violet-400 flex justify-between">
@@ -2626,7 +2524,7 @@ const MessageItem = React.memo(({
             const card = (
                 <div className="w-64">
                     {/* 用原生 <details> 折叠：默认收起，点头部展开（无需 React state，避免在分支里用 hook） */}
-                    <details className="group relative rounded-2xl overflow-hidden border shadow-[0_8px_24px_rgba(10,12,20,0.5)] [&_summary]:list-none [&::-webkit-details-marker]:hidden"
+                    <details className="sully-chat-card-face group relative rounded-2xl overflow-hidden border shadow-[0_8px_24px_rgba(10,12,20,0.5)] [&_summary]:list-none [&::-webkit-details-marker]:hidden"
                         style={{ borderColor: `${mm.accent}44`, background: mm.bg }}>
                         <div className="absolute -top-8 -right-6 w-28 h-28 rounded-full blur-2xl pointer-events-none" style={{ background: `radial-gradient(circle, ${mm.accent}55, transparent 70%)` }} />
                         <summary className="relative px-3 pt-2.5 pb-2 flex items-center gap-2 border-b cursor-pointer select-none" style={{ borderColor: `${mm.accent}22` }}>
@@ -2656,7 +2554,7 @@ const MessageItem = React.memo(({
             const rAccent = isBlock ? '#fca5a5' : '#fb7185';
             const card = (
                 <div className="w-64">
-                    <div className="relative rounded-2xl overflow-hidden border shadow-[0_8px_24px_rgba(45,20,30,0.45)]"
+                    <div className="sully-chat-card-face relative rounded-2xl overflow-hidden border shadow-[0_8px_24px_rgba(45,20,30,0.45)]"
                         style={{ borderColor: 'rgba(251,113,133,0.3)', background: 'linear-gradient(160deg,#2a1620 0%,#1d1018 55%,#130a0f 100%)' }}>
                         <div className="absolute -top-7 -right-5 w-24 h-24 rounded-full pointer-events-none" style={{ background: 'radial-gradient(circle,rgba(251,113,133,.3),transparent 70%)' }} />
                         <div className="relative px-3 pt-2.5 pb-2 flex items-center gap-2 border-b" style={{ borderColor: 'rgba(251,113,133,0.18)' }}>
@@ -2688,7 +2586,7 @@ const MessageItem = React.memo(({
         const isChat = pc.kind === 'chat';
         const card = (
             <div className="w-64">
-                <div className="relative rounded-2xl overflow-hidden border shadow-[0_8px_24px_rgba(20,30,45,0.4)]"
+                <div className="sully-chat-card-face relative rounded-2xl overflow-hidden border shadow-[0_8px_24px_rgba(20,30,45,0.4)]"
                     style={{ borderColor: 'rgba(125,211,252,0.28)', background: 'linear-gradient(160deg,#10202b 0%,#0d1822 55%,#0a1019 100%)' }}>
                     <div className="absolute -top-7 -right-5 w-24 h-24 rounded-full pointer-events-none" style={{ background: 'radial-gradient(circle,rgba(125,211,252,.3),transparent 70%)' }} />
                     {/* 头部 */}
@@ -2737,7 +2635,7 @@ const MessageItem = React.memo(({
         };
         const card = (
             <div className="w-64">
-                <div className="relative rounded-2xl overflow-hidden border shadow-[0_8px_28px_rgba(30,18,48,0.5)]"
+                <div className="sully-chat-card-face relative rounded-2xl overflow-hidden border shadow-[0_8px_28px_rgba(30,18,48,0.5)]"
                     style={{ borderColor: `hsla(${HUE},55%,55%,0.32)`, background: `linear-gradient(160deg,hsl(${HUE},38%,20%) 0%,hsl(${HUE},42%,13%) 58%,#0f0a18 100%)` }}>
                     <div className="absolute -top-7 -right-5 w-24 h-24 rounded-full pointer-events-none" style={{ background: `radial-gradient(circle,hsla(${HUE},70%,60%,.35),transparent 70%)` }} />
                     <div className="absolute inset-0 pointer-events-none opacity-50" style={{ backgroundImage: 'radial-gradient(1px 1px at 22% 30%,rgba(200,180,255,.4),transparent),radial-gradient(1px 1px at 78% 18%,rgba(220,200,255,.35),transparent)' }} />
@@ -2786,14 +2684,13 @@ const MessageItem = React.memo(({
     }
 
     if (m.type === 'room_card') {
-        // 小屋「生活动态」轻量卡片：情绪评估顺风车偶尔捎带的一句小变化（utils/roomAmbient.ts）。
-        // content 进上下文，角色自然记得自己干过啥——不额外建 feed，卡片即记录。
+        // 兼容已保存的小屋生活动态卡片；情绪评估已不再生成新动态。
         const md: any = m.metadata || {};
         const timeStr = new Date(m.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
         const card = (
             <div className="w-56">
                 <div
-                    className="relative rounded-2xl overflow-hidden border border-amber-200/70 shadow-[0_4px_14px_rgba(200,160,90,0.18)]"
+                    className="sully-chat-card-face relative rounded-2xl overflow-hidden border border-amber-200/70 shadow-[0_4px_14px_rgba(200,160,90,0.18)]"
                     style={{ background: 'linear-gradient(160deg,#fffcf5 0%,#fdf6e8 60%,#faf0dc 100%)' }}
                 >
                     <div className="relative px-3 pt-2 pb-1.5 flex items-center gap-2 border-b border-amber-200/50">
@@ -2822,7 +2719,7 @@ const MessageItem = React.memo(({
         const card = (
             <div className="w-64">
                 <div
-                    className="relative rounded-2xl overflow-hidden border border-violet-200/70 shadow-[0_6px_20px_rgba(150,130,200,0.22)]"
+                    className="sully-chat-card-face relative rounded-2xl overflow-hidden border border-violet-200/70 shadow-[0_6px_20px_rgba(150,130,200,0.22)]"
                     style={{ background: 'linear-gradient(160deg,#fbf7ff 0%,#f1ebfa 55%,#eae3f6 100%)' }}
                 >
                     {/* 顶部淡紫光晕 + 月亮 + 星点（浅色系，和彼方的深色拉开差异） */}
@@ -2889,7 +2786,7 @@ const MessageItem = React.memo(({
         const card = (
             <div className="w-72">
                 <div
-                    className="rounded-2xl overflow-hidden border border-purple-300/30 shadow-[0_6px_20px_rgba(70,40,110,0.28)]"
+                    className="sully-chat-card-face rounded-2xl overflow-hidden border border-purple-300/30 shadow-[0_6px_20px_rgba(70,40,110,0.28)]"
                     style={{ background: 'linear-gradient(155deg,#2c1c44 0%,#1a1230 100%)' }}
                 >
                     {/* 头部 */}
@@ -2937,7 +2834,7 @@ const MessageItem = React.memo(({
         const card = (
             <div className="w-72">
                 <div
-                    className="rounded-2xl overflow-hidden border border-amber-300/40 shadow-[0_6px_20px_rgba(120,80,20,0.22)]"
+                    className="sully-chat-card-face rounded-2xl overflow-hidden border border-amber-300/40 shadow-[0_6px_20px_rgba(120,80,20,0.22)]"
                     style={{ background: 'linear-gradient(155deg,#fdf6e3 0%,#f5e9cf 100%)' }}
                 >
                     {/* 头部 */}
@@ -2986,13 +2883,13 @@ const MessageItem = React.memo(({
                 style={{ fontFamily: `'Noto Serif','Songti SC','Georgia',serif` }}
             >
                 <div
-                    className="rounded-lg overflow-hidden border border-stone-400/70 shadow-[0_3px_12px_rgba(60,50,30,0.18)]"
+                    className="sully-chat-card-face rounded-lg overflow-hidden border border-stone-400/70 shadow-[0_3px_12px_rgba(60,50,30,0.18)]"
                     style={{ background: 'linear-gradient(170deg,#faf6ec 0%,#f3ecdb 100%)' }}
                 >
                     {/* 报头 */}
                     <div className="px-3 pt-2 pb-1.5 border-b-2 border-double border-stone-500/60">
                         <div className="flex items-center justify-between text-stone-500">
-                            <span className="text-[8.5px] tracking-[0.3em] uppercase font-bold">SullyOS Daily</span>
+                            <span className="text-[8.5px] tracking-[0.3em] uppercase font-bold">SullyOS·糯米机 Daily</span>
                             <span className="text-[8.5px] tracking-wide">{dateStr} · 号外</span>
                         </div>
                     </div>
@@ -3047,6 +2944,9 @@ const MessageItem = React.memo(({
         return commonLayout(<HtmlCard html={html} />);
     }
 
+    if (m.type === 'friend_feed_share_card' && m.metadata?.friendFeedShare) {
+        return commonLayout(<FriendFeedShareCard share={m.metadata.friendFeedShare}/>);
+    }
     if (m.type === 'social_card' && m.metadata?.post) {
         const post = m.metadata.post;
         // If the saved image is a raw twemoji codepoint (eg "2728"), convert it to the actual emoji character;
@@ -3060,8 +2960,8 @@ const MessageItem = React.memo(({
             } catch {}
         }
         return commonLayout(
-            <div className="w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100 cursor-pointer active:opacity-90 transition-opacity">
-                <div className="h-32 w-full flex items-center justify-center text-6xl relative overflow-hidden" style={{ background: post.bgStyle || '#fce7f3' }}>
+            <div className="sully-chat-card-face w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100 cursor-pointer active:opacity-90 transition-opacity">
+                <div className="sully-chat-card-media h-32 w-full flex items-center justify-center text-6xl relative overflow-hidden" style={{ background: post.bgStyle || '#fce7f3' }}>
                     {displayImage || <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4c4.png" alt="document" className="w-12 h-12" />}
                     <div className="absolute bottom-0 left-0 w-full p-2 bg-gradient-to-t from-black/30 to-transparent">
                         <div className="text-white text-xs font-bold line-clamp-1">{post.title}</div>
@@ -3099,7 +2999,7 @@ const MessageItem = React.memo(({
             const diff = scoreData.finalAffinity - scoreData.initialAffinity;
             const isPositive = diff > 0;
             return commonLayout(
-                <div className="w-72 rounded-2xl overflow-hidden shadow-md" style={{ border: '1.5px solid rgba(200,185,190,0.4)', background: 'linear-gradient(180deg, #f0ebe8 0%, #fff 25%, #ece6e9 100%)' }} {...interactionProps}>
+                <div className="sully-chat-card-face w-72 rounded-2xl overflow-hidden shadow-md" style={{ border: '1.5px solid rgba(200,185,190,0.4)', background: 'linear-gradient(180deg, #f0ebe8 0%, #fff 25%, #ece6e9 100%)' }} {...interactionProps}>
                     {/* Header bar */}
                     <div className="px-4 pt-3 pb-2 flex items-center gap-2.5" style={{ borderBottom: '1px solid rgba(200,185,190,0.2)', background: 'linear-gradient(135deg, rgba(200,185,190,0.2), rgba(190,175,195,0.15))' }}>
                         {scoreData.charAvatar ? (
@@ -3122,7 +3022,7 @@ const MessageItem = React.memo(({
                         <div className="flex items-center gap-2">
                             <span className="text-[9px] font-bold shrink-0" style={{ color: '#9b8a8e' }}>好感度</span>
                             <div className="flex-1 h-1.5 rounded-full overflow-hidden" style={{ background: 'rgba(230,220,225,0.6)' }}>
-                                <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(Math.max((scoreData.finalAffinity + 100) / 200 * 100, 2), 100)}%`, background: isPositive ? 'linear-gradient(90deg, #c9b1bd, #b8909a)' : 'linear-gradient(90deg, #c8a0a8, #b87880)' }} />
+                                <div className="sully-chat-meter-fill h-full rounded-full transition-all" style={{ width: `${Math.min(Math.max((scoreData.finalAffinity + 100) / 200 * 100, 2), 100)}%`, background: isPositive ? 'linear-gradient(90deg, #c9b1bd, #b8909a)' : 'linear-gradient(90deg, #c8a0a8, #b87880)' }} />
                             </div>
                             <span className="text-[9px] font-mono font-bold shrink-0" style={{ color: '#8b7a7e' }}>{scoreData.finalAffinity}</span>
                         </div>
@@ -3160,7 +3060,7 @@ const MessageItem = React.memo(({
         if (scoreData?.type === 'whiteday_card') {
             const passed = scoreData.passed;
             return commonLayout(
-                <div className="w-72 rounded-2xl overflow-hidden shadow-md" style={{ background: 'linear-gradient(180deg, #fff8f0 0%, #fff 30%, #fdf3e8 100%)', border: '1.5px solid rgba(251,191,110,0.4)' }} {...interactionProps}>
+                <div className="sully-chat-card-face w-72 rounded-2xl overflow-hidden shadow-md" style={{ background: 'linear-gradient(180deg, #fff8f0 0%, #fff 30%, #fdf3e8 100%)', border: '1.5px solid rgba(251,191,110,0.4)' }} {...interactionProps}>
                     {/* Header */}
                     <div className="px-4 pt-3 pb-2.5 flex items-center gap-2.5" style={{ background: 'linear-gradient(135deg, rgba(251,191,110,0.25), rgba(249,168,96,0.15))', borderBottom: '1px solid rgba(251,191,110,0.2)' }}>
                         {scoreData.charAvatar ? (
@@ -3223,8 +3123,8 @@ const MessageItem = React.memo(({
             const pct = scoreData.scorePercent || 0;
             const gradientClass = pct === 100 ? 'from-emerald-400 to-teal-500' : pct >= 60 ? 'from-amber-400 to-orange-500' : 'from-red-400 to-rose-500';
             return commonLayout(
-                <div className="w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100" {...interactionProps}>
-                    <div className={`h-24 w-full bg-gradient-to-br ${gradientClass} flex flex-col items-center justify-center text-white relative`}>
+                <div className="sully-chat-card-face w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100" {...interactionProps}>
+                    <div className={`sully-chat-card-banner h-24 w-full bg-gradient-to-br ${gradientClass} flex flex-col items-center justify-center text-white relative`}>
                         <div className="text-3xl font-bold">{scoreData.score}<span className="text-lg opacity-70">/{scoreData.total}</span></div>
                         <div className="text-[10px] opacity-80 mt-1">{pct}%</div>
                     </div>
@@ -3257,8 +3157,8 @@ const MessageItem = React.memo(({
             };
             const gradient = coverGradients[scoreData.coverStyle] || coverGradients.sunset;
             return commonLayout(
-                <div className="w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100 cursor-pointer active:opacity-90 transition-opacity" {...interactionProps}>
-                    <div className={`h-28 w-full bg-gradient-to-br ${gradient} flex flex-col items-center justify-center text-white relative`}>
+                <div className="sully-chat-card-face w-64 bg-white rounded-xl overflow-hidden shadow-sm border border-slate-100 cursor-pointer active:opacity-90 transition-opacity" {...interactionProps}>
+                    <div className={`sully-chat-card-media h-28 w-full bg-gradient-to-br ${gradient} flex flex-col items-center justify-center text-white relative`}>
                         <div className="text-3xl mb-1">{scoreData.genreIcon || <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f3b5.png" alt="music" className="w-8 h-8" />}</div>
                         <div className="font-bold text-sm">{scoreData.title}</div>
                         {scoreData.subtitle && <div className="text-[10px] opacity-80">{scoreData.subtitle}</div>}
@@ -3288,11 +3188,78 @@ const MessageItem = React.memo(({
     }
 
     if (m.type === 'transfer') {
-        return <TransferCard m={m} isUser={isUser} charName={charName} commonLayout={commonLayout} selectionMode={selectionMode} onResolveTransfer={onResolveTransfer} />;
+        return <TransferCard m={m} isUser={isUser} charName={charName} commonLayout={commonLayout} selectionMode={selectionMode} onResolveTransfer={onResolveTransfer} initiallyOpen={previewTransferOpen} />;
     }
 
     if (m.type === 'life_card') {
         return <LifeRecordCard m={m} charName={charName} commonLayout={commonLayout} selectionMode={selectionMode} onResolveLifeRecord={onResolveLifeRecord} />;
+    }
+
+    if (m.type === 'collaboration_file') {
+        const fileName = String(m.metadata?.fileName || m.content || '未命名文件');
+        const mimeType = String(m.metadata?.mimeType || 'application/octet-stream');
+        const rawSize = Number(m.metadata?.fileSize || 0);
+        const fileSize = rawSize >= 1024 * 1024
+            ? `${(rawSize / (1024 * 1024)).toFixed(rawSize >= 10 * 1024 * 1024 ? 0 : 1)} MB`
+            : rawSize >= 1024 ? `${Math.max(1, Math.round(rawSize / 1024))} KB` : `${rawSize || 0} B`;
+        const extension = String(m.metadata?.format || fileName.split('.').pop() || 'FILE').toUpperCase().slice(0, 8);
+        const isPdf = extension === 'PDF' || mimeType.includes('pdf');
+        const isWord = ['DOC', 'DOCX'].includes(extension) || mimeType.includes('wordprocessingml');
+        const isInstallable = m.metadata?.collaborationAttachmentKind === 'installable' || mimeType.includes('vnd.sullyos.installable');
+        const displayExtension = isInstallable ? '作品' : extension;
+        const accentClass = isInstallable
+            ? 'bg-violet-50 text-violet-600 border-violet-100'
+            : isPdf
+            ? 'bg-rose-50 text-rose-600 border-rose-100'
+            : isWord ? 'bg-blue-50 text-blue-600 border-blue-100' : 'bg-slate-100 text-slate-600 border-slate-200';
+        const badgeClass = isInstallable ? 'bg-violet-600' : isPdf ? 'bg-rose-600' : isWord ? 'bg-blue-600' : 'bg-slate-600';
+        const openFile = async (event: React.MouseEvent<HTMLButtonElement>) => {
+            event.stopPropagation();
+            if (selectionMode) {
+                onToggleSelect(m.id);
+                return;
+            }
+            if (!onOpenCollaborationFile || openingCollaborationFile) return;
+            setOpeningCollaborationFile(true);
+            try {
+                await onOpenCollaborationFile(m);
+            } finally {
+                setOpeningCollaborationFile(false);
+            }
+        };
+        return commonLayout(
+            <button
+                type="button"
+                onClick={openFile}
+                disabled={openingCollaborationFile && !selectionMode}
+                className="sully-chat-card-face sully-collaboration-file group w-[min(276px,72vw)] overflow-hidden rounded-[18px] border border-slate-200/90 bg-white text-left shadow-[0_8px_24px_rgba(15,23,42,0.08)] transition-[transform,box-shadow,opacity] duration-150 active:scale-[0.985] disabled:opacity-70"
+                aria-label={`打开文件 ${fileName}`}
+            >
+                <span className="flex min-w-0 items-center gap-3.5 px-3.5 py-3.5">
+                    <span className={`sully-collaboration-file-icon relative grid h-12 w-11 shrink-0 place-items-center rounded-[13px] border ${accentClass}`}>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="h-6 w-6" aria-hidden="true">
+                            <path d="M7 3.75h6.75L18.5 8.5v11.75H7z" />
+                            <path d="M13.5 3.75V8.5h5" />
+                        </svg>
+                        <span className={`absolute -bottom-1 rounded-[5px] px-1.5 py-[1px] text-[7px] font-black tracking-[0.08em] text-white ${badgeClass}`}>{displayExtension}</span>
+                    </span>
+                    <span className="sully-collaboration-file-meta min-w-0 flex-1">
+                        <span className="sully-collaboration-file-name block max-h-[2.7em] overflow-hidden break-words text-[13px] font-semibold leading-[1.35] text-slate-800">{fileName}</span>
+                        <span className="sully-collaboration-file-detail mt-1.5 block text-[10px] font-medium tracking-wide text-slate-400">{displayExtension} · {fileSize}</span>
+                    </span>
+                    <span className="sully-collaboration-file-action grid h-8 w-8 shrink-0 place-items-center rounded-full text-slate-400 transition-colors group-hover:text-slate-700">
+                        {openingCollaborationFile ? (
+                            <svg viewBox="0 0 24 24" fill="none" className="h-[18px] w-[18px] animate-spin" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" opacity=".22"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg>
+                        ) : isInstallable ? (
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-[18px] w-[18px]" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.6"/></svg>
+                        ) : (
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-[18px] w-[18px]" aria-hidden="true"><path d="M12 3v12"/><path d="m7.5 11 4.5 4.5 4.5-4.5"/><path d="M5 20h14"/></svg>
+                        )}
+                    </span>
+                </span>
+                <span className="block border-t border-slate-100 px-3.5 py-2 text-[9px] font-semibold tracking-[0.12em] text-slate-400">协同工作 · {isInstallable ? '可安装作品' : '原始文件'}</span>
+            </button>
+        );
     }
 
     // 表情气泡默认尺寸 160→96（吸收社区美化的共识尺寸）。sully-emoji-msg 是给自定义 CSS 用的
@@ -3301,7 +3268,7 @@ const MessageItem = React.memo(({
     if (m.type === 'emoji') {
         return commonLayout(
             m.content ? (
-                <TokenImg value={m.content} className="sully-emoji-msg max-w-[var(--sully-emoji-size,96px)] max-h-[var(--sully-emoji-size,96px)] w-auto h-auto object-contain hover:scale-105 transition-transform drop-shadow-md active:scale-95" loading="lazy" decoding="async" />
+                <EmojiImage value={m.content} className="sully-emoji-msg max-w-[var(--sully-emoji-size,96px)] max-h-[var(--sully-emoji-size,96px)] w-auto h-auto object-contain hover:scale-105 transition-transform drop-shadow-md active:scale-95" loading="lazy" decoding="async" />
             ) : (
                 <div className="px-3 py-2 rounded-2xl bg-slate-100 text-slate-400 text-xs italic">[表情已丢失]</div>
             )
@@ -3312,12 +3279,10 @@ const MessageItem = React.memo(({
         return commonLayout(
             <div className="relative group">
                 {m.content ? (
-                    <TokenImg
+                    <ChatImage
                         value={m.content}
-                        className="max-w-[200px] max-h-[300px] rounded-2xl"
-                        alt="Uploaded"
-                        loading={isLatestMessage ? 'eager' : 'lazy'}
-                        decoding="async"
+                        selectionMode={selectionMode}
+                        eager={isLatestMessage}
                         onLoad={() => onMediaLoad?.(m.id)}
                     />
                 ) : (
@@ -3351,105 +3316,22 @@ const MessageItem = React.memo(({
         ...(bubbleVariant === 'shadow' ? { boxShadow: '0 4px 12px rgba(0,0,0,0.12)' } : {}),
         ...(bubbleVariant === 'flat' ? { boxShadow: 'none' } : {}),
         ...(bubbleVariant === 'wechat' ? { boxShadow: 'none', border: '1px solid rgba(15,23,42,0.05)' } : {}),
-        ...(bubbleVariant === 'ios' ? { boxShadow: '0 10px 24px rgba(148,163,184,0.16)', border: '1px solid rgba(255,255,255,0.75)', backdropFilter: 'blur(12px)' } : {}),
-    };
-
-    // --- Inline formatting parser: code → bold → italic → plain ---
-    const renderInline = (text: string): React.ReactNode[] => {
-        // Pre-clean: markdown links [text](url) → just text
-        let cleaned = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-        // Pre-clean: stray backticks
-        cleaned = cleaned.replace(/``+/g, '').replace(/(^|\s)`(\s|$)/g, '$1$2');
-
-        const nodes: React.ReactNode[] = [];
-        let nodeKey = 0;
-
-        // Step 1: Split by inline code (`code`)
-        const codeParts = cleaned.split(/(`[^`]+`)/g);
-        for (const codePart of codeParts) {
-            if (codePart.startsWith('`') && codePart.endsWith('`') && codePart.length > 2) {
-                nodes.push(<code key={nodeKey++} className="bg-black/10 px-1 py-0.5 rounded text-[13px] font-mono">{codePart.slice(1, -1)}</code>);
-                continue;
-            }
-            // Step 2: Split by bold (**text**)
-            const boldParts = codePart.split(/(\*\*[^*]+\*\*)/g);
-            for (const boldPart of boldParts) {
-                if (boldPart.startsWith('**') && boldPart.endsWith('**') && boldPart.length > 4) {
-                    nodes.push(<strong key={nodeKey++} className="font-bold">{boldPart.slice(2, -2)}</strong>);
-                    continue;
-                }
-                // Strip orphaned ** that didn't form a valid bold pair
-                const cleanedBold = boldPart.replace(/\*\*/g, '');
-                // Step 3: Split by italic (*text*) — safe because ** already stripped
-                const italicParts = cleanedBold.split(/(\*[^*]+\*)/g);
-                for (const italicPart of italicParts) {
-                    if (italicPart.startsWith('*') && italicPart.endsWith('*') && italicPart.length > 2) {
-                        nodes.push(<em key={nodeKey++} className="italic opacity-80">{italicPart.slice(1, -1)}</em>);
-                        continue;
-                    }
-                    // Strip orphaned * that didn't form a valid italic pair
-                    const cleanedItalic = italicPart.replace(/\*/g, '');
-                    if (cleanedItalic) nodes.push(cleanedItalic);
-                }
-            }
-        }
-        return nodes;
-    };
-
-    // --- Enhanced Text Rendering (Markdown Lite) ---
-    const renderContent = (text: string) => {
-        // 1. Split by Code Blocks (triple backtick)
-        const parts = text.split(/(```[\s\S]*?```)/g);
-        return parts.map((part, index) => {
-            // Render Code Block
-            if (part.startsWith('```') && part.endsWith('```')) {
-                const codeContent = part.replace(/^```\w*\n?/, '').replace(/```$/, '');
-                return (
-                    <pre key={index} className="bg-black/80 text-gray-100 p-3 rounded-lg text-xs font-mono overflow-x-auto my-2 whitespace-pre shadow-inner border border-white/10">
-                        {codeContent}
-                    </pre>
-                );
-            }
-
-            // Clean stray backtick artifacts from non-code text
-            let cleanedPart = part
-                .replace(/``+/g, '')
-                .replace(/(^|\s)`(\s|$)/gm, '$1$2');
-
-            // Render Regular Text (split by newlines for paragraph spacing)
-            return cleanedPart.split('\n').map((line, lineIdx) => {
-                const key = `${index}-${lineIdx}`;
-
-                // Quote Format "> text"
-                if (line.trim().startsWith('>')) {
-                    const quoteText = line.trim().substring(1).trim();
-                    if (!quoteText) return null;
-                    return (
-                        <div key={key} className="my-1 pl-2.5 border-l-[3px] border-current opacity-70 italic text-[13px]">
-                            {renderInline(quoteText)}
-                        </div>
-                    );
-                }
-
-                // Markdown Header "# text" → render as bold text (strip the #)
-                const headerMatch = line.match(/^#{1,6}\s+(.+)$/);
-                if (headerMatch) {
-                    return <div key={key} className="min-h-[1.2em] font-bold">{renderInline(headerMatch[1])}</div>;
-                }
-
-                return <div key={key} className="min-h-[1.2em]">{renderInline(line)}</div>;
-            });
-        });
+        ...(bubbleVariant === 'ios'
+            ? {
+                  boxShadow: '0 10px 24px rgba(148,163,184,0.16)',
+                  border: '1px solid rgba(255,255,255,0.75)',
+                  ...(isReducedBlurActive() ? {} : { backdropFilter: 'blur(12px)' }),
+              }
+            : {}),
     };
 
     // Robust content cleanup: strip legacy markers, separators, bilingual tags, stray formatting
-    const stripJunk = (s: string) => stripFishCuesForDisplay(s
+    const stripJunk = (s: string) => stripFishCuesForDisplay(stripLeakedSourceTags(s)
         .replace(/%%TRANS%%[\s\S]*/gi, '')           // legacy translation marker
         .replace(/%%BILINGUAL%%/gi, '\n')            // raw bilingual marker → newline
         // stray bilingual XML tags — 容错版：全角括号/斜杠、标签内空格、简繁、少写 `>` 的截断形态
         // (如 `</译文`) 都吃掉。掉格式消息已经按破标签落过库，显示端不容错就会原样漏给用户。
         .replace(/[<＜]\s*[/／]?\s*(?:翻[译譯]|原文|[译譯]文)\s*[>＞]?/g, '')
-        .replace(/\s*\[(?:聊天|通话|约会)\]\s*/g, '\n')   // source tags leaked from history context
         .replace(/\[\[(?:QU[OA]TE|引用)[：:][\s\S]*?\]\]/g, '')  // residual double-bracket quotes (incl. typos & Chinese)
         .replace(/\[(?:QU[OA]TE|引用)[：:][^\]]*\]/g, '')     // residual single-bracket quotes (incl. typos & Chinese)
         .replace(/\[[^\[\]\n「」]{0,24}引用了[^\[\]\n「」]{0,24}「[^」\n]*?」[^\[\]\n]{0,24}\]\s*/g, '')  // imitated history render [xx引用了xx说的「…」，并回复了 ↓]
@@ -3475,11 +3357,16 @@ const MessageItem = React.memo(({
         .replace(/\n{3,}/g, '\n\n')                  // collapse excess newlines
         .trim());   // ⚠️ 末尾再洗一遍鱼声情绪 cue（[excited]/[pause]/(laughs) 等），避免漏到气泡/翻译里
 
-    const rawContent = m.content;
+    const sarSurfaceText = typeof m.metadata?.sarModuleSurface?.surface === 'string'
+        ? m.metadata.sarModuleSurface.surface.trim()
+        : '';
+    const hasSarSurface = !!sarSurfaceText;
+    const rawContent = hasSarSurface && !showSarTruth ? sarSurfaceText : m.content;
 
     // 语音文字（转文字面板 / 语音条预览）显示前：先洗 MiniMax 标记，再洗鱼声情绪 cue，
     // 两家服务商的演出标记都不会漏给用户看。
-    const cleanVoiceText = (t?: string | null) => stripFishCuesForDisplay(cleanVoiceMarkupForDisplay(t ?? ''));
+    // 旧数据里口播文本可能混着整块字幕（字幕曾写进语音标签里），字幕另有一行显示，这里剥掉。
+    const cleanVoiceText = (t?: string | null) => stripFishCuesForDisplay(cleanVoiceMarkupForDisplay((t ?? '').replace(/<字幕>[\s\S]*?<\/字幕>/g, '')));
 
     // 引用快照原样存着 %%BILINGUAL%% 等原始标记（双语消息），预览前先清洗。
     // 历史快照里还可能原样躺着图片令牌 / data: / 图床 URL（用户侧引用图片消息时曾直接落库），
@@ -3506,16 +3393,28 @@ const MessageItem = React.memo(({
     // Check if raw content has a <语音> tag (voice-only message that hasn't been TTS'd yet).
     // 未闭合的开标签也算 (历史坏数据: 语音块曾被 chunkText 切碎, 开标签落单) —
     // 当语音条渲染 + 转文字兜底, 而不是把原始标签漏给用户看。
-    const hasVoiceTag = !isUser && /<[语語]音[^>]*>/.test(m.content);
+    const voiceMarkupContent = hasSarSurface && !showSarTruth && /<[语語]音[^>]*>/.test(sarSurfaceText)
+        ? sarSurfaceText
+        : m.content;
+    const hasVoiceTag = !isUser && /<[语語]音[^>]*>/.test(voiceMarkupContent);
     // Spoken text inside the <语音> tag — lets the placeholder bar offer a 转文字 toggle
     // even when no audio was synthesized (e.g. character has no MiniMax voice configured),
     // so fake voice messages stay readable just like real ones.
     // 配对优先; 配不上 (未闭合) 就取开标签之后的全部内容。
     const voiceTagText = hasVoiceTag ? cleanVoiceText((
-        m.content.match(/<[语語]音[^>]*>([\s\S]*?)<\/\s*[语語]音\s*>/)?.[1]
-        ?? m.content.match(/<[语語]音[^>]*>([\s\S]*)$/)?.[1]
+        voiceMarkupContent.match(/<[语語]音[^>]*>([\s\S]*?)<\/\s*[语語]音\s*>/)?.[1]
+        ?? voiceMarkupContent.match(/<[语語]音[^>]*>([\s\S]*)$/)?.[1]
         ?? ''
     ).replace(/<字幕>[\s\S]*?<\/字幕>/g, '').trim()) : '';
+    const voiceSubtitleText = cleanVoiceText(
+        voiceMarkupContent.match(/<字幕>([\s\S]*?)<\/字幕>/)?.[1] || '',
+    );
+    const generatedVoiceText = showSarTruth && hasSarSurface && voiceTagText
+        ? voiceTagText
+        : cleanVoiceText(voiceData?.spokenText);
+    const generatedVoiceSubtitle = showSarTruth && hasSarSurface
+        ? voiceSubtitleText
+        : cleanVoiceText(voiceData?.originalText);
     const hasVoiceContent = voiceData?.url || voiceLoading || hasVoiceTag;
     // Don't render empty bubbles (e.g. messages that were just "---"), unless voice data exists or pending
     if (!displayContent && !hasVoiceContent) return null;
@@ -3572,15 +3471,23 @@ const MessageItem = React.memo(({
             {/* Layer 4: Text Content — shown when there's visible text after stripping voice tags */}
             {/* 外语语音消息把双语文字交给下方语音条渲染，顶部不再重复正文 */}
             {displayContent && !isForeignVoiceMsg && (
-            <div className="relative z-10 text-[15px] leading-relaxed whitespace-pre-wrap break-words select-text" style={{ color: styleConfig.textColor }}>
+            <ChatTranslationText className="relative z-10 text-[15px] leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] select-text" style={{ color: styleConfig.textColor }}
+                subtitle={showExpandedTranslation && translationStyle === 'subtitle' ? renderContent(langBContent) : undefined}>
                 {renderContent(displayContent)}
-                {showExpandedTranslation && (
+                {showExpandedTranslation && translationStyle !== 'subtitle' && (
                     <div className="mt-2.5 pt-2 border-t border-current/15">
                         <div className="mb-1 text-[9px] font-bold tracking-[0.16em] opacity-40 select-none">翻译</div>
                         {renderContent(langBContent)}
                     </div>
                 )}
-            </div>
+            </ChatTranslationText>
+            )}
+
+            {hasSarSurface && (displayContent || hasVoiceContent) && (
+                <div className="sar-chat-speech-control" style={{ color: styleConfig.textColor }}>
+                    <SARSpeechSwitch truth={showSarTruth} moduleTitle={m.metadata?.sarModuleSurface?.moduleTitle}
+                        onToggle={() => setShowSarTruth(value => !value)} />
+                </div>
             )}
 
             {/* Layer 5: 双语「翻译/原文」切换 —— 气泡内右下角，细分隔线压层级，小灰字克制易找 */}
@@ -3695,28 +3602,28 @@ const MessageItem = React.memo(({
                                         {/* When foreign lang voice: show spoken text first, then Chinese translation */}
                                         {voiceData.lang && voiceData.spokenText ? (
                                             <>
-                                                <div className="whitespace-pre-wrap">{cleanVoiceText(voiceData.spokenText)}</div>
-                                                {(cleanVoiceText(voiceData.originalText) || displayContent) && (
+                                                <div className="whitespace-pre-wrap">{generatedVoiceText}</div>
+                                                {(generatedVoiceSubtitle || displayContent) && (
                                                     <div
                                                         style={{ opacity: 0.65 }}
                                                         className="whitespace-pre-wrap text-[10px] mt-1 pt-1 border-t border-current/10"
                                                     >
-                                                        {cleanVoiceText(voiceData.originalText) || displayContent}
+                                                        {generatedVoiceSubtitle || displayContent}
                                                     </div>
                                                 )}
                                             </>
                                         ) : (
                                             <>
                                                 {/* Default: show original text */}
-                                                {(cleanVoiceText(voiceData.originalText) || displayContent) && (
-                                                    <div className="whitespace-pre-wrap">{cleanVoiceText(voiceData.originalText) || displayContent}</div>
+                                                {(generatedVoiceSubtitle || displayContent) && (
+                                                    <div className="whitespace-pre-wrap">{generatedVoiceSubtitle || displayContent}</div>
                                                 )}
-                                                {cleanVoiceText(voiceData.spokenText) && (
+                                                {generatedVoiceText && (
                                                     <div
-                                                        style={{ opacity: (cleanVoiceText(voiceData.originalText) || displayContent) ? 0.55 : 1 }}
-                                                        className={`whitespace-pre-wrap ${(cleanVoiceText(voiceData.originalText) || displayContent) ? 'text-[10px] mt-1 pt-1 border-t border-current/10' : ''}`}
+                                                        style={{ opacity: (generatedVoiceSubtitle || displayContent) ? 0.55 : 1 }}
+                                                        className={`whitespace-pre-wrap ${(generatedVoiceSubtitle || displayContent) ? 'text-[10px] mt-1 pt-1 border-t border-current/10' : ''}`}
                                                     >
-                                                        {cleanVoiceText(voiceData.spokenText)}
+                                                        {generatedVoiceText}
                                                     </div>
                                                 )}
                                             </>
@@ -3749,19 +3656,19 @@ const MessageItem = React.memo(({
                             >
                                 <button
                                     onClick={(e) => { e.stopPropagation(); e.preventDefault(); onPlayVoice?.(m.id); }}
-                                    className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.92] transition-transform"
+                                    className="sully-voice-bar-button shrink-0 w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.92] transition-transform"
                                     style={{ backgroundColor: vbBg ? 'rgba(255,255,255,0.25)' : 'rgba(148,163,184,0.2)' }}
                                 >
                                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill={vbBtn || '#64748b'} className="w-3 h-3 ml-0.5"><path d="M6.3 2.84A1.5 1.5 0 0 0 4 4.11v11.78a1.5 1.5 0 0 0 2.3 1.27l9.344-5.891a1.5 1.5 0 0 0 0-2.538L6.3 2.841Z" /></svg>
                                 </button>
-                                <div className="flex-1 flex items-center gap-[3px] h-5 overflow-hidden">
+                                <div className="sully-voice-bar-wave flex-1 flex items-center gap-[3px] h-5 overflow-hidden">
                                     {[4, 10, 6, 14, 8, 12, 5, 11, 7, 13, 4, 9, 6, 11, 5, 8, 10, 7, 12, 6].map((h, i) => (
-                                        <div key={i} className="w-[2.5px] rounded-full" style={{ height: `${Math.max(2, h * 0.4)}px`, backgroundColor: vbWave ? vbWave + '60' : `rgba(148, 163, 184, ${0.25 + (h / 14) * 0.35})` }} />
+                                        <div key={i} className="sully-voice-bar-wave-segment w-[2.5px] rounded-full" style={{ height: `${Math.max(2, h * 0.4)}px`, backgroundColor: vbWave ? vbWave + '60' : `rgba(148, 163, 184, ${0.25 + (h / 14) * 0.35})` }} />
                                     ))}
                                 </div>
                                 {(voiceTagText || displayContent) ? (
                                     <div
-                                        className={`shrink-0 ml-0.5 px-1.5 py-0.5 rounded-lg text-[9px] font-medium transition-all ${showVoiceText ? 'ring-1 ring-current/20' : ''}`}
+                                        className={`sully-voice-bar-toggle shrink-0 ml-0.5 px-1.5 py-0.5 rounded-lg text-[9px] font-medium transition-all ${showVoiceText ? 'ring-1 ring-current/20' : ''}`}
                                         style={{
                                             color: vbText || 'rgba(100,116,139,0.7)',
                                             backgroundColor: showVoiceText ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.04)',
@@ -3803,11 +3710,19 @@ const MessageItem = React.memo(({
            prev.msg.metadata?.receipt === next.msg.metadata?.receipt &&
            prev.msg.metadata?.innerVoice === next.msg.metadata?.innerVoice &&
            prev.onSaveInnerVoice === next.onSaveInnerVoice &&
+           prev.msg.metadata?.thinkingChain === next.msg.metadata?.thinkingChain &&
+           prev.msg.metadata?.thinkingChainTranslation?.source === next.msg.metadata?.thinkingChainTranslation?.source &&
+           prev.msg.metadata?.thinkingChainTranslation?.text === next.msg.metadata?.thinkingChainTranslation?.text &&
+           prev.msg.metadata?.thinkingChainTranslation?.segments === next.msg.metadata?.thinkingChainTranslation?.segments &&
+           prev.thinkingChainOptions === next.thinkingChainOptions &&
+           prev.msg.metadata?.sarModuleSurface?.surface === next.msg.metadata?.sarModuleSurface?.surface &&
            prev.isFirstInGroup === next.isFirstInGroup &&
            prev.isLastInGroup === next.isLastInGroup &&
            prev.activeTheme === next.activeTheme &&
            prev.charAvatar === next.charAvatar &&
+           prev.onOpenCharacterProfile === next.onOpenCharacterProfile &&
            prev.charName === next.charName &&
+           prev.locationPinCharId === next.locationPinCharId &&
            prev.userAvatar === next.userAvatar &&
            prev.isLatestMessage === next.isLatestMessage &&
            prev.onMediaLoad === next.onMediaLoad &&
@@ -3815,6 +3730,7 @@ const MessageItem = React.memo(({
            prev.isSelected === next.isSelected &&
            prev.translationEnabled === next.translationEnabled &&
            prev.translationExpanded === next.translationExpanded &&
+           prev.translationStyle === next.translationStyle &&
            prev.isShowingTarget === next.isShowingTarget &&
            prev.avatarShape === next.avatarShape &&
            prev.avatarSize === next.avatarSize &&
@@ -3822,11 +3738,24 @@ const MessageItem = React.memo(({
            prev.bubbleVariant === next.bubbleVariant &&
            prev.messageSpacing === next.messageSpacing &&
            prev.showTimestamp === next.showTimestamp &&
+           prev.avatarPlacement === next.avatarPlacement &&
+           prev.timestampPosition === next.timestampPosition &&
+           prev.startsTimeSegment === next.startsTimeSegment &&
+           prev.timestampNow?.getTime() === next.timestampNow?.getTime() &&
+           prev.sendPhase === next.sendPhase &&
            prev.moduleAlign === next.moduleAlign &&
+           prev.previewExpanded === next.previewExpanded &&
+           prev.previewTransferOpen === next.previewTransferOpen &&
            prev.suppressEntranceAnimation === next.suppressEntranceAnimation &&
            prev.voiceData?.url === next.voiceData?.url &&
            prev.voiceLoading === next.voiceLoading &&
            prev.isVoicePlaying === next.isVoicePlaying;
 });
 
-export default MessageItem;
+// System-authored diary/settlement/call cards bypass the normal bubble layout.
+// They still participate in the same whitebox styling contract.
+export default function ChatMessage(props:MessageItemProps){
+ return props.msg.role==='system'
+  ? <ChatCardSurface message={props.msg}><div className="sully-chat-system"> <MessageItem {...props}/> </div></ChatCardSurface>
+  : props.msg.type==='interaction' ? <div className="sully-chat-interaction"><MessageItem {...props}/></div> : <MessageItem {...props}/>;
+}

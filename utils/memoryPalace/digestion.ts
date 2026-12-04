@@ -23,6 +23,7 @@
  * 这不是分区域轮流审查，而是一次 LLM 调用，角色作为一个整体去"回想"。
  */
 
+import { readMaintenanceSettings } from './maintenanceMode';
 import type { MemoryNode, Anticipation, PersonalityStyle, EmbeddingConfig, RemoteVectorConfig, PlateRoom, DigestReport, DigestReportSection } from './types';
 import { PLATE_TITLES } from './types';
 import type { LightLLMConfig } from './pipeline';
@@ -247,6 +248,7 @@ async function gatherDigestMaterial(charId: string): Promise<{
 // ─── LLM 统一消化调用 ────────────────────────────────
 
 async function callDigestLLM(
+    charId: string,
     charName: string,
     charPersona: string,
     material: {
@@ -367,7 +369,7 @@ Omit unchanged items. Output only items that changed.`;
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${llmConfig.apiKey}`,
+                    'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
                 },
                 body: JSON.stringify({
                     model: llmConfig.model,
@@ -380,7 +382,7 @@ Omit unchanged items. Output only items that changed.`;
                     stream: false,
                 }),
             },
-            2, 120_000, { appName: '记忆宫殿', purpose: '记忆消化' }
+            2, 120_000, { appId: 'memorypalace', appName: '记忆宫殿', charId, charName, purpose: '记忆消化' }
         );
 
         const reply = data.choices?.[0]?.message?.content || '';
@@ -431,8 +433,8 @@ Omit unchanged items. Output only items that changed.`;
         });
 
     } catch (err: any) {
-        console.warn('⚡ [Digest] LLM call failed:', err.message);
-        return [];
+        console.warn('⚡ [Digest] LLM call failed:', err?.message || err);
+        throw err;
     }
 }
 
@@ -853,6 +855,7 @@ export async function runCognitiveDigestion(
     /** 阶段回调：LLM 调用链较长（审视→回填→整理），让前端能实时告诉用户别走开 */
     onProgress?: (stage: string) => void,
 ): Promise<DigestResult | null> {
+    if (!manualTrigger && readMaintenanceSettings().enabled) return null;
     const trigger: 'auto' | 'manual' = manualTrigger ? 'manual' : 'auto';
 
     // 并发锁：同一角色同时只跑一个消化。链路长（审视→回填→整理），没有锁时
@@ -896,9 +899,16 @@ export async function runCognitiveDigestion(
 
     console.log(`🧠 [Digest] Starting cognitive digestion for ${charName}: ${material.atticNodes.length} attic, ${material.anticipations.length} anticipations, ${material.studyNodes.length} study, ${material.userRoomNodes.length} user, ${material.selfRoomNodes.length} self, ${material.recentEpisodes.length} episodes(回看)`);
 
-    // LLM 统一消化
+    // LLM 统一消化：失败时不能把送审候选误标成 digestedAt（当作“看过了”永久退场），
+    // 手动触发直接向上抛错展示失败原因，后台自动触发则静默结束等待下一个 50 轮周期。
     onProgress?.('正在审视记忆…');
-    const actions = await callDigestLLM(charName, charPersona, material, llmConfig, userName);
+    let actions: Awaited<ReturnType<typeof callDigestLLM>>;
+    try {
+        actions = await callDigestLLM(charId, charName, charPersona, material, llmConfig, userName);
+    } catch (err) {
+        if (manualTrigger) throw err;
+        return null;
+    }
 
     // 执行动作：状态机改现有节点；概括类产出汇集为门牌蒸馏候选
     const { result, plateSubmissions } = await executeActions(actions, charId, material);
@@ -1032,7 +1042,7 @@ Return strict JSON only:
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${llmConfig.apiKey}`,
+                    'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
                 },
                 body: JSON.stringify({
                     model: llmConfig.model,
@@ -1046,7 +1056,7 @@ Return strict JSON only:
                     stream: false,
                 }),
             },
-            2, 120_000, { appName: '记忆宫殿', charName, purpose: '人格审视' }
+            2, 120_000, { appId: 'memorypalace', appName: '记忆宫殿', charId, charName, purpose: '人格审视' }
         );
 
         const reply = data.choices?.[0]?.message?.content || '';

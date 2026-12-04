@@ -33,6 +33,30 @@ export interface FeishuDiaryPreview {
     content: string;
 }
 
+// ==================== 通用纯文本/JSON 错误摘要（Worker 安全叶子） ====================
+
+const summarizeRealtimeHttpError = (rawText: string): string => {
+    const trimmed = (rawText || '').trim();
+    if (!trimmed) return '';
+    if (/^\s*<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
+        const title = trimmed.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, ' ').trim() || '';
+        const h1 = trimmed.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() || '';
+        return [title, h1 && h1 !== title ? h1 : ''].filter(Boolean).join(' · ').slice(0, 140) || '网关返回 HTML 错误页';
+    }
+    try {
+        const parsed = JSON.parse(trimmed);
+        const rawErr = parsed?.error ?? parsed?.msg ?? parsed?.message;
+        if (typeof rawErr === 'string' && rawErr.trim()) return rawErr.trim().slice(0, 140);
+        if (rawErr && typeof rawErr === 'object') {
+            const inner = rawErr.message || rawErr.msg || rawErr.code || rawErr.type;
+            if (typeof inner === 'string' || typeof inner === 'number') return String(inner).slice(0, 140);
+        }
+        if (typeof parsed?.message === 'string' && parsed.message.trim()) return parsed.message.trim().slice(0, 140);
+        if (parsed?.code !== undefined) return `code=${parsed.code}`;
+    } catch { /* plain text */ }
+    return trimmed.slice(0, 140);
+};
+
 // ==================== 联网搜索（Brave，经代理 worker） ====================
 
 /**
@@ -45,7 +69,8 @@ export interface FeishuDiaryPreview {
  * 调用方要是把它们当成同一件事，角色就会把一次没发出去的搜索说成「我刚搜了下，没什么」。
  * `reached` 就是用来分这两种的：它为 true 才表示真的问到了搜索服务并拿回一份读得懂的结果。
  */
-export const performSearch = async (query: string, apiKey: string): Promise<{ success: boolean; results: SearchResult[]; message: string; reached: boolean }> => {
+export const performSearch = async (query: string, apiKey: string, signal?: AbortSignal): Promise<{ success: boolean; results: SearchResult[]; message: string; reached: boolean }> => {
+    signal?.throwIfAborted();
     if (!query || !apiKey) {
         return { success: false, results: [], message: '缺少搜索关键词或API Key', reached: false };
     }
@@ -55,6 +80,7 @@ export const performSearch = async (query: string, apiKey: string): Promise<{ su
         const workerUrl = `${getProxyWorkerUrl()}/search?q=${encodeURIComponent(query)}&count=5`;
 
         const response = await fetch(workerUrl, {
+            signal,
             method: 'GET',
             headers: {
                 'Accept': 'application/json',
@@ -67,14 +93,10 @@ export const performSearch = async (query: string, apiKey: string): Promise<{ su
 
         // 非 2xx：没搜成，reached 保持 false
         if (!response.ok) {
-            console.error('Search API error:', response.status, text);
-            // 尝试解析错误信息
-            try {
-                const errJson = JSON.parse(text);
-                return { success: false, results: [], message: `搜索失败: ${errJson.error || response.status}`, reached: false };
-            } catch {
-                return { success: false, results: [], message: `搜索失败: ${response.status}`, reached: false };
-            }
+            const detail = summarizeRealtimeHttpError(text);
+            console.error('[Search] API error:', response.status, detail);
+            signal?.throwIfAborted();
+            return { success: false, results: [], message: `搜索失败: ${detail || `HTTP ${response.status}`}`, reached: false };
         }
 
         // 解析 JSON
@@ -82,6 +104,7 @@ export const performSearch = async (query: string, apiKey: string): Promise<{ su
         try {
             data = JSON.parse(text);
         } catch (e) {
+            signal?.throwIfAborted();
             console.error('Search response not JSON:', text.slice(0, 200));
             // 回了东西但读不懂，等于不知道搜到了什么，同样不能算"搜过了"
             return { success: false, results: [], message: '搜索返回格式错误', reached: false };
@@ -100,6 +123,7 @@ export const performSearch = async (query: string, apiKey: string): Promise<{ su
         // 这一条才是真的"搜过了，没有相关结果"
         return { success: false, results: [], message: '没有找到相关结果', reached: true };
     } catch (e: any) {
+        signal?.throwIfAborted();
         console.error('Search failed:', e);
         return { success: false, results: [], message: `搜索出错: ${e.message}`, reached: false };
     }
@@ -118,10 +142,12 @@ export const notionGetDiaryByDate = async (
     apiKey: string,
     databaseId: string,
     characterName: string,
-    date: string  // YYYY-MM-DD
+    date: string, signal?: AbortSignal  // YYYY-MM-DD
 ): Promise<{ success: boolean; entries: DiaryPreview[]; message: string }> => {
+    signal?.throwIfAborted();
     try {
         const response = await fetch(`${getProxyWorkerUrl()}/notion/query`, {
+            signal,
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -149,8 +175,9 @@ export const notionGetDiaryByDate = async (
         const text = await response.text();
 
         if (!response.ok) {
-            console.error('Query diary by date failed:', response.status, text);
-            return { success: false, entries: [], message: `查询失败: ${response.status}` };
+            const detail = summarizeRealtimeHttpError(text);
+            console.error('[Notion] Query diary by date failed:', response.status, detail);
+            return { success: false, entries: [], message: `查询失败: ${detail || response.status}` };
         }
 
         const data = JSON.parse(text);
@@ -172,8 +199,10 @@ export const notionGetDiaryByDate = async (
 
         return { success: true, entries, message: `找到 ${entries.length} 篇日记` };
     } catch (e: any) {
-        console.error('Get diary by date failed:', e);
-        return { success: false, entries: [], message: `查询失败: ${e.message}` };
+        signal?.throwIfAborted();
+        const reason = e instanceof Error ? e.message : String(e || '请求异常');
+        console.error('[Notion] Get diary by date failed:', reason);
+        return { success: false, entries: [], message: `查询失败: ${reason}` };
     }
 };
 
@@ -186,10 +215,12 @@ export const notionGetDiaryByDate = async (
  */
 export const notionReadDiaryContent = async (
     apiKey: string,
-    pageId: string
+    pageId: string, signal?: AbortSignal
 ): Promise<{ success: boolean; content: string; message: string }> => {
+    signal?.throwIfAborted();
     try {
         const response = await fetch(`${getProxyWorkerUrl()}/notion/blocks/${pageId}`, {
+            signal,
             method: 'GET',
             headers: {
                 'X-Notion-API-Key': apiKey
@@ -199,8 +230,9 @@ export const notionReadDiaryContent = async (
         const text = await response.text();
 
         if (!response.ok) {
-            console.error('Read diary content failed:', response.status, text);
-            return { success: false, content: '', message: `读取失败: ${response.status}` };
+            const detail = summarizeRealtimeHttpError(text);
+            console.error('[Notion] Read diary content failed:', response.status, detail);
+            return { success: false, content: '', message: `读取失败: ${detail || response.status}` };
         }
 
         const data = JSON.parse(text);
@@ -213,6 +245,7 @@ export const notionReadDiaryContent = async (
         const content = notionBlocksToText(data.results);
         return { success: true, content, message: '读取成功' };
     } catch (e: any) {
+        signal?.throwIfAborted();
         console.error('Read diary content failed:', e);
         return { success: false, content: '', message: `读取失败: ${e.message}` };
     }
@@ -233,10 +266,12 @@ export const notionSearchUserNotes = async (
     apiKey: string,
     notesDatabaseId: string,
     keyword: string,
-    limit: number = 5
+    limit: number = 5, signal?: AbortSignal
 ): Promise<{ success: boolean; entries: DiaryPreview[]; message: string }> => {
+    signal?.throwIfAborted();
     try {
         const response = await fetch(`${getProxyWorkerUrl()}/notion/query`, {
+            signal,
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -284,8 +319,10 @@ export const notionSearchUserNotes = async (
 
         return { success: true, entries, message: `找到 ${entries.length} 篇笔记` };
     } catch (e: any) {
-        console.error('Search user notes failed:', e);
-        return { success: false, entries: [], message: `搜索失败: ${e.message}` };
+        signal?.throwIfAborted();
+        const reason = e instanceof Error ? e.message : String(e || '请求异常');
+        console.error('[Notion] Search user notes failed:', reason);
+        return { success: false, entries: [], message: `搜索失败: ${reason}` };
     }
 };
 
@@ -357,7 +394,8 @@ let feishuTokenCache: { token: string; expiresAt: number } | null = null;
 /**
  * 获取飞书 tenant_access_token（通过 Worker 代理，带缓存）
  */
-export const feishuGetToken = async (appId: string, appSecret: string): Promise<{ success: boolean; token: string; message: string }> => {
+export const feishuGetToken = async (appId: string, appSecret: string, signal?: AbortSignal): Promise<{ success: boolean; token: string; message: string }> => {
+    signal?.throwIfAborted();
     // 检查缓存是否有效 (提前5分钟过期)
     if (feishuTokenCache && feishuTokenCache.expiresAt > Date.now() + 5 * 60 * 1000) {
         return { success: true, token: feishuTokenCache.token, message: '使用缓存token' };
@@ -365,6 +403,7 @@ export const feishuGetToken = async (appId: string, appSecret: string): Promise<
 
     try {
         const response = await fetch(`${getProxyWorkerUrl()}/feishu/token`, {
+            signal,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ app_id: appId, app_secret: appSecret })
@@ -372,12 +411,9 @@ export const feishuGetToken = async (appId: string, appSecret: string): Promise<
 
         const text = await response.text();
         if (!response.ok) {
-            try {
-                const errJson = JSON.parse(text);
-                return { success: false, token: '', message: `获取token失败: ${errJson.msg || errJson.error || response.status}` };
-            } catch {
-                return { success: false, token: '', message: `获取token失败: ${response.status}` };
-            }
+            signal?.throwIfAborted();
+            const detail = summarizeRealtimeHttpError(text);
+            return { success: false, token: '', message: `获取token失败: ${detail || response.status}` };
         }
 
         const data = JSON.parse(text);
@@ -391,6 +427,7 @@ export const feishuGetToken = async (appId: string, appSecret: string): Promise<
 
         return { success: true, token, message: 'Token获取成功' };
     } catch (e: any) {
+        signal?.throwIfAborted();
         return { success: false, token: '', message: `网络错误: ${e.message}` };
     }
 };
@@ -407,10 +444,11 @@ export const feishuGetDiaryByDate = async (
     baseId: string,
     tableId: string,
     characterName: string,
-    date: string  // YYYY-MM-DD
+    date: string, signal?: AbortSignal  // YYYY-MM-DD
 ): Promise<{ success: boolean; entries: FeishuDiaryPreview[]; message: string }> => {
+    signal?.throwIfAborted();
     try {
-        const tokenResult = await feishuGetToken(appId, appSecret);
+        const tokenResult = await feishuGetToken(appId, appSecret, signal);
         if (!tokenResult.success) {
             return { success: false, entries: [], message: tokenResult.message };
         }
@@ -419,6 +457,7 @@ export const feishuGetDiaryByDate = async (
         const nextDayTimestamp = dateTimestamp + 24 * 60 * 60 * 1000;
 
         const response = await fetch(`${getProxyWorkerUrl()}/feishu/bitable/${baseId}/${tableId}/records/search`, {
+            signal,
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -468,6 +507,7 @@ export const feishuGetDiaryByDate = async (
 
         return { success: true, entries, message: `找到 ${entries.length} 篇日记` };
     } catch (e: any) {
+        signal?.throwIfAborted();
         return { success: false, entries: [], message: `查询失败: ${e.message}` };
     }
 };

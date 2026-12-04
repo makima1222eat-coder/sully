@@ -3,6 +3,7 @@ import { useOS } from '../context/OSContext';
 import { ArrowLeft, ArrowClockwise, Newspaper, WarningCircle, ArrowSquareOut } from '@phosphor-icons/react';
 import { RealtimeContextManager } from '../utils/realtimeContext';
 import { trackEvent } from '../utils/analytics';
+import { IS_IOS_PACKAGE } from '../utils/iosPackage';
 import type { HotNewsSnapshot, HotNewsItem } from '../types';
 
 const SLOT_WINDOW = ['00:00–04:00', '04:00–08:00', '08:00–12:00', '12:00–16:00', '16:00–20:00', '20:00–24:00'];
@@ -21,7 +22,7 @@ const HotNewsApp: React.FC = () => {
             const snap = await RealtimeContextManager.getSlottedNewsSnapshot(realtimeConfig);
             setSnapshot(snap);
             if (!snap) {
-                setError(regionMeta.region === 'CN'
+                setError(IS_IOS_PACKAGE ? '暂时拉不到热点，请稍后再试。' : regionMeta.region === 'CN'
                     ? '暂时拉不到热点（可能是网络 / 浏览器 CORS 限制）。换到安卓端、或稍后再试。'
                     : `暂时拉不到${regionMeta.label}新闻。请在「实时感知 → 新闻热点」填写 Brave Search API Key。`);
             }
@@ -99,7 +100,7 @@ const HotNewsApp: React.FC = () => {
             <div className="flex-1 overflow-y-auto no-scrollbar px-4 pb-24">
                 {/* 报头 */}
                 <div className="text-center pt-4 pb-3 border-b border-stone-400">
-                    <p className="text-[10px] tracking-[0.4em] text-stone-500 uppercase">SullyOS Daily</p>
+                    <p className="text-[10px] tracking-[0.4em] text-stone-500 uppercase">SullyOS·糯米机 Daily</p>
                     <h2 className="text-3xl font-black tracking-tight mt-1">今 日 热 点</h2>
                     <p className="text-[11px] font-bold text-red-700 mt-1">{regionMeta.label}新闻</p>
                     {snapshot && (

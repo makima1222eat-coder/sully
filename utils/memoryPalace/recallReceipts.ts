@@ -16,7 +16,7 @@
  */
 
 const RECEIPT_MAX = 100;
-const STORAGE_KEY_PREFIX = 'os_mp_recall_receipts_';
+export const RECALL_RECEIPT_PREFIX = 'os_mp_recall_receipts_';
 
 export interface RecallReceipt {
     /** 召回发生的时间戳（ms） */
@@ -26,7 +26,19 @@ export interface RecallReceipt {
 }
 
 function storageKey(charId: string): string {
-    return `${STORAGE_KEY_PREFIX}${charId}`;
+    return `${RECALL_RECEIPT_PREFIX}${charId}`;
+}
+
+/** Backups carry only the bounded history of IDs and timestamps, including empty rerolls. */
+export function backupRecallReceipts(raw: string): string | undefined {
+    try {
+        const entries = JSON.parse(raw);
+        if (!Array.isArray(entries)) return undefined;
+        return JSON.stringify(entries.slice(-RECEIPT_MAX).filter(entry =>
+            Number.isSafeInteger(entry?.ts) && entry.ts >= 0 && Array.isArray(entry.ids)
+            && entry.ids.every((id: unknown) => typeof id === 'string')
+        ).map(({ ts, ids }) => ({ ts, ids })));
+    } catch { return undefined; }
 }
 
 function readAll(charId: string): RecallReceipt[] {
@@ -58,7 +70,7 @@ export function getLatestRecallReceipt(
     for (let i = list.length - 1; i >= 0; i--) {
         const receipt = list[i];
         if (receipt.ts >= sinceTs) {
-            return { ts: receipt.ts, ids: [...receipt.ids] };
+            return receipt.ids.length ? { ts: receipt.ts, ids: [...receipt.ids] } : null;
         }
     }
     return null;
@@ -77,8 +89,9 @@ function writeAll(charId: string, receipts: RecallReceipt[]): void {
  * 记录一次召回回执。
  * 空数组直接跳过，避免回执表里塞满"召回到 0 条"的噪声。
  */
-export function recordRecallReceipt(charId: string, ids: string[]): void {
-    if (!charId || ids.length === 0) return;
+export function recordRecallReceipt(charId: string, ids: string[], options?: { replaceEmpty?: boolean }): void {
+    // An accepted reroll with no recall supersedes the original turn's receipt.
+    if (!charId || (!ids.length && !options?.replaceEmpty)) return;
     const list = readAll(charId);
     list.push({ ts: Date.now(), ids: [...new Set(ids)] });
     // 环形截断，保留最近 RECEIPT_MAX 条

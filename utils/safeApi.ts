@@ -13,16 +13,21 @@
 import { appendDevDebugApiLog, makeDebugLogger } from './devDebug';
 import { getApiCallAmbientContext, recordApiCall, type ApiCallMeta } from './apiCallLog';
 import { resolveBlobRefsInRequestBody } from './apiBlobRefs';
+import { waitForPalaceRequest } from './memoryPalace/maintenanceMode';
+import { fetchLlm } from './anthropicApi';
+import { isAnthropicEndpoint, readLlmResponseText, type LlmRequestInit, type LlmResponseInfo } from './llmEndpoint';
+import { normalizeAssistantCompletion, readAssistantMessage, splitInlineThinking } from './assistantThinking';
+import { summarizeHtmlErrorBody } from './networkFailureDiagnosis';
 
 const log = makeDebugLogger('api', 'SafeAPI');
 
 export function isChatCompletionUrl(url: string): boolean {
-    return url.includes('/chat/completions');
+    return url.includes('/chat/completions') || isAnthropicEndpoint(url);
 }
 
 /** Parse a fetch Response as JSON safely (text-first, then JSON.parse) */
-export async function safeResponseJson(response: Response): Promise<any> {
-    const text = await response.text();
+export async function safeResponseJson(response: Response, info?: LlmResponseInfo): Promise<any> {
+    const text = await readLlmResponseText(response, info);
     return parseRawBodyText(text, response.status, response.headers.get('content-type'));
 }
 
@@ -48,11 +53,9 @@ function parseRawBodyText(text: string, status: number, contentType?: string | n
     // Detect HTML / XML responses
     const trimmed = text.trimStart();
     if (trimmed.startsWith('<')) {
-        // Extract useful info from HTML error pages
-        const titleMatch = trimmed.match(/<title>(.*?)<\/title>/i);
-        const hint = titleMatch ? titleMatch[1] : trimmed.slice(0, 120);
+        const { headline } = summarizeHtmlErrorBody(trimmed);
         throw new Error(
-            `API返回了HTML而非JSON (HTTP ${status}): ${hint}`
+            `API返回了HTML而非JSON (HTTP ${status}): ${headline}`
         );
     }
 
@@ -66,21 +69,68 @@ function parseRawBodyText(text: string, status: number, contentType?: string | n
     if (isSseResponseText(text, contentType)) {
         const assembled = parseSseToCompletion(text);
         if (assembled) return assembled;
-        const preview = text.slice(0, 200);
+        const nonHeartbeatPreview = text
+            .split(/\r?\n/)
+            .map(line => line.trim())
+            .filter(line => line.length > 0 && !line.startsWith(':'))
+            .join(' ')
+            .slice(0, 160);
         throw new Error(
-            `API流式响应未返回有效数据 (HTTP ${status}): ${preview}`
+            nonHeartbeatPreview
+                ? `API流式响应未返回有效数据 (HTTP ${status}): ${nonHeartbeatPreview}`
+                : `API流式响应未返回有效数据 (HTTP ${status})：仅收到连接心跳或空流`
         );
     }
 
     try {
-        return JSON.parse(text);
+        return normalizeAssistantCompletion(JSON.parse(text));
     } catch (e) {
-        // Show a snippet of what we got for debugging
-        const preview = text.slice(0, 200);
+        if (/^(?:import\s|export\s|\(function\b|!function\b|var\s+[A-Za-z_$]|const\s+[A-Za-z_$]|\/\*!)/.test(trimmed)) {
+            throw new Error(
+                `API返回了无效JSON (HTTP ${status})：收到的是前端脚本代码，请检查 API 地址是否填成了网页地址`
+            );
+        }
+        const preview = trimmed.replace(/\s+/g, ' ').slice(0, 160);
         throw new Error(
             `API返回了无效JSON (HTTP ${status}): ${preview}`
         );
     }
+}
+
+export interface SseStreamErrorInfo {
+    message: string;
+    status?: number;
+    rawError?: any;
+}
+
+function hasMeaningfulSseError(val: unknown, depth = 0): boolean {
+    if (val == null || val === false || val === '' || val === 0) return false;
+    if (typeof val === 'string') return val.trim().length > 0;
+    if (typeof val === 'object') {
+        if (depth > 3) return false;
+        if (Array.isArray(val)) return val.some((item) => hasMeaningfulSseError(item, depth + 1));
+        const rec = val as Record<string, unknown>;
+        const entries = Object.entries(rec);
+        if (entries.length === 0) return false;
+        if ((rec.code === 0 || rec.code === '0') && !hasMeaningfulSseError(rec.message, depth + 1) && !hasMeaningfulSseError(rec.msg, depth + 1) && !hasMeaningfulSseError(rec.detail, depth + 1) && !hasMeaningfulSseError(rec.error, depth + 1)) {
+            return false;
+        }
+        return entries.some(([k, v]) => {
+            if ((k === 'code' || k === 'status') && (v === 0 || v === '0' || v === 200 || v === '200')) return false;
+            return hasMeaningfulSseError(v, depth + 1);
+        });
+    }
+    return true;
+}
+
+/**
+ * 扫描原始 SSE 文本中是否包含上游在 `200 OK` 流内下发的错误帧（如 `data: {"error": ...}` 或 `event: error`）。
+ * 只要流未产生正常的 `finish_reason` 结束信号且确有明确错误帧，即判定为流内接口失败，用于升级流重包与拦截器诊断归因。
+ */
+export function extractSseStreamError(raw: string): SseStreamErrorInfo | null {
+    const asm = new SseAssembler();
+    for (const line of raw.split(/\r?\n/)) asm.feedLine(line);
+    return !asm.hasNormalFinish ? asm.streamErrorInfo : null;
 }
 
 /**
@@ -114,6 +164,8 @@ interface SseFeedDelta {
 }
 
 class SseAssembler {
+    private anthropicContent: any[] | undefined;
+    private anthropicThinking: any[] | undefined;
     content = '';
     private role = 'assistant';
     private finishReason: string | null = null;
@@ -129,55 +181,91 @@ class SseAssembler {
     // 且 extractContent / extractAssistantText 的 reasoning 兜底全部失效(思考模型把全部
     // 输出塞进 reasoning 时表现为空回复→重试→巨慢)。2026-07 全局流式上线后被放大成必现。
     private reasoning = '';
-    // 取证探针: 记录本条流里 delta 出现过的字段名。渠道的思考字段形状五花八门,
-    // 与其一轮一轮猜, 不如把名单打出来(finish() 附带 + 控制台一行)一次看清。
     private deltaKeys = new Set<string>();
+    private nextEventIsError = false;
+    private streamError: SseStreamErrorInfo | null = null;
+
+    get streamErrorInfo(): SseStreamErrorInfo | null {
+        return this.streamError;
+    }
+
+    get hasNormalFinish(): boolean {
+        return Boolean(this.finishReason);
+    }
 
     /** 喂一行 SSE 文本，分别返回正文与思考增量（没有则为空串）。 */
     feedLine(line: string): SseFeedDelta {
+        const trimmedLine = line.trim();
+        if (!trimmedLine) {
+            this.nextEventIsError = false;
+            return { content: '', reasoning: '', done: false };
+        }
+        if (trimmedLine.startsWith('event:')) {
+            this.nextEventIsError = trimmedLine.slice(6).trim().toLowerCase() === 'error';
+            return { content: '', reasoning: '', done: false };
+        }
         if (!line.startsWith('data:')) return { content: '', reasoning: '', done: false };
+        const isErrorEvent = this.nextEventIsError;
+        this.nextEventIsError = false;
         const payload = line.slice(5).trim();
         if (!payload) return { content: '', reasoning: '', done: false };
         if (payload === '[DONE]') return { content: '', reasoning: '', done: true };
         let chunk: any;
-        try { chunk = JSON.parse(payload); } catch { return { content: '', reasoning: '', done: false }; }
-        return this.feedChunk(chunk);
+        try {
+            chunk = JSON.parse(payload);
+        } catch {
+            if (isErrorEvent) {
+                this.streamError = { message: payload.slice(0, 240) };
+                return { content: '', reasoning: '', done: true };
+            }
+            return { content: '', reasoning: '', done: false };
+        }
+        return this.feedChunk(chunk, isErrorEvent);
     }
 
-    feedChunk(chunk: any): SseFeedDelta {
+    feedChunk(chunk: any, isErrorEvent = false): SseFeedDelta {
+        const choice = chunk?.choices?.[0];
+        // OpenRouter / OneAPI / LiteLLM / DeepSeek 等中转常在 HTTP 200 流内下发 `{"error": ...}` 或 `event: error`；
+        // 注意排除部分网关在正常 chunk 上附带的 `"error": ""` / `"error": {}` / `"error": {"code": 0}` 占位字段。
+        if (isErrorEvent || chunk?.type === 'error' || hasMeaningfulSseError(chunk?.error) || hasMeaningfulSseError(choice?.error)) {
+            const rawErr = chunk?.error ?? choice?.error ?? chunk;
+            const rawStatus = Number(
+                (rawErr && typeof rawErr === 'object' ? (rawErr.status ?? rawErr.http_status ?? rawErr.code) : undefined)
+                ?? chunk?.status,
+            );
+            const inferredStatus = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+                ? rawStatus
+                : undefined;
+            const message = formatApiErrorPayload(
+                typeof rawErr === 'object' && rawErr !== null && rawErr !== chunk && !('error' in rawErr) ? { error: rawErr } : rawErr,
+                inferredStatus || 502,
+            );
+            this.streamError = {
+                message,
+                ...(inferredStatus ? { status: inferredStatus } : {}),
+                rawError: rawErr,
+            };
+            return { content: '', reasoning: '', done: true };
+        }
+        if (!choice && !chunk?.usage) return { content: '', reasoning: '', done: false };
         this.gotAnyChunk = true;
         if (!this.firstChunk) this.firstChunk = chunk;
         // OpenAI 流式 usage 在最后一个 chunk（include_usage=true 时），也可能出现在中途；
         // 始终取最后一个非空的 usage，兼容各家代理。
         if (chunk.usage) this.usage = chunk.usage;
-        const choice = chunk.choices?.[0];
         if (!choice) return { content: '', reasoning: '', done: false };
         let delta = '';
         let reasoningDelta = '';
         // delta 路径（OpenAI 流式常见）
         if (choice.delta) {
+            if (Array.isArray(choice.delta.anthropic_content)) this.anthropicContent = choice.delta.anthropic_content;
+            if (Array.isArray(choice.delta.anthropic_thinking)) this.anthropicThinking = choice.delta.anthropic_thinking;
             for (const k of Object.keys(choice.delta)) this.deltaKeys.add(k);
-            if (typeof choice.delta.content === 'string') {
-                delta = choice.delta.content;
-                this.content += delta;
-            }
-            // Anthropic 透传形态: delta.content 是分块数组 [{type:'text',text}|{type:'thinking',thinking}]
-            else if (Array.isArray(choice.delta.content)) {
-                for (const block of choice.delta.content) {
-                    if (block?.type === 'text' && typeof block.text === 'string') {
-                        delta += block.text;
-                        this.content += block.text;
-                    } else if (block?.type === 'thinking' && typeof block.thinking === 'string') {
-                        this.reasoning += block.thinking;
-                        reasoningDelta += block.thinking;
-                    }
-                }
-            }
-            const dr = choice.delta.reasoning_content ?? choice.delta.reasoning ?? choice.delta.thinking;
-            if (typeof dr === 'string') {
-                this.reasoning += dr;
-                reasoningDelta += dr;
-            }
+            const parts = readAssistantMessage(choice.delta);
+            delta = parts.content;
+            reasoningDelta = parts.reasoning;
+            this.content += delta;
+            this.reasoning += reasoningDelta;
             if (choice.delta.role) this.role = choice.delta.role;
             if (Array.isArray(choice.delta.tool_calls)) {
                 for (const frag of choice.delta.tool_calls) {
@@ -192,15 +280,11 @@ class SseAssembler {
         }
         // message 路径（一次性 SSE，不常见但兼容）
         else if (choice.message) {
-            if (typeof choice.message.content === 'string') {
-                delta = choice.message.content;
-                this.content += delta;
-            }
-            const mr = choice.message.reasoning_content ?? choice.message.reasoning ?? choice.message.thinking;
-            if (typeof mr === 'string') {
-                this.reasoning += mr;
-                reasoningDelta += mr;
-            }
+            const parts = readAssistantMessage(choice.message);
+            delta = parts.content;
+            reasoningDelta = parts.reasoning;
+            this.content += delta;
+            this.reasoning += reasoningDelta;
             if (choice.message.role) this.role = choice.message.role;
             if (Array.isArray(choice.message.tool_calls)) this.toolCalls.push(...choice.message.tool_calls);
         }
@@ -213,6 +297,14 @@ class SseAssembler {
     }
 
     finish(): any | null {
+        // 流内明确收到上游错误且未产出完整正常结束（无 finish_reason）：直接抛出带标记的 API 错误，防止截断半截文本或空回复被误当成功入库
+        if (this.streamError && !this.finishReason) {
+            const statusPart = this.streamError.status ? ` ${this.streamError.status}` : '';
+            throw Object.assign(
+                new Error(`API Error${statusPart}: ${this.streamError.message}`),
+                { __sullyUpstreamStreamError: true, httpStatus: this.streamError.status },
+            );
+        }
         if (!this.gotAnyChunk) return null;
         // 取证探针: 思考没抓到时把渠道实际用的 delta 字段名单打出来, 下一轮排查直接看名单。
         // (开思考的请求思考却为空 = 大概率又是没见过的字段形状)
@@ -231,6 +323,8 @@ class SseAssembler {
                     role: this.role,
                     content: this.content,
                     ...(this.reasoning ? { reasoning_content: this.reasoning } : {}),
+                    ...(this.anthropicThinking ? { anthropic_thinking: this.anthropicThinking } : {}),
+                    ...(this.anthropicContent ? { anthropic_content: this.anthropicContent } : {}),
                     ...(this.toolCalls.length ? {
                         tool_calls: this.toolCalls.filter(Boolean).map((tc, i) => ({ ...tc, id: tc.id || `call_sse_${i}` })),
                     } : {}),
@@ -347,6 +441,112 @@ async function readBodyWithStreaming(
 }
 
 /**
+ * 把非 2xx 响应体里的错误详情提取成可读字符串：
+ * - 避免 `data.error` 是无 `.message` 的对象时拼出 `[object Object]`；
+ * - 保留 `error.code` / `error.type` / `error.param` / `error.details`；
+ * - 兼容 FastAPI / vLLM / 自建中转常见的顶层 `detail` / `message` / `msg`。
+ */
+export function formatApiErrorPayload(data: any, status: number): string {
+    if (data == null) return `HTTP ${status}`;
+    if (typeof data === 'string') return data.trim() || `HTTP ${status}`;
+    if (typeof data !== 'object') return String(data) || `HTTP ${status}`;
+
+    // 兼容 Google Gemini / Vertex 等返回顶层 JSON 数组 `[{"error": {...}}]` 的接口
+    if (Array.isArray(data)) {
+        const parts = data
+            .slice(0, 3)
+            .map(item => formatApiErrorPayload(item, status))
+            .filter(text => Boolean(text) && text !== `HTTP ${status}`);
+        return parts.join('; ') || `HTTP ${status}`;
+    }
+
+    const stringifyExtra = (val: unknown): string => {
+        if (val == null || val === '') return '';
+        if (typeof val === 'string') return val.trim().slice(0, 300);
+        if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+        if (Array.isArray(val)) {
+            const items = val
+                .slice(0, 4)
+                .map((item: any) => {
+                    if (item && typeof item === 'object') {
+                        const msg = typeof item.msg === 'string' ? item.msg.trim()
+                            : typeof item.message === 'string' ? item.message.trim() : '';
+                        const loc = Array.isArray(item.loc) ? item.loc.map(String).join('.') : '';
+                        if (msg) return loc ? `${loc}: ${msg}` : msg;
+                    }
+                    return typeof item === 'string' ? item.trim() : '';
+                })
+                .filter(Boolean);
+            if (items.length > 0) return items.join('; ').slice(0, 300);
+        }
+        try {
+            return JSON.stringify(val).slice(0, 300);
+        } catch {
+            return '';
+        }
+    };
+
+    const err = data.error;
+    if (typeof err === 'string' && err.trim()) {
+        const extra = typeof data.detail === 'string' && data.detail.trim() ? ` (${data.detail.trim().slice(0, 200)})` : '';
+        return `${err.trim()}${extra}`;
+    }
+    if (Array.isArray(err)) {
+        const formattedArr = formatApiErrorPayload(err, status);
+        if (formattedArr && formattedArr !== `HTTP ${status}`) return formattedArr;
+    }
+    if (err && typeof err === 'object' && !Array.isArray(err)) {
+        const message = typeof err.message === 'string' && err.message.trim()
+            ? err.message.trim()
+            : (typeof err.msg === 'string' ? err.msg.trim() : '');
+        const code = typeof err.code === 'string' || typeof err.code === 'number' ? String(err.code).trim() : '';
+        const type = typeof err.type === 'string' ? err.type.trim() : '';
+        const statusStr = typeof err.status === 'string' ? err.status.trim() : '';
+        const param = typeof err.param === 'string' && err.param.trim() ? `param=${err.param.trim()}` : '';
+        const details = stringifyExtra(err.details ?? err.detail ?? err.data ?? err.error_description ?? err.reason);
+
+        const tags = [code, type !== code ? type : '', statusStr && statusStr !== code && statusStr !== type ? statusStr : '', param]
+            .filter((t) => t && !message.includes(t));
+        const tagSuffix = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+        const detailSuffix = details && !message.includes(details) ? ` (${details})` : '';
+
+        if (message) {
+            return `${message}${tagSuffix}${detailSuffix}`;
+        }
+        const fallbackStructured = `${tags.join(', ')}${detailSuffix}`.trim();
+        if (fallbackStructured) return fallbackStructured;
+        return stringifyExtra(err) || `HTTP ${status}`;
+    }
+
+    if (Array.isArray(data.errors) && data.errors.length > 0) {
+        const errItems = data.errors
+            .slice(0, 3)
+            .map((item: any) => typeof item === 'string' ? item.trim() : (typeof item?.message === 'string' ? item.message.trim() : ''))
+            .filter(Boolean);
+        if (errItems.length > 0) return errItems.join('; ');
+    }
+
+    const baseRespMsg = typeof data?.base_resp?.status_msg === 'string' ? data.base_resp.status_msg.trim() : '';
+    const topMessage = typeof data.message === 'string' ? data.message.trim()
+        : typeof data.msg === 'string' ? data.msg.trim()
+            : baseRespMsg;
+    const topDetail = stringifyExtra(data.detail ?? data.details);
+    const topCode = typeof data.code === 'string' || typeof data.code === 'number'
+        ? String(data.code).trim()
+        : (typeof data?.base_resp?.status_code === 'number' && data.base_resp.status_code !== 0 ? String(data.base_resp.status_code) : '');
+    if (topMessage) {
+        const codePart = topCode && !topMessage.includes(topCode) ? ` [${topCode}]` : '';
+        const detailPart = topDetail && !topMessage.includes(topDetail) ? ` (${topDetail})` : '';
+        return `${topMessage}${codePart}${detailPart}`;
+    }
+    if (topDetail) {
+        return topCode && !topDetail.includes(topCode) ? `${topDetail} [${topCode}]` : topDetail;
+    }
+
+    return `HTTP ${status}`;
+}
+
+/**
  * Fetch with automatic retry for transient errors on non-billable endpoints.
  * Chat completions never retry automatically: a timeout/network error does not
  * prove the upstream generation stopped, so retrying can charge the user twice.
@@ -359,7 +559,7 @@ async function readBodyWithStreaming(
  */
 export async function safeFetchJson(
     url: string,
-    options: RequestInit,
+    options: LlmRequestInit,
     maxRetries: number = 2,
     timeoutMs: number = 0,
     /** 可选：补充「哪个 App / 哪个角色 / 用途」到 API 调用记录（设置 → API 调用记录）。 */
@@ -389,6 +589,7 @@ export async function safeFetchJson(
         : { ...metaOptions, body: resolvedBody as BodyInit };
 
     for (let attempt = 0; attempt <= automaticRetryLimit; attempt++) {
+        if (meta?.appName === '记忆宫殿') await waitForPalaceRequest(options.signal ?? undefined);
         // 全局 fetch 拦截器和这里的“已解析响应兜底”共享 ID。前者覆盖裸 fetch，
         // 后者不依赖 Response.clone()，避免部分 iOS/WebView 克隆流不结束时漏记。
         const requestId = `api-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -396,22 +597,25 @@ export async function safeFetchJson(
         // 调用方自己的 options.signal 仍然有效，两者任一触发就 abort
         let attemptOptions = { ...sendOptions, __sullyApiCallId: requestId } as RequestInit;
         let timeoutHandle: any = null;
+        const callerSignal = options.signal;
+        let forwardAbort: (() => void) | undefined;
         if (timeoutMs > 0) {
             const ac = new AbortController();
             timeoutHandle = setTimeout(() => ac.abort(new Error(`timeout ${timeoutMs}ms`)), timeoutMs);
-            if (options.signal) {
+            if (callerSignal) {
                 // 串联外部 signal：外部 abort 也触发内部
-                if (options.signal.aborted) {
+                if (callerSignal.aborted) {
                     clearTimeout(timeoutHandle);
-                    throw new Error('aborted');
+                    throw callerSignal.reason ?? new DOMException('aborted', 'AbortError');
                 }
-                options.signal.addEventListener('abort', () => ac.abort(), { once: true });
+                forwardAbort = () => ac.abort(callerSignal.reason);
+                callerSignal.addEventListener('abort', forwardAbort, { once: true });
             }
             attemptOptions = { ...attemptOptions, signal: ac.signal };
         }
         const attemptStartedAt = Date.now();
         try {
-            const response = await fetch(url, attemptOptions);
+            const response = await fetchLlm(url, attemptOptions);
             if (timeoutHandle) clearTimeout(timeoutHandle);
             lastStatus = response.status;
             const headersMs = Date.now() - attemptStartedAt;
@@ -425,16 +629,16 @@ export async function safeFetchJson(
                     continue;
                 }
                 // Non-retryable or last attempt: parse body for error details
-                const data = await safeResponseJson(response);
+                const data = await safeResponseJson(response, options.__sullyResponseInfo);
                 // If we somehow got valid JSON with error info, wrap it
-                const errMsg = data?.error?.message || data?.error || `HTTP ${response.status}`;
+                const errMsg = formatApiErrorPayload(data, response.status);
                 throw new Error(`API Error ${response.status}: ${errMsg}`);
             }
 
             const timing: { firstDeltaMs?: number } = {};
             const data = streamHooks
                 ? await readBodyWithStreaming(response, streamHooks, timing, attemptStartedAt)
-                : await safeResponseJson(response);
+                : await safeResponseJson(response, options.__sullyResponseInfo);
             if (isChatCompletionUrl(urlStr)) {
                 // TTFT 拆分埋点：headers = 首包响应头到达（≈排队+prefill 起点），
                 // firstDelta = 第一段正文增量（≈真正的 TTFT，仅流式路径有），
@@ -472,8 +676,9 @@ export async function safeFetchJson(
             // AbortError（含 timeout）：是否重试看上层策略，先按可重试处理（网络层面）
             const isAbort = e?.name === 'AbortError' || /aborted|timeout/i.test(e?.message || '');
 
-            // Network errors (fetch itself failed) are retryable
-            if ((e?.name === 'TypeError' || isAbort) && attempt < automaticRetryLimit) {
+            // Network errors (fetch itself failed) or retryable in-stream status codes on non-chat endpoints
+            const upstreamStreamStatus = e?.__sullyUpstreamStreamError ? Number(e?.httpStatus) : NaN;
+            if ((e?.name === 'TypeError' || isAbort || retryableStatuses.has(upstreamStreamStatus)) && attempt < automaticRetryLimit) {
                 const delay = Math.pow(2, attempt) * 1000;
                 log.warn(isAbort ? 'Timeout/Abort retry' : 'Network error retry', { attempt: attempt + 1, maxRetries: automaticRetryLimit, delay, message: e?.message });
                 await new Promise(r => setTimeout(r, delay));
@@ -489,16 +694,29 @@ export async function safeFetchJson(
             }
 
             if (isChatCompletionUrl(urlStr)) {
+                const failDurationMs = Date.now() - attemptStartedAt;
+                const failStatus = Number(e?.httpStatus) || (e?.__sullyUpstreamStreamError ? 502 : lastStatus);
                 appendDevDebugApiLog({
                     url: urlStr,
                     method: options.method,
-                    status: lastStatus,
+                    status: failStatus,
                     requestBody: options.body,
                     error: e,
-                    durationMs: Date.now() - attemptStartedAt,
+                    durationMs: failDurationMs,
+                });
+                recordApiCall({
+                    requestId,
+                    url: urlStr,
+                    body: attemptOptions.body,
+                    status: failStatus,
+                    ok: false,
+                    meta: logMeta,
+                    durationMs: failDurationMs,
                 });
             }
             throw e;
+        } finally {
+            if (forwardAbort) callerSignal?.removeEventListener('abort', forwardAbort);
         }
     }
 
@@ -509,35 +727,12 @@ export async function safeFetchJson(
  * Safely extract the AI content string from an OpenAI-compatible response.
  * Returns '' instead of crashing when the structure is unexpected.
  *
- * Handles thinking models (DeepSeek-R1, GLM-4.5, QwQ, Qwen3, ...):
- *  - Falls back to `reasoning_content` when `content` is missing/empty
- *  - Strips hidden <think>...</think> chain-of-thought blocks
+ * Excludes labelled reasoning and inline thinking blocks. A reasoning-only
+ * response is an empty answer, never a substitute for user-visible content.
  */
 export function extractContent(data: any): string {
     const msg = data?.choices?.[0]?.message;
-    const contentToText = (value: unknown): string => {
-        if (typeof value === 'string') return value;
-        if (Array.isArray(value)) {
-            return value.map(part => {
-                if (typeof part === 'string') return part;
-                if (!part || typeof part !== 'object') return '';
-                const record = part as Record<string, unknown>;
-                return contentToText(record.text ?? record.content ?? record.value);
-            }).filter(Boolean).join('');
-        }
-        if (value && typeof value === 'object') {
-            const record = value as Record<string, unknown>;
-            return contentToText(record.text ?? record.content ?? record.value);
-        }
-        return '';
-    };
-
-    let text = contentToText(msg?.content);
-    if (!text.trim()) text = contentToText(msg?.reasoning_content);
-    // Strip hidden chain-of-thought blocks: <think> / <thinking> / <thought>
-    text = text.replace(/<(think|thinking|thought)>[\s\S]*?<\/\1>/gi, '');
-    text = text.replace(/<(?:think|thinking|thought)>[\s\S]*$/gi, '');
-    return text.trim();
+    return splitInlineThinking(readAssistantMessage(msg).content).content.trim();
 }
 
 /**
@@ -662,7 +857,26 @@ function repairTruncatedJson(text: string): string | null {
     return repaired;
 }
 
-export function extractJson(raw: string): any | null {
+/** Repair formatting outside strings; preserve apostrophes and literal `, }` in prose. */
+function repairJsonPresentation(text: string): string {
+    let result = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (escaped) { result += ch; escaped = false; continue; }
+        if (inString && ch === '\\') { result += ch; escaped = true; continue; }
+        if (ch === '"') inString = !inString;
+        if (inString && ch.charCodeAt(0) < 32) {
+            result += JSON.stringify(ch).slice(1, -1);
+        } else if (!inString && ch === ',' && /^[\s]*[}\]]/.test(text.slice(i + 1))) {
+            continue;
+        } else result += ch;
+    }
+    return result;
+}
+
+export function extractJson(raw: string, options: { allowTruncated?: boolean; silent?: boolean } = {}): any | null {
     if (!raw) return null;
 
     // 1. Strip markdown code fences
@@ -690,6 +904,7 @@ export function extractJson(raw: string): any | null {
 
     // 4. Try parsing the extracted substring
     try { return JSON.parse(jsonStr); } catch {}
+    try { return JSON.parse(repairJsonPresentation(jsonStr)); } catch {}
 
     // 5. Fix common AI formatting issues and retry
     let fixed = jsonStr
@@ -708,6 +923,7 @@ export function extractJson(raw: string): any | null {
     // — the inner " breaks JSON parsing because they're not \-escaped.
     const innerQuoteFixed = escapeUnescapedInnerQuotes(jsonStr);
     if (innerQuoteFixed && innerQuoteFixed !== jsonStr) {
+        try { return JSON.parse(repairJsonPresentation(innerQuoteFixed)); } catch {}
         try { return JSON.parse(innerQuoteFixed); } catch {}
         try {
             return JSON.parse(innerQuoteFixed
@@ -719,7 +935,7 @@ export function extractJson(raw: string): any | null {
     // 7. Try to repair truncated JSON (LLM hit max_tokens)
     // Find the first { and attempt to close any open strings/brackets
     const firstBrace = text.indexOf('{');
-    if (firstBrace >= 0) {
+    if (firstBrace >= 0 && options.allowTruncated !== false) {
         let truncated = text.slice(firstBrace);
         const repaired = repairTruncatedJson(truncated);
         if (repaired) {
@@ -765,6 +981,9 @@ export function extractJson(raw: string): any | null {
         } catch {}
     }
 
-    console.error('[extractJson] All attempts failed. Raw:', raw.slice(0, 300));
+    // 不把模型回复原文打进面向所有用户外发的全局 console.error，避免数千字对话内容污染状态栏导出日志
+    if (!options.silent) {
+        log.warn('[extractJson] All attempts failed', { rawLength: raw.length });
+    }
     return null;
 }

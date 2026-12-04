@@ -66,13 +66,76 @@ describe('便利贴与窗台期盼的分寸措辞', () => {
         const out = await expandAndFormat([], 'char-empty-restraint', [], '小明');
         expect(out).toBe('');
     });
+
+    it('omitDates=true 时隐去便利贴、独立记忆与事件盒的现实日期和剩余天数标注', async () => {
+        const noDateCharId = 'char-omit-dates';
+        const createdAt = new Date('2026-10-20T12:00:00Z').getTime();
+        await MemoryNodeDB.save({
+            ...pinnedNode('pin-nodate', '明天去车站接人'),
+            charId: noDateCharId,
+            createdAt,
+        });
+        const standalone: MemoryNode = {
+            ...pinnedNode('mem-standalone', '昨晚在天台吹风'),
+            charId: noDateCharId,
+            createdAt,
+            pinnedUntil: undefined,
+        };
+        const summaryNode: MemoryNode = {
+            ...standalone,
+            id: 'mem-box-summary',
+            content: '两人在雨夜车站初次相遇',
+            eventBoxId: 'box-nodate',
+        };
+        const liveNode: MemoryNode = {
+            ...standalone,
+            id: 'mem-box-live',
+            content: '今天把借来的伞还给了对方',
+            eventBoxId: 'box-nodate',
+        };
+        await MemoryNodeDB.save(standalone);
+        await MemoryNodeDB.save(summaryNode);
+        await MemoryNodeDB.save(liveNode);
+        await EventBoxDB.save({
+            id: 'box-nodate',
+            charId: noDateCharId,
+            name: '雨夜车站',
+            tags: ['雨夜'],
+            summaryNodeId: summaryNode.id,
+            liveMemoryIds: [liveNode.id],
+            archivedMemoryIds: [],
+            compressionCount: 1,
+            createdAt,
+            updatedAt: createdAt,
+        });
+
+        const out = await expandAndFormat(
+            [
+                { node: standalone, finalScore: 0.9, similarity: 0.9, bm25Score: 0, roomScore: 0.9 },
+                { node: liveNode, finalScore: 0.85, similarity: 0.85, bm25Score: 0, roomScore: 0.85 },
+            ],
+            noDateCharId,
+            [],
+            '小明',
+            15,
+            { omitDates: true, currentUserText: '从头讲讲' },
+        );
+
+        expect(out).toContain('明天去车站接人');
+        expect(out).toContain('昨晚在天台吹风');
+        expect(out).toContain('两人在雨夜车站初次相遇');
+        expect(out).toContain('今天把借来的伞还给了对方');
+        expect(out).not.toContain('2026年');
+        expect(out).not.toContain('对应日期');
+        expect(out).not.toContain('剩余');
+    });
 });
 
 it('cools recent recalls and shows archive dates only for an explicit time question', async () => {
     const id = 'char-cooldown';
     const node = { ...pinnedNode('cooldown', '一起看海'), charId: id, pinnedUntil: undefined };
     const results = [{ node, finalScore: 1, similarity: 1, bm25Score: 1, roomScore: 1 }];
-    const render = (text: string, aware = true) => expandAndFormat(results, id, [], undefined, 15, text, aware);
+    const render = (text: string, aware = true) => expandAndFormat(results, id, [], undefined, 15, { currentUserText: text, timeAware: aware });
     const first = await render('聊聊大海');
     expect(first).toContain(node.content);
     expect(first).not.toMatch(/\d{4}-\d{2}-\d{2}/);
@@ -95,7 +158,7 @@ it('selects the ninth fragment for a detail request and receipts match the selec
         liveMemoryIds: nodes.map(n => n.id), archivedMemoryIds: [], compressionCount: 1,
         createdAt: 1, updatedAt: 10, lastCompressedAt: 10 });
     const hit = { node: nodes[8], finalScore: 1, similarity: 1, bm25Score: 1, roomScore: 1 };
-    const render = (query: string) => expandAndFormat([hit], id, [], undefined, 15, query);
+    const render = (query: string) => expandAndFormat([hit], id, [], undefined, 15, { currentUserText: query });
     expect(await render('出去走走')).toContain(summary.content);
     expect(getLatestRecallReceipt(id)?.ids).toEqual([summary.id]);
     expect(await render('那天几点到')).toContain(nodes[8].content);
@@ -104,7 +167,7 @@ it('selects the ninth fragment for a detail request and receipts match the selec
     expect(recap).toContain(summary.content);
     expect(recap.indexOf(nodes[0].content)).toBeLessThan(recap.indexOf(nodes[8].content));
     const oversized = { ...hit, node: { ...nodes[1], eventBoxId: null, content: 'x'.repeat(3201) } };
-    const limited = await expandAndFormat([oversized, hit], id, [], undefined, 15, '那次');
+    const limited = await expandAndFormat([oversized, hit], id, [], undefined, 15, { currentUserText: '那次' });
     expect(limited).toContain(nodes[8].content);
     expect(limited).not.toContain(oversized.node.content);
     expect(getLatestRecallReceipt(id)?.ids).toEqual([nodes[8].id]);

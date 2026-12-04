@@ -23,6 +23,7 @@ import type { PixelCharConfig } from './pixelCharGenerator';
 import { ensurePixelChar } from './pixelCharGenerator';
 import { DB } from '../../utils/db';
 import { trackEvent } from '../../utils/analytics';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 
 // 内置角色的默认像素形象（用户未自定义时使用）
 const PIXEL_CHAR_BASE = ((import.meta as any).env?.BASE_URL ?? '/') + 'pixel-char/';
@@ -36,10 +37,12 @@ interface Props {
   charAvatar?: string;
   userName: string;
   onBack: () => void;
+  navigation?: React.ReactNode;
 }
 
-const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName, onBack }) => {
+const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName, onBack, navigation }) => {
   const { addToast, apiConfig, characters, userProfile, remoteVectorConfig } = useOS();
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
   const char = characters.find(c => c.id === charId);
   const [viewMode, setViewMode] = useState<PixelHomeViewMode>('map');
   const [homeState, setHomeState] = useState<PixelHomeState | null>(null);
@@ -177,7 +180,8 @@ const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName
   const handleExport = useCallback(async () => {
     if (!homeState) return;
     const name = charName + '的家';
-    await downloadPreset(homeState, assets, name, userName);
+    const result = await downloadPreset(homeState, assets, name, userName);
+    if (result === 'cancelled') return;
     addToast?.('预设已导出', 'success');
     trackEvent('导出像素家园预设');
   }, [homeState, assets, charName, userName, addToast]);
@@ -186,6 +190,25 @@ const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName
   const handleImportFile = useCallback(async (file: File) => {
     try {
       const json = await readFileAsText(file);
+      let parsed: any;
+      try {
+        parsed = JSON.parse(json);
+      } catch {
+        addToast?.('导入失败: 无效的预设文件格式', 'error');
+        return;
+      }
+      if (!parsed?.version || !Array.isArray(parsed?.rooms)) {
+        addToast?.('无效的预设文件格式', 'error');
+        return;
+      }
+      const presetTitle = typeof parsed.name === 'string' && parsed.name.trim() ? `「${parsed.name.trim()}」` : '';
+      const ok = await requestConfirm({
+        title: `导入预设${presetTitle}并覆盖当前角色全部房间布局？`,
+        message: `将用预设里的 ${parsed.rooms.length} 个房间布局覆盖 ${charName} 当前所有房间的家具与装修；新增素材会追加到仓库。`,
+        confirmText: '确认导入',
+        variant: 'warning',
+      });
+      if (!ok) return;
       const result = await importPreset(json, charId);
       if (result.success) {
         await handleRoomUpdate();
@@ -199,7 +222,7 @@ const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName
     } catch (err: any) {
       addToast?.('导入失败: ' + err.message, 'error');
     }
-  }, [charId, handleRoomUpdate, addToast]);
+  }, [charId, charName, handleRoomUpdate, addToast, requestConfirm]);
 
   const handleAssetsChanged = useCallback(async () => {
     setAssets(await PixelAssetDB.getAll());
@@ -287,6 +310,7 @@ const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName
             pendingSlotRef.current = null;
             setViewMode('map');
           }}
+          aria-label={viewMode === 'map' ? '返回角色房间' : '返回像素地图'}
           className="p-2 -ml-2 rounded-full hover:bg-slate-700 active:scale-90 transition-all">
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5 text-slate-300">
             <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
@@ -301,6 +325,7 @@ const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName
         </span>
         <div className="w-8" />
       </div>}
+      {viewMode === 'map' && navigation && <div className="shrink-0 px-4">{navigation}</div>}
 
       {/* 主内容区 */}
       <div className="flex-1 overflow-hidden relative">
@@ -363,10 +388,11 @@ const PixelHomeView: React.FC<Props> = ({ charId, charName, charAvatar, userName
             <BottomTab label="捏我" onClick={() => { setEditorTarget('user'); setViewMode('charEditor'); trackEvent('打开像素捏人器', { target: 'user' }); }} />
             <BottomTab label="导入" onClick={() => importInputRef.current?.click()} />
           </div>
-          <input ref={importInputRef} type="file" accept=".json" className="hidden"
-            onChange={e => { if (e.target.files?.[0]) { handleImportFile(e.target.files[0]); e.target.value = ''; } }} />
+          <input ref={importInputRef} type="file" accept=".json,.png,application/json,image/png" className="hidden"
+            onChange={e => { if (e.target.files?.[0]) { void handleImportFile(e.target.files[0]); e.target.value = ''; } }} />
         </div>
       )}
+      {confirmDialog}
     </div>
   );
 };

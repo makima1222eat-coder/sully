@@ -15,3 +15,9 @@
  * 点跟角色说话，末句会变成摆在注意力最强位置上的一句假话。
  */
 export const TIME_FRAMING_CONVERSATIONAL = 'Time is the backdrop you are in right now: it seeps into your tone, your state, the things you mention in passing. As for where this conversation goes and whether it continues, follow whatever you two are actually talking about — a topic finds its own natural end. That they are still talking with you at this hour is itself their choice.';
+
+/**
+ * 报时那一行末尾的时间观念提示。前台 ContextBuilder 的时间块和 worker 的即时对话
+ * 时效块都接在「现在是 ……。」后面，共用这一份，两条路上的报时一字不差。
+ */
+export const TIME_AWARENESS_NOTE = '请据此自然地拥有真实的时间观念（早晚作息、工作日/周末、距离上次互动多久等），不要凭空假设时间。';

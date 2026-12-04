@@ -15,6 +15,7 @@
 import type { Anticipation, EventBox, MemoryNode, ScoredMemory } from './types';
 import { MemoryNodeDB, EventBoxDB } from './db';
 import { getReceiptIdsInRange, recordRecallReceipt } from './recallReceipts';
+import { memoryContentWithDates } from './relativeTime';
 
 const DEFAULT_MAX_OUTPUT_ITEMS = 15;
 const MAX_LIVE_NODES_PER_BOX = 8; // 单盒最多展开多少条活节点（防止超大盒污染）
@@ -75,17 +76,18 @@ export async function expandAndFormat(
     userName?: string,
     /** 注入上限。rerank 启用时传 15 + topN，让 rerank 额外召回的不被切。 */
     maxOutputItems: number = DEFAULT_MAX_OUTPUT_ITEMS,
-    currentUserText = '',
-    timeAware = true,
+    options?: { currentUserText?: string; timeAware?: boolean; omitDates?: boolean; onRecallReceipt?: (ids: string[]) => void },
 ): Promise<string> {
     const MAX_OUTPUT_ITEMS = maxOutputItems;
+    const currentUserText = options?.currentUserText ?? '';
+    const omitDates = options?.omitDates === true || options?.timeAware === false;
     // 0. 加载便利贴置顶记忆（pinnedUntil > now，不占 15 条名额）
     const now = Date.now();
     const asksTime = /什么时候|哪[天年月日]|几[点月号]|多久|多长时间|具体时间|日期|上周|上个月|去年|\d+月\d+|\b(when|what time|what date|how long ago)\b/i.test(currentUserText);
     const recap = /从头|来龙去脉|整个经过|全过程|前因后果|from the beginning|walk me through/i.test(currentUserText);
     const asksRecall = recap || /原话|怎么说的|具体|细节|exact words|details/i.test(currentUserText) || asksTime || /还记得|你记得|回忆|上次|那次|当时|再说说|\b(remember|recall|last time)\b/i.test(currentUserText);
     const recentIds = new Set(asksRecall ? [] : getReceiptIdsInRange(charId, now - 10 * 60_000, now, Infinity));
-    const datePrefix = (ts: number) => timeAware && asksTime ? `[${formatPromptMemoryDate(ts, now)}] ` : '';
+    const datePrefix = (ts: number) => !omitDates && asksTime ? `[${formatPromptMemoryDate(ts, now)}] ` : '';
     const allCharNodes = await MemoryNodeDB.getByCharId(charId);
     const pinnedNodes = allCharNodes.filter(n => n.pinnedUntil && n.pinnedUntil > now && !n.archived);
     const pinnedIds = new Set(pinnedNodes.map(n => n.id));
@@ -131,15 +133,15 @@ export async function expandAndFormat(
         const box = await EventBoxDB.getById(boxId);
         if (!box) {
             // box 丢失 → 退化为单条命中
-            renderItems.push(buildStandaloneItem(hit.sample, datePrefix));
+            renderItems.push(buildStandaloneItem(hit.sample, datePrefix, omitDates));
             continue;
         }
-        const item = await buildBoxItem(box, hit.topScore, localNodeMap, datePrefix, hit.hitNodeIds, recap, asksRecall, hit.guaranteed);
+        const item = await buildBoxItem(box, hit.topScore, localNodeMap, datePrefix, hit.hitNodeIds, recap, asksRecall, hit.guaranteed, omitDates);
         if (item) renderItems.push(item);
     }
 
     for (const r of standaloneItems) {
-        renderItems.push(buildStandaloneItem(r, datePrefix));
+        renderItems.push(buildStandaloneItem(r, datePrefix, omitDates));
     }
 
     // 3. 排序（finalScore 降序，同分时较新者优先）+ 截断到 MAX_OUTPUT_ITEMS
@@ -171,7 +173,8 @@ export async function expandAndFormat(
         const injectedIds: string[] = [];
         for (const it of finalItems) injectedIds.push(...it.sourceIds);
         for (const id of pinnedIds) injectedIds.push(id);
-        recordRecallReceipt(charId, injectedIds);
+        if (options?.onRecallReceipt) options.onRecallReceipt(injectedIds);
+        else recordRecallReceipt(charId, injectedIds);
     } catch (e) {
         // 回执只是 extraction 阶段的辅助，写失败不影响本次召回输出
         console.warn('🏰 [MemoryPalace] recordRecallReceipt failed:', e);
@@ -248,7 +251,7 @@ export async function expandAndFormat(
         // 早就配了同类措辞，这里补齐。
         output += `(These are things you have been keeping in mind these days. Keeping something in mind does not mean saying it constantly — when the conversation naturally gets there, one passing mention is enough; otherwise let it stay in your heart. Don't chase progress on the same matter every chat, and don't schedule when they should get around to it.)\n`;
         for (const node of pinnedNodes) {
-            output += `- ${datePrefix(node.createdAt)}${node.content}\n`;
+            output += `- ${datePrefix(node.createdAt)}${omitDates ? node.content : memoryContentWithDates(node)}\n`;
         }
         output += `\n`;
         console.log(`📌 [MemoryPalace] 便利贴置顶 ${pinnedNodes.length} 条`);
@@ -288,9 +291,9 @@ export async function expandAndFormat(
 
 // ─── 子渲染：单条独立记忆 ──────────────────────────────
 
-function buildStandaloneItem(r: ScoredMemory, datePrefix: (ts: number) => string): RenderItem {
+function buildStandaloneItem(r: ScoredMemory, datePrefix: (ts: number) => string, omitDates: boolean): RenderItem {
     const node = r.node;
-    const body = `${datePrefix(node.createdAt)}(importance: ${node.importance})\n${node.content}`;
+    const body = `${datePrefix(node.createdAt)}(importance: ${node.importance})\n${omitDates ? node.content : memoryContentWithDates(node)}`;
     return {
         guaranteed: r.recallGuarantee === 'explicit_entity',
         score: r.finalScore,
@@ -314,6 +317,7 @@ async function buildBoxItem(
     recap: boolean,
     detail: boolean,
     guaranteed: boolean = false,
+    omitDates: boolean = false,
 ): Promise<RenderItem | null> {
     // 加载 summary（如有）
     let summary: MemoryNode | null = null;
@@ -357,7 +361,7 @@ async function buildBoxItem(
     if (liveToShow.length > 0) {
         body += summary ? `_New fragments_:\n` : '';
         for (const n of liveToShow) {
-            body += `- ${datePrefix(n.createdAt)}${n.content}\n`;
+            body += `- ${datePrefix(n.createdAt)}${omitDates ? n.content : memoryContentWithDates(n)}\n`;
         }
     }
 

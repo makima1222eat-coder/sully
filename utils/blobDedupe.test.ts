@@ -1,8 +1,11 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { DB, openDB } from './db';
 import { rewriteBlobRefs, rewriteRefsInText, rewriteRefsDeep, collectUnmergeableRefs, buildMergePlan } from './blobDedupe';
 import { REF_SOURCE_STORES, runBlobGc } from './blobGc';
-import { putImageBlob, getBlobForRef, BLOBREF_PREFIX } from './blobRef';
+import { getBlobForRef, BLOBREF_PREFIX } from './blobRef';
+import { blobStore } from './blobStore';
+// Deliberately create distinct legacy aliases. Normal uploads now reuse a content hash.
+const putImageBlob = (blob: Blob) => blobStore.put(blob);
 import { tryAcquireMaintenanceLock, releaseMaintenanceLock } from './maintenanceLock';
 
 // fake-indexeddb 已由 test-setup.ts 注入。
@@ -200,7 +203,7 @@ describe('与孤儿 GC 的配合', () => {
         expect(REF_SOURCE_STORES.length).toBeGreaterThan(0);
         expect([...REF_SOURCE_STORES]).toEqual(
             [
-                'characters', 'messages', 'cc_custom_parts', 'songs', 'gallery', 'assets', 'themes', 'emojis',
+                'daily_schedule', 'characters', 'messages', 'cc_custom_parts', 'songs', 'gallery', 'assets', 'themes', 'emojis',
                 'user_profile', 'social_posts', 'groups', 'character_groups', 'story_theater_masks',
                 'bank_data', 'guidebook', 'life_sim', 'pixel_home_assets',
             ],
@@ -214,6 +217,8 @@ describe('与孤儿 GC 的配合', () => {
 
         await rewriteBlobRefs(new Map([[dup, keep]]));
         // minAgeMs: 0 关掉新鲜豁免——刚 put 的 Blob 否则会被豁免窗口保住
+        // 孤儿回收只在确认只有这一个页面开着时才做；测试进程里没有页面会话锁，这里补上这个前提
+        vi.spyOn(navigator.locks, 'query').mockResolvedValue({ held: [{ name: 'sully-user-space-session:default', mode: 'shared', clientId: 'this-page' }], pending: [] });
         const gc = await runBlobGc({ minAgeMs: 0 });
 
         expect(gc.aborted).toBe(false);

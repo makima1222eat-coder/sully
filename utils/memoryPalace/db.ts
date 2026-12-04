@@ -5,13 +5,16 @@
  */
 
 import { openDB } from '../db';
+import { createSpaceStorage, listUserSpaces, rawSpaceStorage } from '../userSpaces';
 import type {
     MemoryNode, MemoryVector, MemoryLink, MemoryBatch,
     TopicBox, Anticipation, MemoryRoom, BoxStatus, AnticipationStatus,
-    EventBox, RoomPlate, PlateRoom, DigestReport,
+    EventBox, RoomPlate, PlateRoom, DigestReport, RemoteVectorConfig,
 } from './types';
-import { DIGEST_REPORT_KEEP } from './types';
+import { DIGEST_REPORT_KEEP, EVENT_BOX_SEAL_THRESHOLD } from './types';
 import { bm25Index } from './bm25Index';
+import { notifyMemoryNodesChanged } from './nodeChanges';
+import { compactMemoryLink } from './linkPrecision';
 import type { VectorIndexEntry as VectorBackupIndexEntry } from '../backupFormat';
 
 // ─── Store 名称常量 ────────────────────────────────────
@@ -118,6 +121,25 @@ function syncNodeMetadataToRemote(node: MemoryNode): void {
 }
 
 export const MemoryNodeDB = {
+    /** A vectorized batch is all-or-nothing: never expose new text with missing/old vectors. */
+    saveVectorizedMany: async (entries: { node: MemoryNode; vector: MemoryVector }[]): Promise<void> => {
+        if (!entries.length) return;
+        const db = await openDB();
+        await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction([STORE_MEMORY_NODES, STORE_MEMORY_VECTORS], 'readwrite');
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('记忆和向量保存已回滚'));
+            try {
+                for (const { node, vector } of entries) {
+                    tx.objectStore(STORE_MEMORY_NODES).put(node);
+                    tx.objectStore(STORE_MEMORY_VECTORS).put({ ...vector, vector: vecForStorage(vector.vector) });
+                }
+            } catch (error) { tx.abort(); reject(error); }
+        });
+        bm25Index.onNodesSaved(entries.map(entry => entry.node));
+        for (const charId of new Set(entries.map(entry => entry.node.charId))) notifyMemoryNodesChanged(charId);
+    },
     save: async (node: MemoryNode) => {
         await put<MemoryNode>(STORE_MEMORY_NODES, node);
         // 写入验证：确认数据真的持久化了
@@ -130,6 +152,7 @@ export const MemoryNodeDB = {
         // touchAccess 之类只改 metadata 的写入会被自动跳过。
         bm25Index.onNodeSaved(node);
         syncNodeMetadataToRemote(node);
+        notifyMemoryNodesChanged(node.charId);
     },
 
     getById: (id: string) => getByKey<MemoryNode>(STORE_MEMORY_NODES, id),
@@ -137,6 +160,7 @@ export const MemoryNodeDB = {
     delete: async (id: string) => {
         await deleteByKey(STORE_MEMORY_NODES, id);
         bm25Index.onNodeDeleted(id);
+        notifyMemoryNodesChanged();
     },
 
     getByCharId: (charId: string) =>
@@ -171,6 +195,42 @@ export const MemoryNodeDB = {
             tx.onerror = () => reject(tx.error);
         });
         bm25Index.onNodesSaved(nodes);
+        for (const charId of new Set(nodes.map(node => node.charId))) notifyMemoryNodesChanged(charId);
+    },
+
+    /** 批量将已向量化节点的最新元数据（如手动修改后的日期、房间、标签）同步到远端 Supabase */
+    syncRemoteMetadataMany: (nodes: MemoryNode[], remoteConfigOverride?: RemoteVectorConfig): void => {
+        const embeddedNodes = nodes.filter(n => n.embedded);
+        if (embeddedNodes.length === 0) return;
+        const rc = (remoteConfigOverride?.enabled && remoteConfigOverride.initialized)
+            ? remoteConfigOverride
+            : getRemoteVectorConfig();
+        if (!rc) return;
+        import('./supabaseVector').then(async ({ upsertVectorBatch }) => {
+            const items: {
+                memoryId: string;
+                charId: string;
+                vector: Float32Array;
+                node: MemoryNode;
+                dimensions: number;
+                model?: string;
+            }[] = [];
+            for (const node of embeddedNodes) {
+                const vec = await getByKey<MemoryVector>(STORE_MEMORY_VECTORS, node.id);
+                if (!vec) continue;
+                items.push({
+                    memoryId: node.id,
+                    charId: node.charId,
+                    vector: ensureFloat32(vec.vector),
+                    node,
+                    dimensions: vec.dimensions,
+                    model: vec.model,
+                });
+            }
+            for (let i = 0; i < items.length; i += 20) {
+                await upsertVectorBatch(rc, items.slice(i, i + 20)).catch(() => {});
+            }
+        }).catch(() => {});
     },
 
     /** 更新访问记录（检索后调用） */
@@ -313,7 +373,61 @@ function isLegacyVec(vec: unknown): boolean {
     return Array.isArray(vec);
 }
 
+/**
+ * 「这个用户空间的向量表已经完整扫过一遍」的本机记录，值是扫完的时间戳。
+ * localStorage 按用户空间隔离，每个空间各有一份；它描述的是这台设备的状态，不进备份。
+ */
+export const VECTOR_COMPACT_SCAN_KEY = 'mp_vector_compact_scan_v1';
+// 记录只在 7 天内有效：万一有哪条写入旧格式的路径没让记录作废，最迟一周后也会重扫一次。
+const VECTOR_COMPACT_SCAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+let vectorCompactScanEpoch = 0;
+
+function isVectorCompactScanFresh(): boolean {
+    try {
+        const at = Number(localStorage.getItem(VECTOR_COMPACT_SCAN_KEY));
+        const age = Date.now() - at;
+        return at > 0 && age >= 0 && age < VECTOR_COMPACT_SCAN_TTL_MS;
+    } catch { return false; }
+}
+
+/**
+ * 恢复或导入开始写库前调用：备份可能带进旧格式向量，所有空间的记录一并作废，下次启动重新扫。
+ * 正在跑的那一轮扫描也不再留记录——它扫过的位置之后还可能被写入。
+ */
+export function invalidateVectorCompactScan(): void {
+    vectorCompactScanEpoch++;
+    if (!rawSpaceStorage) return;
+    try {
+        for (const { id } of listUserSpaces()) createSpaceStorage(rawSpaceStorage, id).removeItem(VECTOR_COMPACT_SCAN_KEY);
+    } catch { /* 目录读不出来时，记录靠 7 天时效自行失效 */ }
+}
+
 // ─── MemoryVector CRUD ────────────────────────────────
+
+/** Snapshot keys only. Read each upload page with its matching nodes in a single transaction. */
+export async function getUploadKeys(): Promise<IDBValidKey[]> {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const req = db.transaction(STORE_MEMORY_VECTORS).objectStore(STORE_MEMORY_VECTORS).getAllKeys();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+export async function getUploadPage(keys: IDBValidKey[]): Promise<(MemoryVector & { node: MemoryNode })[]> {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction([STORE_MEMORY_VECTORS, STORE_MEMORY_NODES]);
+        const pairs = keys.map(key => ({
+            vector: tx.objectStore(STORE_MEMORY_VECTORS).get(key),
+            node: tx.objectStore(STORE_MEMORY_NODES).get(key),
+        }));
+        tx.oncomplete = () => resolve(pairs.flatMap(({ vector, node }) =>
+            vector.result && node.result && (!vector.result.charId || vector.result.charId === node.result.charId)
+                ? [{ ...vector.result, node: node.result, charId: node.result.charId }] : []));
+        tx.onabort = () => reject(tx.error || new Error('读取本地向量失败'));
+    });
+}
 
 export const MemoryVectorDB = {
     save: async (vec: MemoryVector) => {
@@ -516,12 +630,29 @@ export const MemoryVectorDB = {
         }
         return migrated;
     },
+
+    /**
+     * 开机用的扫描入口：这个空间近期完整扫过就直接跳过，否则照常整表扫。
+     * 手动「优化资源存储」直接调 scanAndMigrateLegacy，不看这条记录。
+     */
+    scanAndMigrateLegacyIfNeeded: async (
+        onProgress?: (migrated: number, scanned: number) => void,
+    ): Promise<number> => {
+        if (isVectorCompactScanFresh()) return 0;
+        const epoch = vectorCompactScanEpoch;
+        const migrated = await MemoryVectorDB.scanAndMigrateLegacy(onProgress);
+        // 走到这里说明整表扫完且没有报错；中途失败会直接抛出去，不留记录。
+        if (epoch === vectorCompactScanEpoch) {
+            try { localStorage.setItem(VECTOR_COMPACT_SCAN_KEY, String(Date.now())); } catch { /* 记不下来就下次再扫 */ }
+        }
+        return migrated;
+    },
 };
 
 // ─── MemoryLink CRUD ──────────────────────────────────
 
 export const MemoryLinkDB = {
-    save: (link: MemoryLink) => put<MemoryLink>(STORE_MEMORY_LINKS, link),
+    save: (link: MemoryLink) => put<MemoryLink>(STORE_MEMORY_LINKS, compactMemoryLink(link)),
 
     delete: (id: string) => deleteByKey(STORE_MEMORY_LINKS, id),
 
@@ -556,11 +687,49 @@ export const MemoryLinkDB = {
             const tx = db.transaction(STORE_MEMORY_LINKS, 'readwrite');
             const store = tx.objectStore(STORE_MEMORY_LINKS);
             for (const link of links) {
-                store.put(link);
+                store.put(compactMemoryLink(link));
             }
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
         });
+    },
+
+    /** Only round weights, never prune edges. Each batch updates the live cursor
+     * value in one transaction, so concurrent strengthening is not overwritten
+     * by an older snapshot. A failed batch can safely be retried. */
+    compactStrengths: async (onProgress?: (changed: number, scanned: number) => void): Promise<number> => {
+        let lastKey: IDBValidKey | undefined;
+        let changed = 0;
+        let scanned = 0;
+        for (;;) {
+            const db = await openDB();
+            const batch = await new Promise<{ count: number; changed: number; lastKey?: IDBValidKey }>((resolve, reject) => {
+                const tx = db.transaction(STORE_MEMORY_LINKS, 'readwrite');
+                const req = tx.objectStore(STORE_MEMORY_LINKS).openCursor(
+                    lastKey === undefined ? undefined : IDBKeyRange.lowerBound(lastKey, true),
+                );
+                let count = 0;
+                let updated = 0;
+                let key = lastKey;
+                req.onsuccess = () => {
+                    const cursor = req.result;
+                    if (!cursor) return;
+                    const original = cursor.value;
+                    const compacted = compactMemoryLink(original);
+                    if (compacted !== original) { cursor.update(compacted); updated++; }
+                    key = cursor.primaryKey;
+                    if (++count < 500) cursor.continue();
+                };
+                tx.oncomplete = () => resolve({ count, changed: updated, lastKey: key });
+                tx.onerror = tx.onabort = () => reject(tx.error || new Error('记忆连接整理未完成'));
+            });
+            changed += batch.changed;
+            scanned += batch.count;
+            lastKey = batch.lastKey;
+            onProgress?.(changed, scanned);
+            if (batch.count < 500) return changed;
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
     },
 };
 
@@ -598,6 +767,72 @@ export const TopicBoxDB = {
 // ─── EventBox CRUD ────────────────────────────────────
 
 export const EventBoxDB = {
+    /** Manual full regeneration: summary/vector, member flags and box lists commit together. */
+    commitRegeneration: async (
+        snapshot: EventBox,
+        sources: MemoryNode[],
+        entry: { node: MemoryNode; vector: MemoryVector },
+        name: string,
+        now: number,
+    ): Promise<{ box: EventBox; archived: MemoryNode[] }> => {
+        const db = await openDB();
+        const committed = await new Promise<{ box: EventBox; archived: MemoryNode[] }>((resolve, reject) => {
+            const tx = db.transaction([STORE_EVENT_BOXES, STORE_MEMORY_NODES, STORE_MEMORY_VECTORS], 'readwrite');
+            let failure: unknown;
+            let result: { box: EventBox; archived: MemoryNode[] };
+            tx.oncomplete = () => resolve(result);
+            tx.onerror = () => reject(failure || tx.error);
+            tx.onabort = () => reject(failure || tx.error || new Error('整合保存失败，原内容已保留'));
+            const boxes = tx.objectStore(STORE_EVENT_BOXES);
+            const nodes = tx.objectStore(STORE_MEMORY_NODES);
+            const boxRequest = boxes.get(snapshot.id);
+            const reads = sources.map(source => nodes.get(source.id));
+            let pending = reads.length + 1;
+            const finish = () => {
+                if (--pending) return;
+                try {
+                    const fresh = boxRequest.result as EventBox | undefined;
+                    if (!fresh || fresh.charId !== snapshot.charId) throw new Error('事件盒已删除，整合未保存');
+                    if (fresh.summaryNodeId !== snapshot.summaryNodeId || fresh.lastCompressedAt !== snapshot.lastCompressedAt) {
+                        throw new Error('事件盒已被其他整合更新，请重新整合');
+                    }
+                    const members = new Set([...fresh.archivedMemoryIds, ...fresh.liveMemoryIds]);
+                    const current = reads.map(read => read.result as MemoryNode | undefined);
+                    const contentKey = (node: MemoryNode) => JSON.stringify([
+                        node.charId, node.eventBoxId, node.content, node.room, node.createdAt, node.importance, node.mood, node.tags,
+                    ]);
+                    if (!sources.length || current.some((node, i) => !node || node.isBoxSummary
+                        || !members.has(node.id) || contentKey(node) !== contentKey(sources[i]))) {
+                        throw new Error('原始记忆已被修改、移出或删除，请重新整合；原总结已保留');
+                    }
+                    const included = new Set(sources.map(source => source.id));
+                    const archived = current.map(node => ({ ...node!, archived: true }));
+                    const hasNewArchive = current.some(node => !node!.archived) || fresh.liveMemoryIds.some(id => included.has(id));
+                    const archivedMemoryIds = [...new Set([...fresh.archivedMemoryIds, ...included])];
+                    const box: EventBox = {
+                        ...fresh, name, tags: entry.node.tags, summaryNodeId: entry.node.id,
+                        // Members added while the API was running were not summarized: leave them live.
+                        liveMemoryIds: fresh.liveMemoryIds.filter(id => !included.has(id)),
+                        archivedMemoryIds,
+                        compressionCount: fresh.compressionCount + (hasNewArchive ? 1 : 0),
+                        sealed: fresh.sealed || archivedMemoryIds.length >= EVENT_BOX_SEAL_THRESHOLD,
+                        updatedAt: now, lastCompressedAt: now,
+                    };
+                    for (const node of archived) nodes.put(node);
+                    nodes.put(entry.node);
+                    tx.objectStore(STORE_MEMORY_VECTORS).put({ ...entry.vector, vector: vecForStorage(entry.vector.vector) });
+                    boxes.put(box);
+                    result = { box, archived };
+                } catch (error) { failure = error; tx.abort(); }
+            };
+            boxRequest.onsuccess = finish;
+            for (const read of reads) read.onsuccess = finish;
+        });
+        bm25Index.onNodesSaved([...committed.archived, entry.node]);
+        for (const node of committed.archived) syncNodeMetadataToRemote(node);
+        notifyMemoryNodesChanged(snapshot.charId);
+        return committed;
+    },
     save: (box: EventBox) => put<EventBox>(STORE_EVENT_BOXES, box),
 
     getById: (id: string) => getByKey<EventBox>(STORE_EVENT_BOXES, id),

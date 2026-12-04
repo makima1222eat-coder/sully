@@ -82,6 +82,22 @@ const safeVoiceFilename = (id: string, index: number): string => {
     return `${safeId}_${index}.bin`;
 };
 
+/** Synchronous cursor-safe export. Queue the Blob itself; read it only when its
+ * ZIP entry is compressed. Marker semantics match the legacy byte writer. */
+export function externalizeVoiceMessageBlob(
+    value: unknown,
+    index: number,
+    writeBlob: (path: string, blob: Blob) => void,
+): void {
+    const asset = value as AssetRecord;
+    if (!isVoiceAsset(asset) || !asset.data || !(asset.data.blob instanceof Blob)) return;
+    const blob = asset.data.blob;
+    const backupDir = isCompanionVoiceAssetId(asset.id) ? COMPANION_VOICE_BACKUP_DIR : VOICE_BACKUP_DIR;
+    const path = `${backupDir}/${safeVoiceFilename(asset.id, index)}`;
+    writeBlob(path, blob);
+    asset.data.blob = { [VOICE_BACKUP_MARKER]: true, path, mimeType: blob.type || 'audio/mpeg', size: blob.size } satisfies VoiceBackupBlobMarker;
+}
+
 /**
  * Mutates the export clone in place. Dedicated favorite audio rows, the legacy
  * per-chat favorite shape, and companion-preset dependencies are externalized;
@@ -128,10 +144,10 @@ export async function restoreVoiceMessageBlobs(
         const marker = asset.data.blob;
         const bytes = await readFile(marker.path);
         if (!bytes) {
-            throw new Error(`损坏的备份包：缺少语音文件 ${marker.path}，已中止导入（数据未改动）。`);
+            throw new Error(`损坏的备份包：缺少语音文件 ${marker.path}，已中止导入。`);
         }
         if (bytes.byteLength !== marker.size) {
-            throw new Error(`损坏的备份包：语音文件 ${marker.path} 大小不符，已中止导入（数据未改动）。`);
+            throw new Error(`损坏的备份包：语音文件 ${marker.path} 大小不符，已中止导入。`);
         }
         // Copy into a fresh ArrayBuffer: TS 5.7 models an arbitrary Uint8Array's
         // backing store as ArrayBufferLike (possibly SharedArrayBuffer), while

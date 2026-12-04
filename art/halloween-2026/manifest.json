@@ -1,0 +1,52 @@
+{
+  "assets": [
+    {
+      "id": "01-bat-sofa",
+      "file": "furniture/01-bat-sofa.png"
+    },
+    {
+      "id": "02-coffin-coffee-table",
+      "file": "furniture/02-coffin-coffee-table.png"
+    },
+    {
+      "id": "03-pumpkin-armchair",
+      "file": "furniture/03-pumpkin-armchair.png"
+    },
+    {
+      "id": "04-potion-bookcase",
+      "file": "furniture/04-potion-bookcase.png"
+    },
+    {
+      "id": "05-haunted-fireplace",
+      "file": "furniture/05-haunted-fireplace.png"
+    },
+    {
+      "id": "06-ghost-floor-lamp",
+      "file": "furniture/06-ghost-floor-lamp.png"
+    },
+    {
+      "id": "07-gothic-curtain-window",
+      "file": "furniture/07-gothic-curtain-window.png"
+    },
+    {
+      "id": "08-bat-rug",
+      "file": "furniture/08-bat-rug.png"
+    },
+    {
+      "id": "09-pumpkin-lantern",
+      "file": "furniture/09-pumpkin-lantern.png"
+    },
+    {
+      "id": "10-cauldron-planter",
+      "file": "furniture/10-cauldron-planter.png"
+    },
+    {
+      "id": "11-cat-mirror",
+      "file": "furniture/11-cat-mirror.png"
+    },
+    {
+      "id": "12-pumpkin-bat-clock",
+      "file": "furniture/12-pumpkin-bat-clock.png"
+    }
+  ]
+}

@@ -1,29 +1,55 @@
+import { hasSeenDateEntryGuide, markDateEntryGuideSeen } from '../utils/dateEntryGuide';
+import { resolveDialogueApi } from '../utils/characterApi';
+import { useDateMessageHistory } from '../utils/useDateMessageHistory';
+import { loadCharacterContextMessages } from '../utils/chatContextRange';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useOS } from '../context/OSContext';
 import { DB } from '../utils/db';
-import { CharacterProfile, Message, DateState, AppID } from '../types';
-import { DatePrompts, ApiMessage } from '../utils/datePrompts';
+import { CharacterProfile, DateEncounterNote, Message, AppID, DateState, DateExperienceConfig } from '../types';
+import { DatePrompts, ApiMessage, dateOutputLanguageGuide, extractObservation, hasObservation } from '../utils/datePrompts';
+import { stripDateVoiceTranslations } from '../utils/dateVoiceText';
 import { processNewMessagesWithAutoArchive } from '../utils/memoryPalace/autoArchive';
-import type { PipelineResult } from '../utils/memoryPalace/pipeline';
+import { hasRunnableMemoryPalaceLlm, resolveMemoryPalaceLlm, type PipelineResult } from '../utils/memoryPalace/pipeline';
 import { incrementDigestRound, runCognitiveDigestion } from '../utils/memoryPalace';
 import { getRoomLabel } from '../utils/memoryPalace/types';
-import { safeResponseJson, extractContent } from '../utils/safeApi';
+import { safeResponseJson, extractContent, formatApiErrorPayload } from '../utils/safeApi';
+import { formatUnknownError } from '../utils/errorSelfCheck';
 import Modal from '../components/os/Modal';
 import TokenImg from '../components/os/TokenImg';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import DateSession from '../components/date/DateSession';
 import DateSettings from '../components/date/DateSettings';
-import { armDateResumeAttempt, clearDateResumeAttempt, takeCrashedDateResume } from '../utils/dateSessionRecovery';
+import DateEntryScreen from '../components/date/DateEntryScreen';
+import ObserveHUD from '../components/date/ObserveHUD';
+import { dateSessionOptions, withDateExperience } from '../utils/dateExperience';
+import { clearDateResumeAttempt } from '../utils/dateSessionRecovery';
 import { BookOpen, Sparkle, CaretLeft, GearSix } from '@phosphor-icons/react';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { trimHistoryThrough } from '../utils/dateSessionHistory';
 import { trackEvent } from '../utils/analytics';
-import { markAmsgStateDirty } from '../utils/amsgStateSync';
+import { trackDateGeneration } from '../utils/dateAnalytics';
+import { extractDateActionChoices, type DateActionChoice } from '../utils/dateActionChoices';
+import { markAmsgStateDirty, startAmsgChatPresence, stopAmsgChatPresence } from '../utils/amsgStateSync';
+import { hasActiveAiTask } from '../utils/amsg2Tasks';
+import { collectInPersonNotices } from '../utils/amsg2TaskContext';
+import { ActiveMsgStore } from '../utils/activeMsgStore';
+import { AMSG_GLOBAL_CONFIG_EVENT, isAmsg2GloballyEnabled } from '../utils/amsgGlobalGate';
+import { armDateLeaveReminder, startLocalDateLeaveTimer } from '../utils/dateLeaveReminder';
+import { syncCloudAwayTaskFromRecent } from '../utils/awayMessage';
 import StoryTheater from '../components/date/story/StoryTheater';
 import { dateLaunch } from '../utils/dateLaunch';
+import { getLocalDateKey } from '../utils/localDate';
 import { materializeVisionDescriptions } from '../utils/visionApi';
 import { shareOrDownloadFile } from '../utils/shareExport';
 import { buildInPersonContinueInstruction } from '../utils/meetingContinue';
+import {
+    advanceSARModuleAfterReply,
+    createSARModuleEventMeta,
+    createSARModuleSurfaceMeta,
+    getSARModuleRuntimePlan,
+    parseSARModuleReply,
+} from '../utils/vrWorld/sarModuleRuntime';
 import {
     buildDateHistoryGroups,
     formatDateHistoryDate,
@@ -35,13 +61,29 @@ import {
     type DateHistoryView,
 } from '../utils/dateHistory';
 
+// An explicit exit can unmount DateApp while the request is still saving its reply.
+const pendingEncounters = new Map<string, Promise<unknown>>();
+const encounterSignature = (rows: Message[]) => {
+    let hash = 2166136261;
+    for (const row of rows) {
+        const text = JSON.stringify([row.id, row.content]);
+        for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+    }
+    return String(hash >>> 0);
+};
+
 const DateApp: React.FC = () => {
-    const { closeApp, openApp, characters, activeCharacterId, setActiveCharacterId, apiConfig, addToast, updateCharacter, virtualTime, userProfile, memoryPalaceConfig, dateAutoStartCharId, consumeDateAutoStart, characterGroups, groups, realtimeConfig } = useOS();
+    const { closeApp, openApp, characters, activeCharacterId, setActiveCharacterId, apiConfig, addToast, updateCharacter, updateUserProfile, virtualTime, userProfile, memoryPalaceConfig, dateAutoStartCharId, consumeDateAutoStart, characterGroups, groups, realtimeConfig, suspendedDate, suspendDate, takeSuspendedDate } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
+
+    // 从挂起恢复：对话中途走开时见面留在了内存里，打开见面就回到原来的画面（见 docs/date-leave-reminder.md）。
+    // 打开见面的入口会把当前角色一起切回去，所以角色对不上的只能是别处另开了一场见面，那就不恢复。
+    const [resumed, setResumed] = useState(() => suspendedDate && suspendedDate.charId === activeCharacterId ? suspendedDate : null);
 
     // 是否由聊天「见面」按钮进入：为真时，退出见面流程回到聊天而非见面选择页/桌面。
     // 用本地 state（而非 context）承载：DateApp 切走即卸载，标记随之消失，不会泄漏到
     // 之后从桌面直接打开的见面会话里。
-    const [cameFromChat, setCameFromChat] = useState(false);
+    const [cameFromChat, setCameFromChat] = useState(resumed?.cameFromChat ?? false);
     const [meetSurface, setMeetSurface] = useState<'companion' | 'story'>(() => dateLaunch.peek()?.surface ?? 'companion');
 
     // 记忆宫殿（与聊天侧共用同一套上下文：同 charId、同高水位线）
@@ -57,7 +99,7 @@ const DateApp: React.FC = () => {
     charactersRef.current = characters;
     
     // Modes: 'select' -> 'peek' -> 'session' | 'settings' | 'history'
-    const [mode, setMode] = useState<'select' | 'peek' | 'session' | 'settings' | 'history'>('select');
+    const [mode, setMode] = useState<'select' | 'entry' | 'peek' | 'session' | 'settings' | 'history'>(resumed ? 'session' : 'select');
     // Track previous mode for Settings back navigation
     const [previousMode, setPreviousMode] = useState<'select' | 'peek'>('select');
 
@@ -65,6 +107,8 @@ const DateApp: React.FC = () => {
     // subscribe 则覆盖 DateApp 已经打开的情况；应用后立即消费，绝不污染下次普通打开。
     useEffect(() => {
         const applyLaunchIntent = (intent: { surface: 'companion' | 'story' }) => {
+            historyRequestRef.current++;
+            setHistoryBusy(false);
             setCameFromChat(false);
             setMode('select');
             setMeetSurface(intent.surface);
@@ -78,8 +122,7 @@ const DateApp: React.FC = () => {
 
     // 选择页分页（6 个角色一页，横向翻页）
     const SELECT_PAGE_SIZE = 6;
-    const DATE_SESSION_MESSAGE_LIMIT = 220;
-    const DATE_HISTORY_MESSAGE_LIMIT = 500;
+    const DATE_SESSION_MESSAGE_LIMIT = 50;
     const pagerRef = useRef<HTMLDivElement>(null);
     const [selectPage, setSelectPage] = useState(0);
     const [selectGroupId, setSelectGroupId] = useState(GROUP_FILTER_ALL); // 选择页的分组筛选
@@ -95,15 +138,19 @@ const DateApp: React.FC = () => {
         el.scrollTo({ left: pi * el.clientWidth, behavior: 'smooth' });
     };
 
-    const [peekStatus, setPeekStatus] = useState<string>('');
+    const [peekStatus, setPeekStatus] = useState<string>(resumed?.peekStatus ?? '');
     const [peekLoading, setPeekLoading] = useState(false);
+    const [peekChoices, setPeekChoices] = useState<DateActionChoice[]>([]);
     
     // History State
     const [historyMessages, setHistoryMessages] = useState<Message[]>([]);
     const [historyView, setHistoryView] = useState<DateHistoryView>('encounter');
     const [historySortOrder, setHistorySortOrder] = useState<DateHistorySortOrder>('newest');
-    const [historyLoadLimit, setHistoryLoadLimit] = useState(DATE_HISTORY_MESSAGE_LIMIT);
-    const [historyReachedEnd, setHistoryReachedEnd] = useState(false);
+    const [historyMonth, setHistoryMonth] = useState('');
+    const [historyDay, setHistoryDay] = useState('');
+    const [expandedHistory, setExpandedHistory] = useState<Set<string>>(new Set());
+    const historyRequestRef = useRef(0);
+    useEffect(() => () => { historyRequestRef.current++; }, []);
     const [historyBusy, setHistoryBusy] = useState(false);
     // History long-press context menu
     const [historyMenuMsg, setHistoryMenuMsg] = useState<Message | null>(null);
@@ -113,15 +160,23 @@ const DateApp: React.FC = () => {
     const [historyEditMsg, setHistoryEditMsg] = useState<Message | null>(null);
     const [historyEditContent, setHistoryEditContent] = useState('');
     
-    // Resume Logic State
-    const [pendingSessionChar, setPendingSessionChar] = useState<CharacterProfile | null>(null);
+    const encounterIdRef = useRef(resumed?.encounterId ?? '');
+    const [openingMode, setOpeningMode] = useState<'approach' | 'invite'>(resumed?.openingMode || 'approach');
+    const [experience, setExperience] = useState<DateExperienceConfig | undefined>(() => resumed?.experience && dateSessionOptions(resumed.experience));
+    const [showEntryNotice, setShowEntryNotice] = useState(() => !hasSeenDateEntryGuide());
+    const dismissEntryNotice = () => {
+        setShowEntryNotice(false);
+        markDateEntryGuideSeen();
+    };
+    const peekRequestRef = useRef(0);
+    const enteringSessionRef = useRef(false);
 
     // --- NEW: Editing State lifted to here for DB sync ---
-    const [dateMessages, setDateMessages] = useState<Message[]>([]);
-    // 阅读模式「加载更早」用：当前查询 limit 与「库里已经没有更早的了」。
-    const [dateLoadLimit, setDateLoadLimit] = useState(DATE_SESSION_MESSAGE_LIMIT);
-    const [dateHistoryReachedEnd, setDateHistoryReachedEnd] = useState(false);
-    const [hasSavedOpening, setHasSavedOpening] = useState(false);
+    const { messages: dateMessages, setMessages: setDateMessages, refresh: loadDateMessages,
+        loadOlder: handleLoadMoreDateHistory, reachedEnd: dateHistoryReachedEnd,
+        loading: dateHistoryLoading, error: dateHistoryError } = useDateMessageHistory(
+            activeCharacterId || undefined, encounterIdRef.current, mode === 'session');
+    const [hasSavedOpening, setHasSavedOpening] = useState(!!resumed);
 
     // Edit Modal State
     const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -133,78 +188,124 @@ const DateApp: React.FC = () => {
         () => buildDateHistoryGroups(historyMessages, historyView, historySortOrder),
         [historyMessages, historyView, historySortOrder],
     );
+    const historyMonths = useMemo(() => [...new Set(historyMessages.map(message => getLocalDateKey(new Date(message.timestamp)).slice(0, 7)))].sort().reverse(), [historyMessages]);
+    const visibleHistoryGroups = useMemo(() => historyGroups.filter(group => (!historyMonth && !historyDay) || group.messages.some(message => {
+        const day = getLocalDateKey(new Date(message.timestamp));
+        return (!historyMonth || day.startsWith(historyMonth)) && (!historyDay || day === historyDay);
+    })), [historyGroups, historyMonth, historyDay]);
 
     // 见面消息和普通聊天共用同一份历史，也就是主动消息 2.0 云端快照（fire_pack）的素材。
     // 每次落库 / 删改后打一次脏：中途杀 App 时这一场见面就不会在云端整个丢掉，删改过的
     // 内容也不会被角色到点又提一遍。快照里的消息在上传时从 DB 重读，打脏本身很便宜。
-    const markDateTurnDirty = (target = char) => {
+    const markDateTurnDirty = (target = char, opts?: { syncAway?: boolean }) => {
         if (!target) return;
         markAmsgStateDirty({ char: target, userProfile, groups, realtimeConfig });
-    };
-
-    const getDateContextFetchLimit = (c: CharacterProfile) => Math.max(c.contextLimit || 500, DATE_SESSION_MESSAGE_LIMIT) + 32;
-    const loadRecentDateMessages = async (charId: string, limit = DATE_SESSION_MESSAGE_LIMIT) => {
-        return (await DB.getRecentMessagesByCharIdAndSource(charId, 'date', limit))
-            .sort((a, b) => a.timestamp - b.timestamp);
-    };
-
-    // --- Data Loading ---
-    const loadDateMessages = async (limit = dateLoadLimit) => {
-        if (char) {
-            // 见面记录只取最近窗口，不再把该角色全部聊天 getAll 进内存。
-            // TODO(date-assets): 后续把角色立绘/背景本体迁到 assets store 后，这里还能再把 limit 放宽。
-            const filtered = await loadRecentDateMessages(char.id, limit);
-            setDateMessages(filtered);
-            // 拿回来的比要的少 = 库里的见面记录已经取完，阅读模式不用再往前翻了。
-            setDateHistoryReachedEnd(filtered.length < limit);
-            
-            // 检查数据库中是否已经包含当前的 peekStatus（通过内容比对），避免重复保存
-            if (peekStatus && filtered.some(m => m.content === peekStatus && m.role === 'assistant')) {
-                setHasSavedOpening(true);
-            }
+        if (opts?.syncAway !== false && target.awayMessage?.enabled && userProfile) {
+            void syncCloudAwayTaskFromRecent({
+                char: target, userProfile, groups, realtimeConfig, apiConfig, updateCharacter,
+            });
         }
     };
 
+    // 见面期间（感知 + 对话）一直续活跃会话租约并标上见面：云端到点的主动消息据此作废，
+    // 不会在人就在面前时弹手机消息。门槛与聊天那边一致：开了 2.0 且有还会响的 AI 任务。
+    // 离开见面后云端那份还要 45s TTL 才过期，这期间到点的也按见面中作废，属预期：
+    // 回执进不了见面，就在下一轮聊天的排程块里交给角色。
+    // 页面被隐藏（切出 SullyOS、锁屏）时也停：桌面浏览器的后台标签计时器只是变慢、不会停，
+    // 不停的话租约会断断续续续上，云端以为人还在面前，见面离开提醒就一直发不出去。
+    const [pageVisible, setPageVisible] = useState(() => document.visibilityState === 'visible');
+    const [amsgGlobalEnabled, setAmsgGlobalEnabled] = useState(true);
     useEffect(() => {
-        if (char && mode === 'session') {
-            // 进会话 / 换角色都从初始窗口重来。limit 必须显式传：setState 是异步的，
-            // 靠 dateLoadLimit 闭包会读到上一个角色翻开的深度，和重置后的 state 对不上。
-            setDateLoadLimit(DATE_SESSION_MESSAGE_LIMIT);
-            setDateHistoryReachedEnd(false);
-            loadDateMessages(DATE_SESSION_MESSAGE_LIMIT);
-        }
-    }, [char, mode]);
-
-
-    /** 阅读模式要更早的记录：limit 递增重取（反向游标，limit 越大够得越远）。 */
-    const handleLoadMoreDateHistory = async (nextLimit: number) => {
-        setDateLoadLimit(nextLimit);
-        await loadDateMessages(nextLimit);
-    };
-
-    // 见面「继续上次」崩溃自愈：若上次恢复会话时把 iOS WebKit 内容进程撑崩了
-    // (表现为反复灰屏/白屏「此网页反复出现问题」，非可捕获的 JS 异常)，那份重快照
-    // 的哨兵会残留到本次进见面。这里检出后丢弃有毒的 savedDateState（仅清恢复快照，
-    // 消息历史不动），避免用户永久卡在闪退死循环里。只在 DateApp 挂载时跑一次。
+        const onVisibility = () => setPageVisible(document.visibilityState === 'visible');
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => document.removeEventListener('visibilitychange', onVisibility);
+    }, []);
     useEffect(() => {
-        const crashedCharId = takeCrashedDateResume();
-        if (!crashedCharId) return;
-        const crashed = characters.find(c => c.id === crashedCharId);
-        trackEvent('检出见面存档崩溃并清理', { 处理结果: crashed?.savedDateState ? '已清理存档' : '无存档可清' });
-        if (crashed?.savedDateState) {
-            updateCharacter(crashedCharId, { savedDateState: undefined });
-            addToast('上次见面异常退出，已清理存档，可重新开始', 'info');
-        }
-    }, []); // 仅挂载时检查一次
+        let alive = true;
+        void ActiveMsgStore.getGlobalConfig()
+            .then((cfg) => { if (alive) setAmsgGlobalEnabled(isAmsg2GloballyEnabled(cfg)); })
+            .catch(() => {});
+        const onGlobalCfg = (ev: Event) => {
+            const detail = (ev as CustomEvent).detail;
+            setAmsgGlobalEnabled(isAmsg2GloballyEnabled(detail));
+        };
+        window.addEventListener(AMSG_GLOBAL_CONFIG_EVENT, onGlobalCfg);
+        return () => {
+            alive = false;
+            window.removeEventListener(AMSG_GLOBAL_CONFIG_EVENT, onGlobalCfg);
+        };
+    }, []);
+    const inPersonLeaseCharId = pageVisible && amsgGlobalEnabled && (mode === 'peek' || mode === 'session')
+        && char?.activeMsg2Config?.enabled && hasActiveAiTask(char.activeMsg2Config)
+        ? char.id : undefined;
+    useEffect(() => {
+        if (!inPersonLeaseCharId) return;
+        startAmsgChatPresence(inPersonLeaseCharId, null, 'date');
+        return () => stopAmsgChatPresence(inPersonLeaseCharId, 'date');
+    }, [inPersonLeaseCharId]);
+
+    // ── 见面挂起 + 离开提醒（见 docs/date-leave-reminder.md） ──
+    const leaveDeps = (target: CharacterProfile) => ({ char: target, apiConfig, userProfile, groups, realtimeConfig, updateCharacter });
+    // 人在对话里：备好云端提醒（worker 按租约往后推），撤掉本地计时。进入对话、恢复、回到前台都会走到这里。
+    const leaveArmKey = mode === 'session' && pageVisible && char?.dateLeaveReminder?.enabled
+        ? `${char.id}:${char.dateLeaveReminder.delayMinutes ?? ''}` : '';
+    useEffect(() => {
+        if (leaveArmKey && char) void armDateLeaveReminder(leaveDeps(char));
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [leaveArmKey]);
+
+    // 挂起时要交出去的东西：DateSession 每次渲染把画面状态写进 snapshotRef；还没回来的那次回复记在
+    // pendingTurnRef。点结束 / 返回手势是主动结束，记在 explicitExitRef，卸载时就不挂起。
+    const snapshotRef = useRef<DateState | null>(null);
+    const pendingTurnRef = useRef<Promise<unknown> | undefined>(undefined);
+    const explicitExitRef = useRef(false);
+    useEffect(() => { if (mode === 'session') explicitExitRef.current = false; }, [mode]);
+    const trackTurn = <T,>(turn: Promise<T>): Promise<T> => {
+        const id = encounterIdRef.current;
+        pendingEncounters.set(id, turn);
+        turn.finally(() => { if (pendingEncounters.get(id) === turn) pendingEncounters.delete(id); }).catch(() => {});
+        pendingTurnRef.current = turn;
+        turn.finally(() => { if (pendingTurnRef.current === turn) pendingTurnRef.current = undefined; }).catch(() => {});
+        return turn;
+    };
+    const suspendOnUnmountRef = useRef<() => void>(() => {});
+    suspendOnUnmountRef.current = () => {
+        if (mode !== 'session' || explicitExitRef.current || !char || !encounterIdRef.current) return;
+        const suspendedAt = Date.now();
+        suspendDate({
+            charId: char.id, charName: char.name, encounterId: encounterIdRef.current,
+            peekStatus, cameFromChat, state: snapshotRef.current, suspendedAt, experience, openingMode,
+            pendingTurn: pendingTurnRef.current,
+        });
+        void startLocalDateLeaveTimer(leaveDeps(char), suspendedAt);
+    };
+    useEffect(() => () => suspendOnUnmountRef.current(), []);
+
+    // 打开见面时取走挂起的那场：恢复了就是它，没恢复（别处另开了一场）就扔掉，顶部的条随之消失。
+    // 挂起前那次回复落定后再读一次记录：发它的是已经卸载的那份页面，刷新落不到这里。
+    const refreshDateMessagesRef = useRef(loadDateMessages);
+    refreshDateMessagesRef.current = loadDateMessages;
+    useEffect(() => {
+        takeSuspendedDate();
+        const pending = resumed?.pendingTurn;
+        if (pending) trackTurn(pending).finally(() => { void refreshDateMessagesRef.current(); }).catch(() => {});
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    useEffect(() => () => { peekRequestRef.current++; }, []);
 
     // --- Navigation Helpers ---
     const handleBack = () => {
-        if (mode === 'peek') {
+        if (mode === 'peek' || mode === 'entry') {
+            peekRequestRef.current++;
+            encounterIdRef.current = '';
             // 来自聊天：从感知页退出直接回聊天，不落在见面选择页
             if (cameFromChat) { returnToChat(); return; }
             setMode('select');
             setPeekStatus('');
         } else if (mode === 'history') {
+            historyRequestRef.current++;
+            setHistoryBusy(false);
             setMode('select');
         } else closeApp();
     };
@@ -212,40 +313,58 @@ const DateApp: React.FC = () => {
     const formatTime = () => `${virtualTime.hours.toString().padStart(2, '0')}:${virtualTime.minutes.toString().padStart(2, '0')}`;
 
     // peek / send / reroll 共用的 LLM 调用（提示词构建统一在 utils/datePrompts.ts）
-    const callLLM = async (messages: ApiMessage[], temperature: number): Promise<string> => {
-        const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+    const callLLM = async (messages: ApiMessage[], temperature: number, speaker = char, purpose = '见面对话'): Promise<ReturnType<typeof extractDateActionChoices>> => {
+        try {
+        const dialogueApi = resolveDialogueApi(apiConfig, speaker);
+        const response = await fetch(`${dialogueApi.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${dialogueApi.apiKey}` },
             body: JSON.stringify({
-                model: apiConfig.model,
+                model: dialogueApi.model,
                 messages,
                 temperature,
                 // max_tokens 是 Claude 原生 API 的必填字段；缺了它，糯米机/Csy 等
                 // OpenAI→Claude 中转会被上游打回，再包成 502 / bad_response_status_code。
                 // 与私聊 (useChatAI.ts) 对齐，统一带 8000。
                 max_tokens: 8000,
-                stream: apiConfig.stream ?? false,
-            })
-        });
-        if (!response.ok) throw new Error(`API Error ${response.status}`);
+                stream: dialogueApi.stream ?? false,
+            }),
+            __sullyMeta: { appId: 'date', appName: '见面', charId: speaker?.id, charName: speaker?.name, purpose },
+        } as RequestInit);
         const data = await safeResponseJson(response);
+        if (!response.ok) {
+            throw new Error(`API Error ${response.status}: ${formatApiErrorPayload(data, response.status)}`);
+        }
         // 思考型渠道会把正文塞进 reasoning_content、content 留空——直接取 content
         // 会拿到空串且不报错：感知页黑屏卡死（无按钮可退），会话里则落库空消息。
         const content = extractContent(data);
         if (!content) throw new Error('模型返回了空回复，请重试或检查渠道/模型设置');
-        return content;
-    };
-
-    // --- Resume / Start Logic ---
-    const handleCharClick = (c: CharacterProfile) => {
-        if (c.savedDateState) {
-            setPendingSessionChar(c);
-        } else {
-            startPeek(c);
+        const result = extractDateActionChoices(content);
+        if (!result.body) throw new Error('模型未返回角色正文，请重试');
+        if (speaker?.dateActionChoicesEnabled === true) trackEvent('见面行动建议结果', { 结果: result.choices.length === 4 ? '完整' : result.choices.length ? '部分' : '缺失' });
+        else result.choices = [];
+        trackDateGeneration(purpose, true);
+        return result;
+        } catch (error) {
+            trackDateGeneration(purpose, false);
+            throw error;
         }
     };
 
-    // 从聊天「见面」按钮跳进来：等同于在选择页点击该角色（有存档则弹继续/新开，否则直接感知）
+    // 每次进入独立记次；模型上下文仍由共享管线决定。
+    const handleCharClick = (c: CharacterProfile) => {
+        setExperience(dateSessionOptions(c.dateStyleConfig));
+        clearDateResumeAttempt();
+        setActiveCharacterId(c.id);
+        encounterIdRef.current = crypto.randomUUID();
+        setDateMessages([]);
+        setPeekStatus('');
+        setHasSavedOpening(false);
+        if (c.savedDateState) updateCharacter(c.id, { savedDateState: undefined });
+        setMode('entry');
+    };
+
+    // 从聊天「见面」按钮跳进来，同样选择本次开场方式。
     // 并记住「来自聊天」，退出见面时回到聊天。
     useEffect(() => {
         if (!dateAutoStartCharId) return;
@@ -263,88 +382,83 @@ const DateApp: React.FC = () => {
         openApp(AppID.Chat);
     };
 
-    const handleResumeSession = () => {
-        if (!pendingSessionChar) return;
-        // 恢复尝试开始前先武装崩溃哨兵：若这份重快照在 iOS 上把内容进程撑崩，
-        // 哨兵会残留到下次进见面被检出并清理（见挂载时的自愈 effect）。
-        armDateResumeAttempt(pendingSessionChar.id);
-        setActiveCharacterId(pendingSessionChar.id);
-        setMode('session');
-        setPendingSessionChar(null);
-        addToast('已恢复上次进度', 'success');
-        trackEvent('选择见面存档处理方式', { choice: 'resume' });
-        trackEvent('恢复上次见面进度');
-    };
-
-    const handleStartNewSession = () => {
-        if (!pendingSessionChar) return;
-        // 新会话没有恢复快照可重放，撤销任何残留哨兵。
-        clearDateResumeAttempt();
-        updateCharacter(pendingSessionChar.id, { savedDateState: undefined });
-        trackEvent('选择见面存档处理方式', { choice: 'new' });
-        trackEvent('见面存档选重新开始');
-        startPeek(pendingSessionChar);
-        setPendingSessionChar(null);
-    };
-
     // --- 关键修复: 进入 Session 时立即归档开场白 ---
     const handleEnterSession = async () => {
-        if (!char) return;
+        if (!char || enteringSessionRef.current) return;
+        enteringSessionRef.current = true;
+        const enteringEncounterId = encounterIdRef.current;
+        try {
 
-        // 1. 如果有开场白且未保存，立即保存到数据库
-        // 这确保了 user 发送第一句话时，AI 能在历史记录里读到这个开场
-        // UPDATE: 添加 isOpening 标记，用于区分新会话
-        if (peekStatus && !hasSavedOpening) {
-            try {
-                await DB.saveMessage({
-                    charId: char.id,
-                    role: 'assistant',
-                    type: 'text',
-                    content: peekStatus,
-                    metadata: { source: 'date', isOpening: true } // Added Flag
-                });
-                setHasSavedOpening(true);
-            } catch (e) {
-                console.error("Failed to save opening", e);
-                // 落库失败不能静默：开场白进不了 DB，阅读模式/见面记录会缺这次开场，
-                // 表现和「阅读模式播旧剧情」一样，让用户知道出了什么事
-                addToast('开场白保存失败，本次开场可能不会出现在阅读模式', 'error');
+            // 1. 如果有开场白且未保存，立即保存到数据库
+            // 这确保了 user 发送第一句话时，AI 能在历史记录里读到这个开场
+            // UPDATE: 添加 isOpening 标记，用于区分新会话
+            if (peekStatus && !hasSavedOpening) {
+                try {
+                    await DB.saveMessage({
+                        charId: char.id,
+                        role: 'assistant',
+                        type: 'text',
+                        content: peekStatus,
+                        metadata: { source: 'date', isOpening: true, dateEncounterId: enteringEncounterId, dateOpeningMode: openingMode, dateActionChoices: peekChoices }
+                    });
+                    markDateTurnDirty(char);
+                    if (encounterIdRef.current !== enteringEncounterId) return;
+                    setHasSavedOpening(true);
+                } catch (e) {
+                    console.error("Failed to save opening", e);
+                    // 落库失败不能静默：开场白进不了 DB，阅读模式/见面记录会缺这次开场，
+                    // 表现和「阅读模式播旧剧情」一样，让用户知道出了什么事
+                    addToast('开场白保存失败，请重试', 'error');
+                    return;
+                }
             }
-        }
 
-        // 2. 切换模式并刷新数据
-        setMode('session');
-        trackEvent('走过去开始见面会话');
-        await loadDateMessages(DATE_SESSION_MESSAGE_LIMIT);
+            // 2. 切换模式并刷新数据
+            if (encounterIdRef.current !== enteringEncounterId) return;
+            setMode('session');
+            trackEvent('走过去开始见面会话');
+        } finally {
+            enteringSessionRef.current = false;
+        }
     };
 
     // --- Peek (Generation) Logic ---
-    const startPeek = async (c: CharacterProfile) => {
+    const startPeek = async (c: CharacterProfile, selectedOpening: 'approach' | 'invite' = openingMode) => {
+        const requestId = ++peekRequestRef.current;
+        setOpeningMode(selectedOpening);
         setActiveCharacterId(c.id);
         setMode('peek');
         setPeekLoading(true);
+        setPeekChoices([]);
         setPeekStatus('');
         setHasSavedOpening(false);
         trackEvent('进入见面感知页');
 
         try {
-            const msgs = await DB.getRecentMessagesByCharId(c.id, getDateContextFetchLimit(c), true);
-            const preparedMsgs = await materializeVisionDescriptions(msgs, apiConfig.visionApi);
+            const msgs = await loadCharacterContextMessages(c);
+            const preparedMsgs = await materializeVisionDescriptions(msgs, apiConfig.visionApi, {
+                appId: 'date',
+                appName: '见面',
+                charId: c.id,
+                charName: c.name,
+                purpose: '识图',
+            });
             const emojis = await DB.getEmojis();
-            const { messages } = DatePrompts.buildPeekPayload({
-                char: c,
+            const { messages } = (await DatePrompts.buildPeekPayload({
+                char: withDateExperience(c, experience),
                 userProfile,
                 allMsgs: preparedMsgs,
                 emojis,
                 useVisionDescriptions: apiConfig.visionApi?.enabled === true,
-            });
-            const content = await callLLM(messages, apiConfig.temperature ?? 0.85);
-            setPeekStatus(content);
+                openingMode: selectedOpening,
+            }));
+            const { body: content, choices } = await callLLM(messages, resolveDialogueApi(apiConfig, c).temperature ?? 0.85, c, '见面开场');
+            if (requestId === peekRequestRef.current) { setPeekStatus(content); setPeekChoices(choices); }
 
         } catch (e: any) {
-            setPeekStatus(`(无法感知状态: ${e.message})`);
+            if (requestId === peekRequestRef.current) addToast(`开场生成失败：${formatUnknownError(e, '请求异常')}`, 'error');
         } finally {
-            setPeekLoading(false);
+            if (requestId === peekRequestRef.current) setPeekLoading(false);
         }
     };
 
@@ -356,11 +470,8 @@ const DateApp: React.FC = () => {
         const liveBefore = charactersRef.current.find(c => c.id === charForHook.id) || null;
         if (!liveBefore?.memoryPalaceEnabled) return;
         const mpEmb = memoryPalaceConfig?.embedding;
-        const mpLLMConfigured = memoryPalaceConfig?.lightLLM;
-        const mpLLM = (mpLLMConfigured?.baseUrl)
-            ? mpLLMConfigured
-            : { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model };
-        if (!mpEmb?.baseUrl || !mpEmb?.apiKey || !mpLLM.baseUrl) return;
+        const mpLLM = resolveMemoryPalaceLlm(memoryPalaceConfig?.lightLLM, apiConfig);
+        if (!mpEmb?.baseUrl || !mpEmb?.apiKey || !hasRunnableMemoryPalaceLlm(mpLLM)) return;
 
         const recentMsgs = await DB.getRecentMessagesByCharId(charForHook.id, 50);
         try {
@@ -402,14 +513,25 @@ const DateApp: React.FC = () => {
         }
     }, [memoryPalaceConfig, apiConfig, userProfile?.name, updateCharacter, addToast]);
 
+    const loadSessionContext = async (speaker: CharacterProfile, id: string) => {
+        const [shared, scene] = await Promise.all([
+            loadCharacterContextMessages(speaker),
+            DB.getRecentMessagesByCharIdAndSource(speaker.id, 'date', DATE_SESSION_MESSAGE_LIMIT, undefined, id),
+        ]);
+        return [...shared.filter(row => row.metadata?.source !== 'date'), ...scene].sort((a, b) => a.id - b.id);
+    };
+
     // --- Session API Logic ---
     const handleSendMessage = async (text: string, kind?: 'continue'): Promise<string> => {
+        const currentEncounterId = encounterIdRef.current;
         if (!char) throw new Error("No char");
+        const sarModulePlan = getSARModuleRuntimePlan(char, userProfile);
 
         // 重发场景：如果 DB 里最后一条已经是这条 user 消息（上一轮发送后 API 失败 / 网络抖动等），
         // 就跳过重复落库，直接走 API。与 chat app 行为对齐，让用户按发送键即可重新触发 LLM。
-        const recentCheck = await DB.getRecentMessagesByCharIdAndSource(char.id, 'date', 1);
+        const recentCheck = await DB.getRecentMessagesByCharIdAndSource(char.id, 'date', 1, undefined, currentEncounterId);
         const isRetry = recentCheck.length > 0
+            && recentCheck[0].metadata?.dateEncounterId === currentEncounterId
             && recentCheck[0].role === 'user'
             && recentCheck[0].content === text
             && recentCheck[0].metadata?.source === 'date';
@@ -417,14 +539,15 @@ const DateApp: React.FC = () => {
         const isContinueTurn = kind === 'continue'
             || (isRetry && recentCheck[0].metadata?.meetingContinue === true);
 
+        let userMessageId = isRetry ? recentCheck[0]?.id : undefined;
         if (!isRetry) {
             // 1. Save User Msg
-            await DB.saveMessage({
+            userMessageId = await DB.saveMessage({
                 charId: char.id,
                 role: 'user',
                 type: 'text',
                 content: text,
-                metadata: { source: 'date', ...(isContinueTurn ? { meetingContinue: true } : {}) },
+                metadata: { source: 'date', dateEncounterId: currentEncounterId, ...(isContinueTurn ? { meetingContinue: true } : {}) },
             });
             markDateTurnDirty(char);
         }
@@ -432,50 +555,93 @@ const DateApp: React.FC = () => {
         // 2. Prepare Context
         // Re-fetch messages. Since we saved the opening in handleEnterSession,
         // 'allMsgs' will now correctly contain: [History..., Opening, UserMsg]
-        const allMsgs = await DB.getRecentMessagesByCharId(char.id, getDateContextFetchLimit(char), true);
-        const preparedAllMsgs = await materializeVisionDescriptions(allMsgs, apiConfig.visionApi);
+        const allMsgs = await loadSessionContext(char, currentEncounterId);
+        const preparedAllMsgs = await materializeVisionDescriptions(allMsgs, apiConfig.visionApi, {
+            appId: 'date',
+            appName: '见面',
+            charId: char.id,
+            charName: char.name,
+            purpose: '识图',
+        });
 
         // Update local state for display
-        setDateMessages(await loadRecentDateMessages(char.id));
+        if (encounterIdRef.current === currentEncounterId) await loadDateMessages();
 
         const emojis = await DB.getEmojis();
         const modelText = isContinueTurn
             ? buildInPersonContinueInstruction(userProfile?.name, char.name)
             : text;
+        // 读不到台账不挡见面：这几条本来就是可提可不提的。
+        const inPerson = await collectInPersonNotices(char.id, userProfile?.name).catch(() => null);
         const { messages } = await DatePrompts.buildSessionPayload({
-            char,
+            char: withDateExperience(char, experience),
             userProfile,
             allMsgs: preparedAllMsgs,
             emojis,
             userText: modelText,
             variant: 'send',
             useVisionDescriptions: apiConfig.visionApi?.enabled === true,
+            inPersonNotes: inPerson?.text,
         });
-        const content = await callLLM(messages, apiConfig.temperature ?? 0.85);
+        const { body: rawContent, choices } = await callLLM(messages, resolveDialogueApi(apiConfig, char).temperature ?? 0.85, char, '见面对话');
+        const parsed = parseSARModuleReply(rawContent, sarModulePlan);
+        const sarModuleEvents = createSARModuleEventMeta(sarModulePlan);
+        const userSurface = sarModulePlan.user?.phase === 'active' && parsed.userSurface
+            ? createSARModuleSurfaceMeta(sarModulePlan.user, parsed.userSurface)
+            : undefined;
+        if (userMessageId && (sarModuleEvents.length > 0 || userSurface)) {
+            await DB.updateMessageMetadata(userMessageId, previous => ({
+                ...(previous || {}),
+                ...(userSurface ? { sarModuleSurface: userSurface } : {}),
+                ...(sarModuleEvents.length > 0 ? { sarModuleEvents } : {}),
+            }));
+        }
+        const assistantSurface = sarModulePlan.character?.phase === 'active' && parsed.assistantSurface
+            ? createSARModuleSurfaceMeta(sarModulePlan.character, parsed.assistantSurface)
+            : undefined;
 
         // 3. Save AI Response
-        await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content: content, metadata: { source: 'date' } });
+        await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content: parsed.canonical, metadata: { source: 'date', dateEncounterId: currentEncounterId, dateActionChoices: choices, ...(assistantSurface ? { sarModuleSurface: assistantSurface } : {}) } });
+        // 交给过角色就销账（没带出来也算，忘了是正常的）；失败下一轮再带一次。
+        if (inPerson?.ids.length) void ActiveMsgStore.markExpiredNoticesNotified(char.id, inPerson.ids).catch(() => {});
+        if (sarModulePlan.character) {
+            updateCharacter(char.id, previous => ({
+                vrState: { ...(previous.vrState || { enabled: false, intervalMinutes: 120 }), sarModule: advanceSARModuleAfterReply(previous.vrState?.sarModule, sarModulePlan.character) },
+            }));
+        }
+        if (sarModulePlan.user) {
+            updateUserProfile(previous => ({
+                vrState: { ...(previous.vrState || { enabled: false }), sarModule: advanceSARModuleAfterReply(previous.vrState?.sarModule, sarModulePlan.user) },
+            }));
+        }
         markDateTurnDirty(char);
 
         // Refresh local state
-        setDateMessages(await loadRecentDateMessages(char.id));
+        if (encounterIdRef.current === currentEncounterId) await loadDateMessages();
 
         // Memory Palace 后台流程（不阻塞返回，与聊天侧一致）
         runMemoryPalacePostHook(char);
 
-        return content;
+        return parsed.assistantSurface || parsed.canonical;
     };
 
     const handleReroll = async (): Promise<string> => {
+        const currentEncounterId = encounterIdRef.current;
         if (!char || dateMessages.length === 0) throw new Error("No context");
 
         const lastMsg = dateMessages[dateMessages.length - 1];
-        if (lastMsg.role !== 'assistant') throw new Error("Cannot reroll user message");
+        if (lastMsg.role !== 'assistant' || lastMsg.metadata?.dateEncounterId !== currentEncounterId) throw new Error("Cannot reroll user message");
 
         // Keep the old reply until the replacement request succeeds.
-        const allMsgs = await DB.getRecentMessagesByCharId(char.id, getDateContextFetchLimit(char), true);
+        const allMsgs = await loadSessionContext(char, currentEncounterId);
         const validMsgs = allMsgs.filter(m => m.id !== lastMsg.id);
-        const preparedValidMsgs = await materializeVisionDescriptions(validMsgs, apiConfig.visionApi);
+        const preparedValidMsgs = await materializeVisionDescriptions(validMsgs, apiConfig.visionApi, {
+            appId: 'date',
+            appName: '见面',
+            charId: char.id,
+            charName: char.name,
+            purpose: '识图',
+        });
         const emojis = await DB.getEmojis();
 
         // 重掷的是开场白（isOpening 锚点消息）：走感知同款 payload 重新生成开场。
@@ -484,24 +650,26 @@ const DateApp: React.FC = () => {
         // 新消息也不带 isOpening，阅读模式会从上一次见面的开场开始切片，表现为
         // 「新见面只有立绘模式是新剧情，阅读模式全是旧剧情」。
         if (lastMsg.metadata?.isOpening === true) {
-            const { messages } = DatePrompts.buildPeekPayload({
-                char,
+            const { messages } = (await DatePrompts.buildPeekPayload({
+                char: withDateExperience(char, experience),
                 userProfile,
                 allMsgs: preparedValidMsgs,
+                openingMode: lastMsg.metadata?.dateOpeningMode === 'invite' ? 'invite' : 'approach',
                 emojis,
                 useVisionDescriptions: apiConfig.visionApi?.enabled === true,
-            });
-            const content = await callLLM(messages, Math.max(apiConfig.temperature ?? 0.85, 0.9));
+            }));
+            const { body: content, choices } = await callLLM(messages, Math.max(resolveDialogueApi(apiConfig, char).temperature ?? 0.85, 0.9), char, '重随见面开场');
             // 生成成功后才动库：先删旧开场、再带 isOpening 落新开场，请求失败时原剧情不丢
             await DB.deleteMessage(lastMsg.id);
-            await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content, metadata: { source: 'date', isOpening: true } });
+            await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content, metadata: { ...lastMsg.metadata, source: 'date', isOpening: true, dateActionChoices: choices } });
             markDateTurnDirty(char);
             trackEvent('重掷见面回复', { 目标: '开场白' });
             // 阅读模式空会话时顶部渲染的开场 & 退出快照里的 peekStatus 同步成新开场
-            setPeekStatus(content);
-
-            const freshMsgs = await DB.getMessagesByCharId(char.id, true);
-            setDateMessages(freshMsgs.filter(m => m.metadata?.source === 'date').sort((a,b) => a.timestamp - b.timestamp));
+            if (encounterIdRef.current === currentEncounterId) {
+                setPeekStatus(content);
+                setDateMessages(previous => previous.filter(message => message.id !== lastMsg.id));
+                await loadDateMessages();
+            }
             return content;
         }
 
@@ -514,30 +682,46 @@ const DateApp: React.FC = () => {
         // validMsgs（全来源）的尾巴不是这条 date user，直接传进去会把那条聊天消息当成
         // 「待重发的最后一条」砍掉，同时 date user 又被追加一次（丢一条、重一条）。
         const { messages } = await DatePrompts.buildSessionPayload({
-            char,
+            char: withDateExperience(char, experience),
             userProfile,
             allMsgs: trimHistoryThrough(preparedValidMsgs, lastUserMsg.id),
             emojis,
-            userText: lastUserMsg.content,
+            userText: lastUserMsg.metadata?.meetingContinue ? buildInPersonContinueInstruction(userProfile?.name, char.name) : lastUserMsg.content,
             variant: 'reroll',
             useVisionDescriptions: apiConfig.visionApi?.enabled === true,
         });
         // Reroll 略调高温度求多样性，但绝不低于用户配置的基线。
-        const content = await callLLM(messages, Math.max(apiConfig.temperature ?? 0.85, 0.9));
+        const { body: rawContent, choices } = await callLLM(messages, Math.max(resolveDialogueApi(apiConfig, char).temperature ?? 0.85, 0.9), char, '重随见面回复');
+        const sarPlan = getSARModuleRuntimePlan(char, userProfile);
+        const parsed = parseSARModuleReply(rawContent, sarPlan);
+        const sarModuleEvents = createSARModuleEventMeta(sarPlan);
+        const userSurface = sarPlan.user?.phase === 'active' && parsed.userSurface
+            ? createSARModuleSurfaceMeta(sarPlan.user, parsed.userSurface)
+            : undefined;
+        if (sarModuleEvents.length > 0 || userSurface) {
+            await DB.updateMessageMetadata(lastUserMsg.id, previous => ({
+                ...(previous || {}),
+                ...(userSurface ? { sarModuleSurface: userSurface } : {}),
+                ...(sarModuleEvents.length > 0 ? { sarModuleEvents } : {}),
+            }));
+        }
+        const assistantSurface = sarPlan.character?.phase === 'active' && parsed.assistantSurface
+            ? createSARModuleSurfaceMeta(sarPlan.character, parsed.assistantSurface)
+            : undefined;
 
         // 生成成功后才删旧回复：以前先删后调 API，请求一失败上一条剧情就永久消失
         await DB.deleteMessage(lastMsg.id);
-        await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content: content, metadata: { source: 'date' } });
+        await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content: parsed.canonical, metadata: { source: 'date', dateEncounterId: currentEncounterId, dateActionChoices: choices, ...(assistantSurface ? { sarModuleSurface: assistantSurface } : {}) } });
         markDateTurnDirty(char);
         trackEvent('重掷见面回复', { 目标: '回复' });
 
         // Sync
-        setDateMessages(await loadRecentDateMessages(char.id));
+        if (encounterIdRef.current === currentEncounterId) await loadDateMessages();
 
         // Memory Palace 后台流程（Reroll 也算一轮新输出）
         runMemoryPalacePostHook(char);
 
-        return content;
+        return parsed.assistantSurface || parsed.canonical;
     };
 
     // --- Editing & Deletion ---
@@ -546,7 +730,7 @@ const DateApp: React.FC = () => {
     const handleDeleteMessage = async (msg: Message) => {
         await DB.deleteMessage(msg.id);
         setDateMessages(prev => prev.filter(m => m.id !== msg.id));
-        markDateTurnDirty();
+        markDateTurnDirty(char, { syncAway: false });
         trackEvent('删除一条见面消息');
     };
 
@@ -554,7 +738,7 @@ const DateApp: React.FC = () => {
         if (ids.length === 0) return;
         await Promise.all(ids.map(id => DB.deleteMessage(id)));
         setDateMessages(prev => prev.filter(m => !ids.includes(m.id)));
-        markDateTurnDirty();
+        markDateTurnDirty(char, { syncAway: false });
         addToast(`已删除 ${ids.length} 条记录`, 'success');
         trackEvent('批量删除见面消息');
     };
@@ -563,7 +747,7 @@ const DateApp: React.FC = () => {
         if (!editTargetMsg) return;
         await DB.updateMessage(editTargetMsg.id, editContent);
         setDateMessages(prev => prev.map(m => m.id === editTargetMsg.id ? { ...m, content: editContent } : m));
-        markDateTurnDirty();
+        markDateTurnDirty(char, { syncAway: false });
         setIsEditModalOpen(false);
         setEditTargetMsg(null);
         addToast('已修改', 'success');
@@ -588,10 +772,17 @@ const DateApp: React.FC = () => {
     }, []);
 
     const handleHistoryDelete = async (msg: Message) => {
+        setHistoryMenuMsg(null);
+        const ok = await requestConfirm({
+            title: '删除这条见面记录？',
+            message: '删除后无法恢复，对应对话片段也会从见面记录里移除。',
+            confirmText: '确认删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
         await DB.deleteMessage(msg.id);
         setHistoryMessages(prev => prev.filter(m => m.id !== msg.id));
-        markDateTurnDirty();
-        setHistoryMenuMsg(null);
+        markDateTurnDirty(char, { syncAway: false });
         addToast('已删除', 'success');
         trackEvent('删除见面记录里的一条消息');
     };
@@ -608,19 +799,61 @@ const DateApp: React.FC = () => {
         setHistoryMessages(prev => prev.map(m => (
             m.id === historyEditMsg.id ? { ...m, content: historyEditContent } : m
         )));
-        markDateTurnDirty();
+        markDateTurnDirty(char, { syncAway: false });
         setHistoryEditMsg(null);
         addToast('已修改', 'success');
         trackEvent('编辑见面记录里的一条消息');
     };
 
-    const onExitSession = (finalState: DateState) => {
-        // 用户主动保存并退出 = 干净退出，撤销恢复哨兵。
+    const saveNote = (charId: string, id: string, patch: Partial<DateEncounterNote>) =>
+        updateCharacter(charId, previous => ({
+            dateEncounterNotes: { ...previous.dateEncounterNotes, [id]: { ...previous.dateEncounterNotes?.[id], ...patch } },
+        }));
+    const [editor, setEditor] = useState<{ charId: string; id: string; rows: Message[]; draft: string; shareOnline: boolean; signature?: string } | null>(null);
+    const [summaryBusy, setSummaryBusy] = useState(false);
+    const openSummary = async (id: string, historicalRows?: Message[]) => {
+        if (!char) return;
+        try {
+            const rows = historicalRows ?? await DB.getRecentMessagesByCharIdAndSource(char.id, 'date', Number.MAX_SAFE_INTEGER, undefined, id);
+            const note = char.dateEncounterNotes?.[id];
+            setEditor({ charId: char.id, id, rows, draft: note?.summary || '', shareOnline: !!note?.shareOnline, signature: note?.signature });
+        } catch { addToast('读取见面失败，请重试', 'error'); }
+    };
+    const generateSummary = async () => {
+        if (!editor || !char || summaryBusy) return;
+        setSummaryBusy(true);
+        try {
+            const transcript = editor.rows.map(row => (row.role === 'user' ? userProfile.name : char.name) + '：' + stripDateVoiceTranslations(row.content)).join('\n');
+            const { body: draft } = await callLLM([
+                { role: 'system', content: '根据本次见面的记录，用过去时简要总结已经发生的事件、双方明确表达的感受、约定和未完事项。忠于原文，直接输出供日后回忆的摘要。' + dateOutputLanguageGuide(char) },
+                { role: 'user', content: transcript },
+            ], 0.3, char, '见面总结');
+            setEditor({ ...editor, draft, signature: encounterSignature(editor.rows) });
+        } catch { addToast('生成总结失败，已有内容已保留', 'error'); }
+        finally { setSummaryBusy(false); }
+    };
+    const summaryModal = editor && <Modal isOpen title="本次见面总结" onClose={() => { if (!summaryBusy) setEditor(null); }}>
+        <div className="space-y-3 p-3">
+            {editor.signature && editor.signature !== encounterSignature(editor.rows) && <p>见面记录已有更新，可重新生成总结。</p>}
+            <textarea aria-label="见面总结" className="w-full min-h-40 p-2 border rounded" value={editor.draft} disabled={summaryBusy}
+                onChange={e => setEditor({ ...editor, draft: e.target.value, signature: encounterSignature(editor.rows) })}/>
+            <label><input type="checkbox" disabled={summaryBusy || !editor.draft.trim()} checked={!!editor.draft.trim() && editor.shareOnline}
+                onChange={e => setEditor({ ...editor, shareOnline: e.target.checked })}/> 将总结用于线上聊天</label>
+            <div className="flex justify-between"><button disabled={summaryBusy || !editor.rows.length} onClick={generateSummary}>{summaryBusy ? '生成中…' : '生成总结'}</button>
+            <button disabled={summaryBusy} onClick={() => {
+                saveNote(editor.charId, editor.id, { summary: editor.draft.trim(), signature: editor.signature, shareOnline: !!editor.draft.trim() && editor.shareOnline });
+                setEditor(null);
+            }}>保存总结</button></div>
+        </div>
+    </Modal>;
+    const onExitSession = (ended = false) => {
+        setResumed(null);
+        if (char && ended) saveNote(char.id, encounterIdRef.current, { ended: true });
+        explicitExitRef.current = true;
+        // 菜单离开 / 返回同样算走开；云端已备好，本地从此刻开始等。
+        if (char) void startLocalDateLeaveTimer(leaveDeps(char));
         clearDateResumeAttempt();
-        if (char) {
-            updateCharacter(char.id, { savedDateState: finalState });
-            addToast('进度已保存', 'success');
-        }
+        encounterIdRef.current = '';
         // 来自聊天：退出见面回聊天
         if (cameFromChat) { returnToChat(); return; }
         setMode('select');
@@ -637,34 +870,42 @@ const DateApp: React.FC = () => {
     };
 
     const openHistory = async (c: CharacterProfile) => {
+        const request = ++historyRequestRef.current;
         setActiveCharacterId(c.id);
+        setMode('history'); setHistoryMessages([]); setHistoryBusy(true);
+        setHistoryMonth(''); setHistoryDay(''); setExpandedHistory(new Set());
+        try {
         // 见面历史按 source=date 独立读取，不受聊天侧记忆宫殿高水位影响。
-        const msgs = await DB.getRecentMessagesByCharIdAndSource(c.id, 'date', DATE_HISTORY_MESSAGE_LIMIT);
+        const msgs = await DB.getRecentMessagesByCharIdAndSource(c.id, 'date', Number.MAX_SAFE_INTEGER);
+        if (request !== historyRequestRef.current) return;
         setHistoryMessages(msgs);
         setHistoryView('encounter');
         setHistorySortOrder('newest');
-        setHistoryLoadLimit(DATE_HISTORY_MESSAGE_LIMIT);
-        setHistoryReachedEnd(msgs.length < DATE_HISTORY_MESSAGE_LIMIT);
         setMode('history');
         trackEvent('打开见面记录');
+        } catch { if (request === historyRequestRef.current) addToast('见面记录读取失败，请重试', 'error'); }
+        finally { if (request === historyRequestRef.current) setHistoryBusy(false); }
     };
 
-    const handleLoadMoreHistory = async () => {
-        if (!char || historyBusy || historyReachedEnd) return;
-        const nextLimit = historyLoadLimit + DATE_HISTORY_MESSAGE_LIMIT;
-        setHistoryBusy(true);
-        try {
-            const msgs = await DB.getRecentMessagesByCharIdAndSource(char.id, 'date', nextLimit);
-            setHistoryMessages(msgs);
-            setHistoryLoadLimit(nextLimit);
-            setHistoryReachedEnd(msgs.length < nextLimit);
-        } catch (error) {
-            console.error('Load Earlier Date History Error', error);
-            addToast('更早的见面记录加载失败', 'error');
-        } finally {
-            setHistoryBusy(false);
+    useAppShortcut(ShortcutAppID.Date, (intent, isCurrent) => {
+        historyRequestRef.current++;
+        setHistoryBusy(false);
+        setCameFromChat(false);
+        setMeetSurface(intent.entryId === 'story' ? 'story' : 'companion');
+        const target = characters.find(c => c.id === intent.characterId);
+        if (!target) { setMode('select'); return; }
+        setActiveCharacterId(target.id);
+        setPreviousMode('select');
+        if (intent.entryId === 'history') {
+            void openHistory(target);
+        } else if (intent.entryId === 'settings') setMode('settings');
+        else {
+            // Opening a shortcut must not discard savedDateState or generate an opening.
+            clearDateResumeAttempt(); encounterIdRef.current = crypto.randomUUID();
+            setExperience(dateSessionOptions(target.dateStyleConfig));
+            setDateMessages([]); setPeekStatus(''); setHasSavedOpening(false); setMode('entry');
         }
-    };
+    });
 
     const exportHistoryGroups = async (groups: DateHistoryGroup[], scope: string) => {
         if (!char || groups.length === 0 || historyBusy) return;
@@ -771,7 +1012,7 @@ const DateApp: React.FC = () => {
                         <button onClick={() => setMeetSurface('story')} className='rounded-lg py-2 text-xs font-bold text-[#8f7bb5]'>剧情</button>
                     </div>
                     {/* 分组筛选（没建分组时不渲染）。切组后回到第一页 */}
-                    <CharacterGroupFilterBar characters={characters} groups={characterGroups} dark
+                    <CharacterGroupFilterBar characters={characters} groups={characterGroups}
                         value={selectGroupId}
                         onChange={(id) => { setSelectGroupId(id); setSelectPage(0); pagerRef.current?.scrollTo({ left: 0 }); }}
                         className="px-4 mb-3" />
@@ -833,11 +1074,6 @@ const DateApp: React.FC = () => {
                                                 <div className="w-[70px] h-[70px] rounded-full overflow-hidden" style={{ boxShadow: `0 0 18px ${th.avGlow}` }}>
                                                     <TokenImg value={c.avatar} className="w-full h-full object-cover" alt={c.name} />
                                                 </div>
-                                                {c.savedDateState && (
-                                                    <div title="有存档" className="absolute bottom-0 right-1.5 w-[22px] h-[22px] rounded-full flex items-center justify-center" style={{ background: '#fbbf24', boxShadow: '0 1px 5px rgba(180,120,20,0.4)' }}>
-                                                        <Sparkle size={12} weight="fill" className="text-white" />
-                                                    </div>
-                                                )}
                                             </div>
                                             {/* 名字 + 简介 */}
                                             <span className="mt-3 text-[14px] font-semibold tracking-wide truncate max-w-full" style={{ color: '#4b3b6b', fontFamily: `'Noto Serif SC',serif` }}>{c.name}</span>
@@ -861,15 +1097,13 @@ const DateApp: React.FC = () => {
                         ))}
                     </div>
                 )}
-
-                <Modal isOpen={!!pendingSessionChar} title="发现进度" onClose={() => { setPendingSessionChar(null); if (cameFromChat) returnToChat(); }} footer={<div className="flex gap-3 w-full"><button onClick={handleStartNewSession} className="flex-1 py-3 bg-slate-100 rounded-2xl text-slate-600 font-bold">新的见面</button><button onClick={handleResumeSession} className="flex-1 py-3 bg-green-500 text-white rounded-2xl font-bold shadow-lg shadow-green-200">继续上次</button></div>}>
-                    <div className="text-center text-slate-500 text-sm py-4">检测到 {pendingSessionChar?.name} 有未结束的见面。<br/><span className="text-xs text-slate-400 mt-2 block">(存档时间: {pendingSessionChar?.savedDateState?.timestamp ? new Date(pendingSessionChar.savedDateState.timestamp).toLocaleString() : 'Unknown'})</span></div>
-                </Modal>
             </div>
         );
     }
 
     if (mode === 'history') {
+        const months = historyMonths;
+        const visibleGroups = visibleHistoryGroups;
         return (
             <div className="h-full w-full bg-slate-50 flex flex-col font-light" onClick={() => historyMenuMsg && setHistoryMenuMsg(null)}>
                 <div className="border-b border-slate-200 bg-white sticky top-0 z-10" style={{ paddingTop: 'var(--safe-top)' }}>
@@ -907,21 +1141,28 @@ const DateApp: React.FC = () => {
                         </button>
                     </div>
                 </div>
+                <div className="px-4 py-3 flex flex-wrap items-center gap-2 bg-white border-b border-slate-100">
+                    <label className="text-xs text-slate-500">年月 <select aria-label="见面记录年月" className="p-2 rounded-lg bg-slate-100" value={historyMonth} onChange={e => { setHistoryMonth(e.target.value); setHistoryDay(''); }}><option value="">全部年月</option>{months.map(month => <option key={month} value={month}>{month.replace('-', '年')}月</option>)}</select></label>
+                    <label className="text-xs text-slate-500">定位日期 <input aria-label="定位见面日期" type="date" className="p-2 rounded-lg bg-slate-100 max-w-40" value={historyDay} onChange={e => { setHistoryDay(e.target.value); setHistoryMonth(''); setHistoryView('date'); }}/></label>
+                    {(historyMonth || historyDay) && <button className="text-xs text-blue-500" onClick={() => {setHistoryMonth('');setHistoryDay('');}}>显示全部</button>}
+                    <span className="text-xs text-slate-400">{historyBusy ? '正在读取记录…' : `${visibleGroups.length} 组 · 点击日期展开正文`}</span>
+                </div>
                 <div className="flex-1 overflow-y-auto p-4 space-y-6 pb-20">
-                    {historyGroups.length === 0 ? <div className="flex flex-col items-center justify-center h-64 text-slate-400 gap-2"><BookOpen size={48} className="opacity-50" /><span className="text-xs">暂无见面记录</span></div> : historyGroups.map((group) => (
+                    {visibleGroups.length === 0 ? <div className="flex flex-col items-center justify-center h-64 text-slate-400 gap-2"><BookOpen size={48} className="opacity-50" /><span className="text-xs">{historyBusy ? '正在读取见面记录…' : '这个范围暂无见面记录'}</span></div> : visibleGroups.map((group) => (
                         <div key={group.id} className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
                             <div className="bg-slate-50 px-4 py-3 border-b border-slate-100 flex gap-3 justify-between items-center">
-                                <div className="min-w-0">
+                                <button className="min-w-0 flex-1 text-left" aria-expanded={expandedHistory.has(group.id)} onClick={() => setExpandedHistory(old => { const next = new Set(old); next.has(group.id) ? next.delete(group.id) : next.add(group.id); return next; })}>
                                     <div className="text-xs font-bold text-slate-600 tracking-wide truncate">
+                                        {expandedHistory.has(group.id) ? '▾ ' : '▸ '}
                                         {historyView === 'encounter' ? formatDateHistoryTime(group.startAt, true) : formatDateHistoryDate(group.startAt)}
                                     </div>
                                     <div className="text-[10px] text-slate-400 mt-1">
                                         {historyView === 'encounter'
                                             ? (group.hasOpeningAnchor ? '一次完整见面' : '旧记录 · 按日期兼容整理')
-                                            : (group.encounterCount > 0 ? `${group.encounterCount} 次开场` : '旧记录')}
+                                            : (group.encounterCount > 0 ? `${group.encounterCount} 次见面` : '旧记录')}
                                         {' · '}{group.messages.length} 句
                                     </div>
-                                </div>
+                                </button>
                                 <button
                                     onClick={(event) => {
                                         event.stopPropagation();
@@ -931,9 +1172,33 @@ const DateApp: React.FC = () => {
                                     className="shrink-0 text-[11px] font-bold text-blue-500 bg-blue-50 px-3 py-1.5 rounded-full disabled:opacity-40"
                                 >导出{historyView === 'encounter' ? '本次' : '当天'}</button>
                             </div>
-                            <div className="p-4 space-y-4">
+                            {historyView === 'encounter' && expandedHistory.has(group.id) && (() => {
+                                const storedId = group.messages[0]?.metadata?.dateEncounterId;
+                                const id = storedId || 'legacy-' + group.messages[0].id;
+                                const note = char.dateEncounterNotes?.[id];
+                                return <div className="flex flex-wrap items-center gap-4 px-4 py-2 text-sm">
+                                    <button onClick={async () => {
+                                        const request = historyRequestRef.current;
+                                        if (!storedId) {
+                                            try { await DB.identifyLegacyEncounter(char.id, id, group.messages.map(row => row.id)); }
+                                            catch { addToast('恢复旧见面失败，请重试', 'error'); return; }
+                                        }
+                                        await pendingEncounters.get(id)?.catch(() => {});
+                                        if (request !== historyRequestRef.current) return;
+                                        clearDateResumeAttempt();
+                                        encounterIdRef.current = id;
+                                        setExperience(dateSessionOptions(char.dateStyleConfig));
+                                        if (note?.ended) saveNote(char.id, id, { ended: false });
+                                        setPeekStatus(''); setHasSavedOpening(true); setMode('session');
+                                    }}>{note?.ended ? '重新打开见面' : '继续见面'}</button>
+                                    <button onClick={() => void openSummary(id, storedId ? undefined : group.messages)}>见面总结</button>
+                                    <label><input type="checkbox" disabled={!note?.summary} checked={!!note?.shareOnline}
+                                        onChange={e => saveNote(char.id, id, { shareOnline: e.target.checked })}/> 将总结用于线上聊天</label>
+                                </div>;
+                            })()}
+                            {expandedHistory.has(group.id) && <div className="p-4 space-y-4">
                                 {group.messages.map(m => {
-                                    const text = (m.content || '').replace(/\[.*?\]/g, '').trim();
+                                    const text = stripDateVoiceTranslations(m.content || '').replace(/\[.*?\]/g, '').trim();
                                     return (
                                         <div
                                             key={m.id}
@@ -953,21 +1218,13 @@ const DateApp: React.FC = () => {
                                         </div>
                                     );
                                 })}
-                            </div>
+                            </div>}
                         </div>
                     ))}
-                    {!historyReachedEnd && historyMessages.length > 0 && (
-                        <button
-                            onClick={handleLoadMoreHistory}
-                            disabled={historyBusy}
-                            className="w-full py-3 rounded-2xl border border-slate-200 bg-white text-xs font-bold text-slate-500 disabled:opacity-50"
-                        >
-                            {historyBusy ? '正在加载…' : '加载更早的见面记录'}
-                        </button>
-                    )}
                 </div>
 
                 {/* Long-press context menu */}
+                {summaryModal}
                 {historyMenuMsg && (
                     <div
                         className="fixed z-50 bg-white rounded-xl shadow-lg border border-slate-200 overflow-hidden animate-fade-in"
@@ -1005,13 +1262,40 @@ const DateApp: React.FC = () => {
                         className="w-full h-48 p-3 border border-slate-200 rounded-xl text-sm resize-none focus:outline-none focus:ring-2 focus:ring-blue-300"
                     />
                 </Modal>
+                {confirmDialog}
+            </div>
+        );
+    }
+
+    if (mode === 'entry' && char) {
+        return (
+            <div className="h-full w-full relative">
+                <DateEntryScreen key={char.id} char={char} experience={experience || dateSessionOptions(char.dateStyleConfig)}
+                    onExperienceChange={next => setExperience(dateSessionOptions(next))} onReset={() => setExperience(dateSessionOptions(char.dateStyleConfig))}
+                    onSaveDefault={() => updateCharacter(char.id, previous => ({ dateStyleConfig: { ...previous.dateStyleConfig, ...dateSessionOptions(experience || previous.dateStyleConfig) } }))}
+                    onBack={showEntryNotice ? dismissEntryNotice : handleBack} onConfirm={choice => {
+                        if (choice !== 'direct') return startPeek(char, choice);
+                        setPeekStatus(''); setMode('session'); trackEvent('走过去开始见面会话', { 开场: '直接见面' });
+                    }} />
+                <Modal isOpen={showEntryNotice} title="选择这次见面的开场方式" onClose={dismissEntryNotice}
+                    footer={<button onClick={dismissEntryNotice} className="w-full py-3 rounded-2xl bg-slate-800 text-white font-bold">知道了</button>}>
+                    <div className="space-y-4 text-sm leading-6 text-slate-600">
+                        <p><strong className="block text-slate-800">靠近 TA · 你主动走过去</strong>先生成一段开场，看看 TA 此刻在做什么，再由你走过去与 TA 互动。</p>
+                        <p><strong className="block text-slate-800">让 TA 靠近 · TA 主动来见你</strong>由角色结合上下文，以合理的方式来到你面前并开场，接下来由你回应。</p>
+                        <p><strong className="block text-slate-800">直接见面 · 不生成开场白</strong>直接进入对话，你可以输入内容，也可以点“继续”让 TA 先回应。</p>
+                        <p className="text-xs text-slate-400">先点选票券，再点“确认进入”。三种方式都会参考已有上下文，只是开场方式不同，不会清空之前的互动。</p>
+                    </div>
+                </Modal>
             </div>
         );
     }
 
     if (mode === 'peek') {
+        const opening = extractObservation(peekStatus, { lenient: char.dateObserve?.enabled === true, custom: char.dateObserve?.custom });
+        const openingBody = stripDateVoiceTranslations(opening.rest);
         return (
             <div className="h-full w-full bg-black relative flex flex-col font-sans overflow-hidden">
+                <button onClick={handleBack} className="absolute top-12 left-5 z-20 p-3 text-neutral-400" aria-label="返回"><CaretLeft size={22} /></button>
                 <div className="pt-24 flex flex-col items-center z-10 shrink-0">
                      <div className="text-xs font-mono text-neutral-500 mb-2 tracking-[0.2em] font-medium">{virtualTime.day.toUpperCase()} {formatTime()}</div>
                      <h2 className="text-4xl font-light text-white tracking-[0.3em] uppercase">{char.name}</h2>
@@ -1021,11 +1305,11 @@ const DateApp: React.FC = () => {
                 )}
                 {!peekLoading && peekStatus && (
                     <div className="flex-1 min-h-0 flex flex-col px-8 pb-10 z-10 animate-fade-in">
-                        <div className="flex-1 overflow-y-auto no-scrollbar mb-8 mask-image-gradient pt-8"><div className="min-h-full flex flex-col justify-center"><p className="text-neutral-300 text-[15px] leading-8 tracking-wide text-justify font-light select-none whitespace-pre-wrap">{peekStatus}</p></div></div>
+                        <div className="flex-1 overflow-y-auto no-scrollbar mb-8 mask-image-gradient pt-8"><div className="min-h-full flex flex-col justify-center">{char.dateObserve?.enabled && hasObservation(opening.observation) && <div className="mb-6"><ObserveHUD observation={opening.observation} variant="card" charName={char.name} config={char.dateObserve} /></div>}<p className="text-neutral-300 text-[15px] leading-8 tracking-wide text-justify font-light whitespace-pre-wrap">{openingBody}</p></div></div>
                         <div className="shrink-0 flex flex-col items-center gap-6">
                              <div className="w-full flex gap-3">
                                  {/* 修改这里：调用 handleEnterSession 确保开场白被保存 */}
-                                 <button onClick={handleEnterSession} className="flex-1 h-14 bg-white text-black rounded-full font-bold tracking-[0.1em] text-sm shadow-[0_0_20px_rgba(255,255,255,0.1)] active:scale-95 transition-transform hover:bg-neutral-200">走过去 (Approach)</button>
+                                  <button onClick={handleEnterSession} className="flex-1 h-14 bg-white text-black rounded-full font-bold tracking-[0.1em] text-sm shadow-[0_0_20px_rgba(255,255,255,0.1)] active:scale-95 transition-transform hover:bg-neutral-200">{openingMode === 'invite' ? '见到 TA' : '走过去'}</button>
                                  <button onClick={() => { trackEvent('重新感知一次角色状态'); startPeek(char); }} className="w-14 h-14 bg-neutral-800 text-white rounded-full flex items-center justify-center border border-neutral-700 shadow-lg active:scale-90 transition-transform"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg></button>
                              </div>
                              <div className="flex flex-col items-center gap-3 text-[10px] text-neutral-600 font-medium tracking-wider"><button onClick={() => { setPreviousMode('peek'); setMode('settings'); trackEvent('打开见面设置面板', { from: 'peek' }); }} className="hover:text-neutral-400 transition-colors">布置场景 / 设定立绘</button><button onClick={handleBack} className="hover:text-neutral-400 transition-colors">悄悄离开</button></div>
@@ -1046,27 +1330,38 @@ const DateApp: React.FC = () => {
     }
 
     if (mode === 'settings') {
-        return <DateSettings char={char} onBack={() => setMode(previousMode)} />;
+        return <DateSettings char={char} onBack={() => setMode(previousMode)}
+            experience={previousMode === 'peek' ? experience : undefined}
+            onExperienceChange={previousMode === 'peek' ? setExperience : undefined} />;
     }
 
     if (mode === 'session') {
         return (
             <>
+                {summaryModal}
                 <DateSession
+                    experience={experience}
+                    onExperienceChange={setExperience}
                     char={char}
                     userProfile={userProfile}
                     messages={dateMessages}
                     peekStatus={peekStatus}
-                    initialState={char.savedDateState}
-                    onSendMessage={handleSendMessage}
-                    onReroll={handleReroll}
-                    onExit={onExitSession}
+                    initialState={resumed?.encounterId === encounterIdRef.current ? resumed.state ?? undefined : undefined}
+                    snapshotRef={snapshotRef}
+                    pendingTurn={resumed?.encounterId === encounterIdRef.current ? resumed.pendingTurn : undefined}
+                    encounterId={encounterIdRef.current}
+                    onSendMessage={(text, kind) => trackTurn(handleSendMessage(text, kind))}
+                    onReroll={() => trackTurn(handleReroll())}
+                    onSummary={() => void openSummary(encounterIdRef.current)}
+                    onEnd={() => onExitSession(true)}
+                    onExit={() => onExitSession()}
                     onEditMessage={(msg) => { setEditTargetMsg(msg); setEditContent(msg.content); setIsEditModalOpen(true); }}
                     onDeleteMessage={handleDeleteMessage}
                     onDeleteMessages={handleDeleteMessages}
                     onSettings={() => {}} // Removed parent state change, DateSession handles it internally now
                     onLoadMoreHistory={handleLoadMoreDateHistory}
-                    historyLoadLimit={dateLoadLimit}
+                    historyLoading={dateHistoryLoading}
+                    historyError={dateHistoryError}
                     historyReachedEnd={dateHistoryReachedEnd}
                 />
 
@@ -1217,3 +1512,5 @@ const DateApp: React.FC = () => {
 };
 
 export default DateApp;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

@@ -1,16 +1,19 @@
+import { redactRelayTokensInText, sanitizeUrlForLog } from './networkRequestSource';
+import { cleanErrorStack, formatUnknownError } from './errorSelfCheck';
+
 // ===== 捕获类别（分类日志的"单一真理源"）=====
 // 加新类只动这里：
 //   1. 在 DevDebugCaptureCategory 加一个字面量
 //   2. 在 DEV_DEBUG_CAPTURE_CATEGORIES 加一行（面板会自动多出一个开关）
-//   3. 写一个语义化的 appendDevDebugXxxLog 薄封装（见文件末尾 appendDevDebugApiLog / appendDevDebugInstantPushLog）
+//   3. 需要的话写一个语义化的 appendDevDebugXxxLog 薄封装（见文件末尾 appendDevDebugApiLog），或直接用 makeDebugLogger
 // 其余存储 / 脱敏 / 限容 / 导出逻辑全部通用，不用改。
-// 分类按「来源通道」切：api = 普通聊天直发模型；instant-push = 经 worker 的通道事件；
+// 分类按「来源通道」切：api = 普通聊天直发模型；amsg = 主动消息 2.0 的收发链路（推送落库、云端回合 trace）；
 // lifecycle = 页面前后台/网络状态变化（排查「请求等着等着就 NetworkError」时跟 api 类对时间线）。
-export type DevDebugCaptureCategory = 'api' | 'instant-push' | 'lifecycle' | 'memory-palace';
+export type DevDebugCaptureCategory = 'api' | 'amsg' | 'lifecycle' | 'memory-palace';
 
 export interface DevDebugCaptureCategoryMeta {
     key: DevDebugCaptureCategory;
-    /** 面板 checkbox 上显示的短标签（如 'API' / 'Instant Push'）。 */
+    /** 面板 checkbox 上显示的短标签（如 'API' / '主动消息'）。 */
     title: string;
     /** 这一类抓什么的说明；面板不再渲染（看不懂就别用），仅作源码内文档。 */
     detail: string;
@@ -23,9 +26,9 @@ export const DEV_DEBUG_CAPTURE_CATEGORIES: DevDebugCaptureCategoryMeta[] = [
         detail: '普通聊天直发模型的 chat completions 请求与响应。',
     },
     {
-        key: 'instant-push',
-        title: 'IP',
-        detail: 'Instant Push 通道：经 worker 的 LLM 交换 + SSE 投递结果（超时 / 收到 / 失败）。',
+        key: 'amsg',
+        title: '主动消息',
+        detail: '主动消息 2.0 的收发链路：收件箱冲刷、推送落库、即时对话回合的 trace。',
     },
     {
         key: 'lifecycle',
@@ -42,8 +45,12 @@ export const DEV_DEBUG_CAPTURE_CATEGORIES: DevDebugCaptureCategoryMeta[] = [
 const CAPTURE_CATEGORY_KEYS: DevDebugCaptureCategory[] = DEV_DEBUG_CAPTURE_CATEGORIES.map((c) => c.key);
 
 export interface DevDebugFlags {
+    /** Local authored SAR replay / expression editor; never grants real progress. */
+    sarExpressionReview: boolean;
     skipPromptBuild: boolean;
     skipEmotionEval: boolean;
+    /** 临时测试：秘密任务跳过概率抽签，其余前置条件不变。 */
+    forceHomeSecretRoll: boolean;
     /**
      * 把聊天请求里的多条 role:system 合并成开头一条再发送（utils/systemMessageMerge.ts）。
      * 排查逆向中转对「历史后 system」重复拼接导致 prompt_tokens 膨胀的兼容问题；
@@ -95,8 +102,10 @@ export const DEV_DEBUG_LOG_EVENT = 'sullyos-dev-debug-log-change';
 const DEV_DEBUG_AVAILABILITY_EVENT = 'sullyos-dev-debug-availability';
 
 export const DEFAULT_DEV_DEBUG_FLAGS: DevDebugFlags = {
+    sarExpressionReview: false,
     skipPromptBuild: false,
     skipEmotionEval: false,
+    forceHomeSecretRoll: false,
     mergeSystemMessages: false,
     captureEnabled: false,
     captureLogs: [],
@@ -110,7 +119,7 @@ const MAX_LOG_STORAGE_CHARS = 1_000_000;
 // 免得 reason / outcome / status 这种关键短字符串也被截掉。
 // messages 数组本身整个换成 ["…共 N 项（已折叠）"]，一条都不留——首条 system prompt 体积通常很大，
 // 留着没省到多少空间，要看就开「记录完整内容」。
-const SECRET_KEY_PATTERN = /(api[-_]?key|authorization|bearer|token|secret|endpoint|p256dh|auth)$/i;
+const SECRET_KEY_PATTERN = /(?:api[-_]?key|authorization|bearer|token|secret|endpoint|p256dh|auth|password|passwd|cookie|device[-_]?key|(?:^|[-_])spt|amap[-_]?key|geoapify[-_]?key)$/i;
 let memoryLog: DevDebugLogEntry[] | null = null;
 
 function normalizeStorageKeyPart(value: string): string {
@@ -133,8 +142,8 @@ function normalizeCaptureLogs(value: unknown): DevDebugCaptureCategory[] {
     if (!Array.isArray(value)) return [];
     const seen = new Set<DevDebugCaptureCategory>();
     for (const item of value) {
-        // 旧版本只有 'llm' 一类，迁移成 'api'，老用户存档不丢勾选。
-        const migrated = item === 'llm' ? 'api' : item;
+        // 旧存档里的类别名迁到现名，老用户不丢勾选：'llm' → 'api'，'instant-push' → 'amsg'。
+        const migrated = item === 'llm' ? 'api' : item === 'instant-push' ? 'amsg' : item;
         if (CAPTURE_CATEGORY_KEYS.includes(migrated as DevDebugCaptureCategory)) {
             seen.add(migrated as DevDebugCaptureCategory);
         }
@@ -150,7 +159,9 @@ function normalizeFlags(value: unknown): DevDebugFlags {
     const legacyHasCapture = !('captureEnabled' in source) && captureLogs.length > 0;
     return {
         skipPromptBuild: source.skipPromptBuild === true,
+        sarExpressionReview: source.sarExpressionReview === true,
         skipEmotionEval: source.skipEmotionEval === true,
+        forceHomeSecretRoll: source.forceHomeSecretRoll === true,
         mergeSystemMessages: source.mergeSystemMessages === true,
         captureEnabled: source.captureEnabled === true || legacyHasCapture,
         captureLogs,
@@ -273,6 +284,10 @@ export function isEmotionEvalSkipped(): boolean {
     return readDevDebugFlags().skipEmotionEval;
 }
 
+export function isHomeSecretRollForced(): boolean {
+    return readDevDebugFlags().forceHomeSecretRoll;
+}
+
 export function isSystemMessageMergeEnabled(): boolean {
     return readDevDebugFlags().mergeSystemMessages;
 }
@@ -293,8 +308,11 @@ export function redactDevDebugSecrets(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(redactDevDebugSecrets);
     // Multimodal requests may contain a one-frame camera data URL. Debug logs
     // keep its size signal via requestChars, never the actual private pixels.
-    if (typeof value === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) {
-        return `<image data omitted · ${value.length} chars>`;
+    if (typeof value === 'string') {
+        if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) {
+            return `<image data omitted · ${value.length} chars>`;
+        }
+        return redactRelayTokensInText(value);
     }
     if (!value || typeof value !== 'object') return value;
 
@@ -314,7 +332,7 @@ function safeJsonValue(value: unknown): unknown {
     try {
         return redactDevDebugSecrets(JSON.parse(JSON.stringify(value)));
     } catch {
-        return String(value);
+        return redactRelayTokensInText(String(value));
     }
 }
 
@@ -425,7 +443,7 @@ export function appendDevDebugLog(category: DevDebugCaptureCategory, input: { la
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
             category,
-            label: input.label,
+            label: typeof input.label === 'string' ? redactRelayTokensInText(input.label) : input.label,
             collapsed: !exposed,
             data: exposed ? safeData : collapseMessagesInData(safeData),
         };
@@ -440,7 +458,7 @@ export function appendDevDebugLog(category: DevDebugCaptureCategory, input: { la
     }
 }
 
-/** HTTP 类日志的统一形状：api（普通聊天）和 instant-push（通道事件）共用。 */
+/** HTTP 类日志的统一形状。 */
 export interface DevDebugHttpLogInput {
     url: string;
     method?: string;
@@ -469,12 +487,14 @@ function measureRequestChars(body: unknown): number | undefined {
 
 /** 通用 HTTP 日志薄封装；按 category 落到对应类别，请求体 / 错误统一整形。 */
 function appendDevDebugHttpLog(category: DevDebugCaptureCategory, input: DevDebugHttpLogInput): void {
-    // label 前缀加分类——activeMsgRuntime 的 instant-push 交换 url 跟 safeApi 的 api 直发一字不差
-    // （两边都是 baseUrl + /chat/completions），不带前缀的话导出 JSON 里两类条目肉眼分不清。
+    if (!isCaptureEnabled(category)) return;
+    const safeUrl = sanitizeUrlForLog(input.url);
+    // label 前缀加分类——不同类别的请求 url 可能一字不差（都是 baseUrl + /chat/completions），
+    // 不带前缀的话导出 JSON 里两类条目肉眼分不清。
     appendDevDebugLog(category, {
-        label: `[${category}] ${input.method ?? 'POST'} ${input.url}`,
+        label: `[${category}] ${input.method ?? 'POST'} ${safeUrl}`,
         data: {
-            url: input.url,
+            url: safeUrl,
             method: input.method,
             status: input.status,
             durationMs: input.durationMs,
@@ -485,8 +505,12 @@ function appendDevDebugHttpLog(category: DevDebugCaptureCategory, input: DevDebu
             response: input.response,
             error: input.error
                 ? {
-                    name: (input.error as any)?.name,
-                    message: (input.error as any)?.message || String(input.error),
+                    name: typeof (input.error as any)?.name === 'string' ? (input.error as any).name : undefined,
+                    message: formatUnknownError(input.error, '未知错误'),
+                    code: (input.error as any)?.code ?? (input.error as any)?.httpStatus,
+                    stack: typeof (input.error as any)?.stack === 'string'
+                        ? cleanErrorStack((input.error as any).stack)
+                        : undefined,
                 }
                 : undefined,
         },
@@ -496,11 +520,6 @@ function appendDevDebugHttpLog(category: DevDebugCaptureCategory, input: DevDebu
 /** api 类：普通聊天直发模型的 chat completions（消费点 safeApi）。 */
 export function appendDevDebugApiLog(input: DevDebugHttpLogInput): void {
     appendDevDebugHttpLog('api', input);
-}
-
-/** instant-push 类：经 worker 的通道事件（消费点 activeMsgRuntime / instantPushClient）。 */
-export function appendDevDebugInstantPushLog(input: DevDebugHttpLogInput): void {
-    appendDevDebugHttpLog('instant-push', input);
 }
 
 /** 记忆宫殿结构化 Trace；调用方只传脱敏后的统计与状态，不传 query / prompt 原文。 */

@@ -1,3 +1,5 @@
+import { ContextBuilder } from '../utils/context';
+import { loadCharacterContextMessages } from '../utils/chatContextRange';
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useOS } from '../context/OSContext';
@@ -17,7 +19,6 @@ import {
     type LyricStyleCategory,
 } from '../utils/songPrompts';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
-import { ContextBuilder } from '../utils/context';
 import { safeResponseJson, extractJson } from '../utils/safeApi';
 import { DB } from '../utils/db';
 import { putImageBlob, useBlobRefUrl, resolveRefToDataUrl } from '../utils/blobRef';
@@ -53,6 +54,7 @@ import {
 import { useMusic, type Song as MusicSong } from '../context/MusicContext';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { trackEvent } from '../utils/analytics';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 
 // --- Helper Components ---
 
@@ -193,6 +195,12 @@ const SongwritingApp: React.FC = () => {
     const [tempLyricStyle, setTempLyricStyle] = useState<LyricCoWritingStyle>('adaptive');
     const [tempLyricStyleCategory, setTempLyricStyleCategory] = useState<LyricStyleCategory>('chinese');
     const [tempCollaboratorId, setTempCollaboratorId] = useState('');
+    useAppShortcut(ShortcutAppID.Songwriting, intent => {
+        if (intent.entryId === 'create') { setTempCollaboratorId(intent.characterId || ''); setView('create'); return; }
+        const target = songs.find(song => song.id === intent.resourceId);
+        setActiveSong(target || null); setLineDrafts({}); setWorkMode('notebook'); setView(target ? 'write' : 'shelf');
+        if (intent.resourceId && !target) addToast('这份乐谱已不存在，请重新设置槽位', 'error');
+    });
     const [partnerGroupId, setPartnerGroupId] = useState(GROUP_FILTER_ALL); // 创作伙伴页的分组筛选
     const [tempCoverStyle, setTempCoverStyle] = useState(COVER_STYLES[0]?.id || 'dawn-blush');
     const [tempTemplate, setTempTemplate] = useState<string>('free');
@@ -222,6 +230,7 @@ const SongwritingApp: React.FC = () => {
     const [pendingLines, setPendingLines] = useState<SongLine[]>([]);
 
     // Modals
+    const { requestConfirm, confirmDialog: confirmHookDialog } = useConfirmDialog({ portal: true });
     const [confirmDialog, setConfirmDialog] = useState<{ isOpen: boolean; title: string; message: string; variant: 'danger' | 'warning' | 'info'; confirmText?: string; onConfirm: () => void } | null>(null);
     const [showPreviewModal, setShowPreviewModal] = useState(false);
     const [completionReview, setCompletionReview] = useState('');
@@ -435,6 +444,7 @@ const SongwritingApp: React.FC = () => {
     // --- AI Interaction ---
 
     const handleSendToAI = async (userMessage: string, addAsLine: boolean = false, requestedType?: 'inspiration' | 'discussion' | 'feedback') => {
+
         if (!activeSong || !collaborator) return;
         setIsTyping(true);
         setLastTokenUsage(null);
@@ -468,14 +478,14 @@ const SongwritingApp: React.FC = () => {
 
         try {
             // Fetch recent 200 messages for context
-            const recentMessages = await DB.getRecentMessagesByCharId(collaborator.id, 200);
-            const msgContext = recentMessages.slice(-20).map(m => ({
+            const recentMessages = await loadCharacterContextMessages(collaborator);
+            const msgContext = recentMessages.map(m => ({
                 role: m.role === 'user' ? 'user' : 'assistant',
                 content: m.content
             }));
 
             await injectMemoryPalace(collaborator, undefined, `${updatedSong.title || ''} ${userMessage}`.trim() || undefined);
-            const systemPrompt = SongPrompts.buildMentorSystemPrompt(collaborator, userProfile, updatedSong, msgContext);
+            const systemPrompt = (await SongPrompts.buildMentorSystemPrompt(collaborator, userProfile, updatedSong, msgContext));
             let userPrompt = SongPrompts.buildUserMessage(updatedSong, userMessage, currentSection);
             if (requestedType) {
                 const typeHints: Record<string, string> = {
@@ -507,8 +517,15 @@ const SongwritingApp: React.FC = () => {
             const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
-                body: JSON.stringify({ model: apiConfig.model, messages: apiMessages, temperature: 0.8, max_tokens: 2000 })
-            });
+                body: JSON.stringify({ model: apiConfig.model, messages: (await ContextBuilder.buildCharacterRequest({ scene: 'apps.songwriting', char: collaborator, user: userProfile }, apiMessages)), temperature: 0.8, max_tokens: 2000 }),
+                __sullyMeta: {
+                    appId: 'songwriting',
+                    appName: '写歌',
+                    charId: collaborator.id,
+                    charName: collaborator.name,
+                    purpose: '写歌创作讨论',
+                },
+            } as RequestInit);
 
             if (response.ok) {
                 const data = await safeResponseJson(response);
@@ -681,8 +698,15 @@ const SongwritingApp: React.FC = () => {
     };
 
     // --- Delete Feedback Group (comments) ---
-    const handleDeleteFeedback = (groupId: string) => {
+    const handleDeleteFeedback = async (groupId: string) => {
         if (!activeSong) return;
+        const confirmed = await requestConfirm({
+            title: '删除这条讨论消息？',
+            message: '确定删除这条创作讨论吗？删除后无法恢复。',
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         // Remove all comments whose id starts with `cmt-{groupId}-`
         const newComments = activeSong.comments.filter(c => {
             const match = c.id.match(/^cmt-(\d+)-/);
@@ -805,10 +829,21 @@ const SongwritingApp: React.FC = () => {
     }, [activeSong, lineAtSlot, updateSong]);
 
     const handleGenerateNotebookLine = useCallback(async (slot: LyricSlot) => {
+
         if (!activeSong || !collaborator || generatingSlotIndex !== null) return;
         if (!apiConfig.baseUrl || !apiConfig.apiKey) {
             addToast('请先在设置里配置 AI 模型。', 'error');
             return;
+        }
+        const existingLine = (lineDrafts[slot.index] ?? lineAtSlot(activeSong, slot.index)?.content ?? '').trim();
+        if (existingLine) {
+            const confirmed = await requestConfirm({
+                title: `重写第 ${slot.index + 1} 句歌词？`,
+                message: `当前第 ${slot.index + 1} 句已有内容（「${existingLine.length > 24 ? `${existingLine.slice(0, 24)}…` : existingLine}」），重新生成后将被覆盖。`,
+                confirmText: '重写',
+                variant: 'warning',
+            });
+            if (!confirmed) return;
         }
 
         setGeneratingSlotIndex(slot.index);
@@ -845,7 +880,7 @@ const SongwritingApp: React.FC = () => {
                 undefined,
                 `${snapshot.title} 第${slot.index + 1}句 ${snapshot.lines.map(line => line.content).join(' ')}`.trim(),
             );
-            const systemPrompt = SongPrompts.buildMentorSystemPrompt(collaborator, userProfile, snapshot, []);
+            const systemPrompt = (await SongPrompts.buildMentorSystemPrompt(collaborator, userProfile, snapshot, []));
             const existing = lineAtSlot(snapshot, slot.index);
             const request = [
                 `请为歌词本的第 ${slot.index + 1} 句${existing ? '重新写一个版本' : '写一句歌词'}。`,
@@ -864,14 +899,21 @@ const SongwritingApp: React.FC = () => {
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                     body: JSON.stringify({
                         model: apiConfig.model,
-                        messages: [
+                        messages: (await ContextBuilder.buildCharacterRequest({ scene: 'apps.songwriting', char: collaborator, user: userProfile }, [
                             { role: 'system', content: systemPrompt },
                             { role: 'user', content: userPrompt + retryInstruction },
-                        ],
+                        ])),
                         temperature: attempt === 0 ? 0.9 : 0.65,
                         max_tokens: 500,
                     }),
-                });
+                    __sullyMeta: {
+                        appId: 'songwriting',
+                        appName: '写歌',
+                        charId: collaborator.id,
+                        charName: collaborator.name,
+                        purpose: '歌词合作填词',
+                    },
+                } as RequestInit);
                 if (!response.ok) throw new Error(`API Error: ${response.status}`);
                 const data = await safeResponseJson(response);
                 const raw = data.choices?.[0]?.message?.content?.trim() || '';
@@ -887,7 +929,7 @@ const SongwritingApp: React.FC = () => {
         }
     }, [
         activeSong, collaborator, generatingSlotIndex, apiConfig, addToast, lineDrafts,
-        lineAtSlot, currentSection, userProfile, saveNotebookLine,
+        lineAtSlot, currentSection, userProfile, saveNotebookLine, requestConfirm,
     ]);
 
     const updateCustomTemplateSection = (
@@ -909,6 +951,7 @@ const SongwritingApp: React.FC = () => {
 
     // --- Completion ---
     const handleComplete = async () => {
+
         if (!activeSong || !collaborator) return;
         if (activeSong.lines.filter(l => !l.isDraft).length === 0) { addToast('歌曲还没有任何歌词', 'error'); return; }
 
@@ -924,21 +967,28 @@ const SongwritingApp: React.FC = () => {
                 `${activeSong.title} ${activeSong.lines.map(line => line.content).join(' ')}`.trim(),
                 userProfile.name,
             );
-            const systemPrompt = SongPrompts.buildCompletionSystemPrompt(collaborator, userProfile);
+            const systemPrompt = (await SongPrompts.buildCompletionSystemPrompt(collaborator, userProfile));
             const prompt = SongPrompts.buildCompletionPrompt(collaborator, userProfile, activeSong);
             const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: [
+                    messages: (await ContextBuilder.buildCharacterRequest({ scene: 'apps.songwriting', char: collaborator, user: userProfile }, [
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: prompt },
-                    ],
+                    ])),
                     temperature: 0.7,
                     max_tokens: 500,
-                })
-            });
+                }),
+                __sullyMeta: {
+                    appId: 'songwriting',
+                    appName: '写歌',
+                    charId: collaborator.id,
+                    charName: collaborator.name,
+                    purpose: '全曲完稿乐评',
+                },
+            } as RequestInit);
 
             if (response.ok) {
                 const data = await safeResponseJson(response);
@@ -1428,7 +1478,7 @@ const SongwritingApp: React.FC = () => {
                     const img = new Image();
                     img.crossOrigin = 'anonymous';
                     img.onload = () => resolve(img);
-                    img.onerror = reject;
+                    img.onerror = () => reject(new Error('封面头像图片加载失败'));
                     img.src = url;
                 });
             };
@@ -1523,8 +1573,15 @@ const SongwritingApp: React.FC = () => {
     };
 
     /** Remove the song from local album (un-like). Closes modal. */
-    const handleRemoveFromAlbum = () => {
+    const handleRemoveFromAlbum = async () => {
         if (!activeSong) return;
+        const confirmed = await requestConfirm({
+            title: '移出「一起写的歌」？',
+            message: `确定把《${activeSong.title || '未命名'}》从音乐 App 的「一起写的歌」专辑中移除吗？写歌本里的歌词和音频会保留。`,
+            confirmText: '移除',
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         const localId = localSongIdFor(activeSong.id);
         removeLocalSong(localId);
         setShowCoverConfirm(false);
@@ -3169,6 +3226,7 @@ const SongwritingApp: React.FC = () => {
 
                     </div>
                 </Modal>
+                {confirmHookDialog}
             </div>
         );
     }
@@ -3549,7 +3607,7 @@ const SongwritingApp: React.FC = () => {
                                     const details = group.details.filter(detail => detail.id !== lead.id);
                                     const expanded = !!expandedFeedbackIds[group.id];
                                     return (
-                                        <div key={group.id} className={`flex gap-2.5 ${isUserMessage ? 'justify-end' : 'justify-start'}`}>
+                                        <div key={group.id} className={`group flex gap-2.5 ${isUserMessage ? 'justify-end' : 'justify-start'}`}>
                                             {!isUserMessage && collaborator && <TokenImg value={collaborator.avatar} className="w-7 h-7 rounded-full object-cover shrink-0 mt-1" alt="" />}
                                             <div className={`max-w-[82%] ${isUserMessage ? 'items-end' : 'items-start'} flex flex-col`}>
                                                 <div
@@ -3573,7 +3631,7 @@ const SongwritingApp: React.FC = () => {
                                                             {expanded ? '收起' : `展开 ${details.length} 条细节`}
                                                         </button>
                                                     )}
-                                                    <button onClick={() => handleDeleteFeedback(group.id)} className="text-[9px] opacity-0 group-hover:opacity-100" style={{ color: paper.muted }}>删除</button>
+                                                    <button onClick={() => void handleDeleteFeedback(group.id)} className="text-[9px] opacity-60 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity" style={{ color: paper.muted }}>删除</button>
                                                 </div>
                                             </div>
                                         </div>
@@ -3639,6 +3697,7 @@ const SongwritingApp: React.FC = () => {
                         )}
                     </div>
                 </Modal>
+                {confirmHookDialog}
             </div>
         );
     }
@@ -3647,3 +3706,5 @@ const SongwritingApp: React.FC = () => {
 };
 
 export default SongwritingApp;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

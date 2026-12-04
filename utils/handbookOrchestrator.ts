@@ -25,11 +25,13 @@ import {
     LayoutTemplate, SlotDef, SlotRole, SlotPayload,
 } from '../types';
 import { DB } from './db';
+import { loadCharacterContextMessages } from './chatContextRange';
 import { safeResponseJson, extractJson } from './safeApi';
-import { ContextBuilder } from './context';
+import { ContextBuilder, type CharacterContextInput } from './context';
 import { LAYOUT_TEMPLATES, pickTemplate } from './handbookLayouts';
 import { getLocalDayRange } from './localDate';
 import { normalizeMessageContent } from './messageFormat';
+import { injectMemoryPalace } from './memoryPalace/pipeline';
 
 interface ApiConfig {
     baseUrl: string;
@@ -121,7 +123,7 @@ const TODAY_ONLY_RULE = `
 
 // ─── LLM call ────────────────────────────────────────────
 async function callLLM(
-    apiConfig: ApiConfig, prompt: string, temperature: number, maxTokens: number = 4000,
+    apiConfig: ApiConfig, prompt: string, temperature: number, maxTokens: number = 4000, characterContext?: Omit<CharacterContextInput, 'scene'>,
 ): Promise<string | null> {
     try {
         const t0 = Date.now();
@@ -130,11 +132,17 @@ async function callLLM(
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
             body: JSON.stringify({
                 model: apiConfig.model,
-                messages: [{ role: 'user', content: prompt }],
+                messages: characterContext ? (await ContextBuilder.buildCharacterRequest({ ...characterContext, scene: 'apps.handbook' }, [{ role: 'user', content: prompt }])) : [{ role: 'user', content: prompt }],
                 temperature,
                 max_tokens: maxTokens,
             }),
-        });
+            __sullyMeta: {
+                appId: 'handbook',
+                appName: '手账',
+                ...(characterContext?.char ? { charId: characterContext.char.id, charName: characterContext.char.name } : {}),
+                purpose: '手账排版编排',
+            },
+        } as RequestInit);
         if (!response.ok) {
             console.error(`[Handbook v2] HTTP ${response.status} ${response.statusText}`);
             return null;
@@ -383,12 +391,12 @@ async function fillCharTurn(
 
     const userName = userProfile.name || 'user';
     const dow = dayOfWeekZh(date);
-    const coreContext = ContextBuilder.buildCoreContext(char, userProfile, true);
+
 
     // 抽 ta 平时怎么说话的样本
     let speechSamples: string[] = [];
     try {
-        const all = await DB.getMessagesByCharId(char.id, true);
+        const all = await loadCharacterContextMessages(char);
         const charMsgs = all.filter((m: any) =>
             m.role === 'assistant'
             && typeof m.content === 'string'
@@ -438,7 +446,7 @@ async function fillCharTurn(
     const prompt = `今天是 ${date} (星期${dow})。这是一本 *大家共写* 的手账, 你 (角色「${char.name}」) 在这一页留下你今天的笔迹。
 
 【你的人格档案】
-${coreContext}
+
 ${speechBlock}${todayChatBlock}
 
 ${filledBlock}
@@ -476,6 +484,11 @@ ${exampleSchemas}
 
 直接输出 JSON 数组。`;
 
+    // 召回结果只挂在本次请求的副本上：角色对象上不存召回，也不能读别处留下的旧值。
+    // 主调和重试共用这一份召回。
+    const recallChar = { ...char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+    await injectMemoryPalace(recallChar, undefined, undefined, userProfile.name);
+
     // 一次主调 + 最多一次重试
     let attempt = 0;
     while (attempt < 2) {
@@ -484,7 +497,7 @@ ${exampleSchemas}
             ? prompt + `\n\n【⚠️ 重试】上一次响应没产出有效内容 (slotId 错 / 数组空 / sticky 没 refersTo)。再试一次, 必须返回 ${targetMin}~${targetMax} 个有效对象的数组。`
             : prompt;
         if (isRetry) console.warn(`[Handbook v2] ⟳ char "${char.name}" — 重试 (第 ${attempt + 1} 次)`);
-        const raw = await callLLM(apiConfig, finalPrompt, 0.85, 6000);
+        const raw = await callLLM(apiConfig, finalPrompt, 0.85, 6000, { char: recallChar, user: userProfile });
         attempt++;
         if (!raw) {
             console.error(`[Handbook v2] ✗ char "${char.name}" — LLM 返回空`);

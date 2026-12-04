@@ -1,7 +1,9 @@
 # LLM 凭据引用（credRefs）实施契约（给施工 agent）
 
-上游（ReiStandard / `@rei-standard/amsg-server` 等）的改动契约。SullyOS 侧接入是后续另一轮，
-文末留档，本轮不做。
+目标与红线见 [主动消息 2.0 总纲](../docs/amsg2-overview.md)。
+
+上游（ReiStandard / `@rei-standard/amsg-server` 等）的改动契约。SullyOS 侧接入已经落地，
+实况见文末「SullyOS 侧落地」。
 
 **基线**：ReiStandard 仓库 `feat/amsg-llm-credentials` 分支（自 origin/main `784a295` 切出，
 server 2.6.0-next.16）。文中行号是探查时（next.15 工作区）的参考值，以当前代码为准。
@@ -174,12 +176,15 @@ purpose」的组合，会产出既无引用可解析、又无内联凭据的空�
 
 ## SullyOS 侧落地（2026-08-10 完成）
 
-- 凭据行**每角色三份**（比上文约定多一份，原因见下）：`char:<id>/chat`（排程任务，
-  开了角色单独 API 就是那一份，否则是全局 API 的拷贝）、`char:<id>/instant`（即时
-  对话，值是当轮请求的终值——含开思考时拼出的 `-thinking` 模型名，每轮指纹门控覆盖，
-  值没变零请求）、`char:<id>/emotion`（情绪评估，`emotionConfig.api` 缺省时回落全局
-  API）。拆开 chat / instant 是因为即时对话固定走全局 API、排程可走角色单独 API，
-  共用一行会让开单独 API 的角色被静默换模型。
+- 凭据行分用途：`char:<id>/chat`（定时类任务：定时主动消息、离开后消息、见面离开提醒；取角色默认对话 API，没设时用聊天主 API；真的发思考参数时模型名带 `-thinking` 后缀，即 `utils/dialogueLlmParams.ts` 的 `withThinkingModelSuffix`，原生 Anthropic 端点保留真实模型 ID；走内联凭据的老任务，`primaryModel` 按同一规则带后缀）、
+  `char:<id>/instant`（即时对话，当轮请求终值，含思考模式的 `-thinking` 模型名）、
+  `char:<id>/emotion`（情绪评估，`emotionConfig.api` 缺省时回落主 API）、
+  `char:<id>/memory`（门牌整理这类记忆宫殿后台活儿，用记忆宫殿副 API
+  `memoryPalaceConfig.lightLLM`；没配副 API 就不建这一行、这类活儿不上云，不回落主 API）。
+  chat / instant 仍分行，避免配置同步覆盖正在生成的即时回复。
+  **2026-10-02：主动消息单独 API 已下线**，旧角色 / 旧备份的副 API 字段不再生效。
+  页面内定时主动消息（1.0）同时移除独立 API 开关，使用实时的聊天主 API。
+  两处设置面板都说明调用使用主 API；情绪和记忆整理的独立 API 不变。
 - 构建与命名住 `utils/amsgLlmCredentials.ts`；上云的指纹门控、退避、底账在
   `utils/amsgStateSync.ts`（与 tool_config 同款）；排程 / 即时对话带 `credRefs` 与
   `CREDENTIAL_NOT_FOUND` 当场补传自愈在 `utils/activeMsgClient.ts`。
@@ -188,10 +193,36 @@ purpose」的组合，会产出既无引用可解析、又无内联凭据的空�
 - 情绪评估新任务的 `metadata.amsgEmotionEval` 只剩 `{ prompt }`，凭据走
   `credRefs.emotion`；存量任务 metadata 里的 `api` 继续认，两道 strip 防线保留到
   存量消亡。
-- `emotion` 行是懒创建的：第一次跑「带情绪评估的即时对话」时才随指纹门控 PUT 上表，
-  在那之前表里只有 `chat` / `instant` 两行——排查时见不到 `emotion` 行属正常，
+- `emotion` 行是懒创建的：角色开着情绪评估时，第一次跑即时对话、排定时类任务或补刷任务凭据时
+  才 PUT 上表，在那之前表里只有 `chat` / `instant` 两行——排查时见不到 `emotion` 行属正常，
   不代表没实现。
-- 「清空云端数据」第四样 `deleteLlmCredentials({ all: true })`，与前三样互不短路。
-- 补刷函数（`refreshCharPendingAiTaskCredentials` / `refreshApiCredentialsForPendingTasks`）
-  混合期保留照跑，存量内联任务消亡后自然 no-op，届时可退役，「API 凭据没刷新成功」
-  toast 一并消失。
+- 「重置全部数据」的云端善后（`wipeAmsgCloudDataForReset`）里，第四样是
+  `deleteLlmCredentials({ all: true })`，与前三样互不短路。设置页没有组合的「清空云端数据」按钮，
+  按项清理和删角色走云端数据管理（见 [`amsg2-cloud-data-management-contract.md`](./amsg2-cloud-data-management-contract.md)）。
+- 启动和主 API 切换都走凭据同步队列，失败退避重试、保留跨会话欠账。
+- 用户亲手保存 API（设置页保存或切换预设、2.0 设置里保存任务、改角色独立 API、在云端恢复角色）时，
+  `syncAmsgLlmCredentials` 默认绕过本地指纹底账，直接用本机配置覆盖云端；只有启动补传传
+  `onlyIfChanged: true`，按底账跳过没变的行，免得每次打开都多发一次请求。底账只记本机传过什么，
+  云端那份可能已被别的入口改过（Safari 与主屏 App 存储分开、换过 Worker）。由
+  `utils/amsgStateSync.test.ts` 钉住。
+  即使没有本地凭据指纹底账，也为启用角色同步 chat 行，覆盖旧副 API。
+- 定时类任务的采样温度、输出上限和思考参数与本地私聊同一套（`resolveScheduledLlmParams`），
+  排程时冻在任务行上（`temperature`、`maxTokens`、`llmExtraBody`），不随凭据行走：开了思考时
+  不带温度，没开思考时不带思考参数，补刷时用 null 清掉旧值。2.0 设置里没有单独的最大输出长度。
+- 思考门和本地私聊、即时对话用同一套判定。这个角色到点会带上云端 MCP 工具时按工具模式算，思考让步，
+  模型名也不加后缀；排程工具只在「原生 tools」开着时随请求带上，正文模式按本地口径算。到点的工具环境
+  读的是浏览器里的 MCP 设置，由 `activeMsgClient` 注册给 `registerScheduledToolEnv`；没注册时按
+  「没有 MCP、原生 tools」处理。
+- 这些值和凭据一起刷新：用户亲手保存 API，角色的默认对话 API、思考开关、情绪开关或情绪 API 变了，
+  以及启动补传凭据时，补刷函数把还会响的定时类任务行一并改掉，下一次到点就用新值。
+- 情绪评估：角色开着情绪评估时，排程和补刷都给定时类任务挂上 `credRefs.emotion`（任务排下之后
+  才打开评估的，补刷时补上），worker 到点按 `fire_pack.emotionEval` 评估。打包只在这台 Worker
+  支持凭据存表时才带 `emotionEval`；到点取不到副 API 凭据时安静跳过，客户端不弹失败。
+- 补刷函数同时读取本地任务和远端清单，覆盖页面关闭期间的自排任务。
+  内联任务更新主 API 三字段；引用任务先登记主 API 行，再更新 chat 引用，保留其它 purpose。
+  继承 `instant-chat` 标签的自排任务通过详情的 `amsgSelfScheduled` 确认；真正的即时回复、
+  fixed 和后台作业不参与迁移。迁移需用户打开新版应用并成功连接其 Worker 后才会生效。
+
+### Anthropic 原生端点（2026-10-29）
+
+凭据仍为加密三字段。`apiUrl` 为完整 `/v1/messages`（自定义服务保留自己的路径前缀）时，由 SullyOS Worker 的无状态出口转换为原生请求；不增加协议字段或明文 Key。前端先确认该地址的 `/config-check` 返回 `anthropicMessages: true`，否则不上传原生凭据、不创建或改写原生云端任务。沿用冷启动自动更新，成功后自动复查能力；首次原生调用还会限时复查旧的不支持结果，不要求用户手动重连。详细映射与缓存边界见 [Anthropic Messages](../docs/anthropic-messages.md)。

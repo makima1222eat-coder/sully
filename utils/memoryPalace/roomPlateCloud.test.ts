@@ -8,9 +8,11 @@
 // 也是「同一件活儿的一部分」，同样要从叶子里取、同样要送到云端那条路上。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { scheduleBackgroundJob, probeBackgroundJobSupportDetailed, plateStore, charStore } = vi.hoisted(() => ({
+const { scheduleBackgroundJob, probeBackgroundJobSupportDetailed, getCronTriggerState, plateStore, charStore } = vi.hoisted(() => ({
   scheduleBackgroundJob: vi.fn(async () => ({ uuid: 'remote-uuid' })),
   probeBackgroundJobSupportDetailed: vi.fn(async () => 'supported' as string),
+  /** 「后台任务」开关（Worker 的 cron）：默认开着；null 是问不到。 */
+  getCronTriggerState: vi.fn(async (): Promise<{ supported: boolean; enabled?: boolean } | null> => ({ supported: true, enabled: true })),
   /** 假门牌库：落地那半截要读要写，node 上没有 IndexedDB。 */
   plateStore: { plates: new Map<string, any>(), saveError: null as Error | null },
   /** 假角色库：落地前要确认这个角色还在。 */
@@ -19,7 +21,7 @@ const { scheduleBackgroundJob, probeBackgroundJobSupportDetailed, plateStore, ch
 /** 「这条任务可能已经在远端建起来了」的标记，跟真身同款（见 activeMsgClient）。 */
 const MAYBE_CREATED = '__amsgBackgroundJobMaybeCreated';
 vi.mock('../activeMsgClient', () => ({
-  ActiveMsgClient: { scheduleBackgroundJob, probeBackgroundJobSupportDetailed },
+  ActiveMsgClient: { scheduleBackgroundJob, probeBackgroundJobSupportDetailed, getCronTriggerState },
   mayHaveCreatedBackgroundJob: (error: unknown) =>
     (error as Record<string, unknown> | null)?.['__amsgBackgroundJobMaybeCreated'] === true,
 }));
@@ -101,6 +103,7 @@ const submit = (over: Record<string, unknown> = {}) => submitPlateConsolidation(
 beforeEach(() => {
   scheduleBackgroundJob.mockClear().mockResolvedValue({ uuid: 'remote-uuid' });
   probeBackgroundJobSupportDetailed.mockClear().mockResolvedValue('supported');
+  getCronTriggerState.mockClear().mockResolvedValue({ supported: true, enabled: true });
   vi.mocked(settleCloudApiCall).mockClear();
   vi.mocked(recordCloudApiCall).mockClear();
   vi.mocked(RoomPlateDB.save).mockClear();
@@ -270,6 +273,30 @@ describe('同一角色同时只许一份整理在飞', () => {
     probeBackgroundJobSupportDetailed.mockResolvedValue('unknown');
 
     expect(await gate()).toBe('local');
+  });
+
+  // 回归守卫：后台任务只靠 cron 捞，用户在功能总览关掉「后台任务」之后，交上去的整理一直
+  // 躺着不跑，在飞记号又让接下来半小时都 skip——整个暂停期间门牌一次都不整理。
+  it('后台任务（cron）暂停着 → 不交云端，在本地整理', async () => {
+    getCronTriggerState.mockResolvedValue({ supported: true, enabled: false });
+
+    expect(await gate(), '交上去也不会跑').toBe('local');
+  });
+
+  it('后台任务（cron）暂停着 → 就算有一份在飞也退回本地', async () => {
+    await submit();
+    getCronTriggerState.mockResolvedValue({ supported: true, enabled: false });
+
+    expect(await gate(), '在飞那份要等恢复才跑，skip 的话门牌整个暂停期间都不更新').toBe('local');
+  });
+
+  it('问不到 cron 状态不算暂停：在飞的照旧 skip，没在飞的照旧交云端', async () => {
+    getCronTriggerState.mockResolvedValue(null);
+    expect(await gate()).toBe('submit');
+
+    getCronTriggerState.mockResolvedValue({ supported: false });
+    await submit();
+    expect(await gate(), '一次没问到就退本地，会跟在飞那份撞车').toBe('skip');
   });
 });
 
@@ -499,5 +526,74 @@ describe('问「还在飞吗」不该动任何状态', () => {
     expect(await plateCloudGate({ charId: 'c1', lightLLM: LIGHT_LLM })).toBe('submit');
     expect(readPlateJobInFlightRaw('c1')).toBeNull();
     expect(settleCloudApiCall).toHaveBeenCalledWith(expect.objectContaining({ ok: false }));
+  });
+});
+
+// 用真实提交和超时清理走到记号丢失，不直接删除 localStorage 来制造缺口。
+describe('迟到结果仍能找到自己的快照时间', () => {
+  const startedAt = 1_800_000_000_000;
+
+  const prepareLateResult = async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+    const original = plate('user_room', ['旧居住信息']);
+    // 之前的自动整理改写过这条，但本次提交以后没有改过。
+    original.entries[0].updatedAt = startedAt - 10_000;
+    plateStore.plates.set('user_room', original);
+    await submit({ plates: [original], snapshotAt: startedAt });
+    const [params] = scheduleBackgroundJob.mock.calls.at(-1) as unknown as [any];
+    const { parsePlateJobInput, buildPlateConsolidateResult } = await import('../amsgPlateJob');
+    const job = parsePlateJobInput(JSON.stringify(params.jobInput))!;
+    // 与 Worker 一样，先解析上传的输入，再构造返回结果。
+    return buildPlateConsolidateResult({
+      ...job,
+      jobId: params.jobId,
+      items: [{ room: 'user_room', text: '搬家后的新居住信息', basedOn: 'U0' }],
+    });
+  };
+
+  it('只晚到、未触发下一轮整理时，过了 30 分钟仍可用原记号更新', async () => {
+    const result = await prepareLateResult();
+    delete result.snapshotAt; // 旧 Worker 没回传时间，仍应兼容本地记号。
+    vi.mocked(Date.now).mockReturnValue(startedAt + 31 * 60_000);
+    await applyPlateConsolidateResult(result);
+    expect(plateStore.plates.get('user_room').entries[0].text).toBe('搬家后的新居住信息');
+  });
+
+  it.each([false, true])('下一轮清理过期记号后，旧结果照常更新（已提交新任务：%s）', async (submitNext) => {
+    const result = await prepareLateResult();
+    vi.mocked(Date.now).mockReturnValue(startedAt + 31 * 60_000);
+    expect(await plateCloudGate({ charId: 'c1', lightLLM: LIGHT_LLM })).toBe('submit');
+    expect(readPlateJobInFlightRaw('c1')).toBeNull();
+    if (submitNext) await submit({ snapshotAt: Date.now() });
+    const nextJobId = readPlateJobInFlightRaw('c1')?.jobId;
+
+    await applyPlateConsolidateResult(result);
+
+    expect(plateStore.plates.get('user_room').entries[0].text).toBe('搬家后的新居住信息');
+    expect(readPlateJobInFlightRaw('c1')?.jobId).toBe(nextJobId);
+  });
+
+  it('记号过期以后，提交后真实发生的编辑仍然保留', async () => {
+    const result = await prepareLateResult();
+    const current = plateStore.plates.get('user_room');
+    current.entries[0].text = '提交后用户纠正的居住信息';
+    current.entries[0].updatedAt = startedAt + 60_000;
+    vi.mocked(Date.now).mockReturnValue(startedAt + 31 * 60_000);
+    await plateCloudGate({ charId: 'c1', lightLLM: LIGHT_LLM });
+
+    await applyPlateConsolidateResult(result);
+
+    expect(plateStore.plates.get('user_room').entries[0].text).toBe('提交后用户纠正的居住信息');
+  });
+
+  it('旧结果和本地记号都没有快照时间时，不猜测时间或放开编辑保护', async () => {
+    const result = await prepareLateResult();
+    delete result.snapshotAt;
+    vi.mocked(Date.now).mockReturnValue(startedAt + 31 * 60_000);
+    await plateCloudGate({ charId: 'c1', lightLLM: LIGHT_LLM });
+
+    await applyPlateConsolidateResult(result);
+
+    expect(plateStore.plates.get('user_room').entries[0].text).toBe('旧居住信息');
   });
 });

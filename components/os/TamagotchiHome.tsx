@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import { useOS } from '../../context/OSContext';
-import { INSTALLED_APPS } from '../../constants';
+import { INSTALLED_APPS, Icons } from '../../constants';
 import { createPortal } from 'react-dom';
 import { AppID, CharacterProfile, RoomItem, DailySchedule, ScheduleSlot } from '../../types';
 import { DB } from '../../utils/db';
+import { isChatPreviewMessage } from '../../utils/chatMessageVisibility';
 import { getLastInnerState } from '../../utils/emotionApply';
 import { getFlowNarrativeKey } from '../../utils/scheduleInjection';
 import { generateSlotTheater } from '../../utils/theaterGenerator';
@@ -21,6 +22,7 @@ import { getDailyScheduleForChar } from '../../utils/dailySchedule';
 import { useLocalDateKey } from '../../hooks/useLocalDateKey';
 import { resolveCharTimeZone } from '../../utils/timezone';
 import { getCurrentScheduleSlotIndex, getScheduleWallClock } from '../../utils/scheduleTime';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 
 // ===== 电子宠物主题（tamagotchi skin）=====
 // 桌面不再是「放图标的手机」，而是一台华丽丽的二次元养成机：屏幕主体是角色
@@ -642,11 +644,11 @@ const DayScroll = React.memo<{ slots: { time: string; text: string; passed: bool
     </>
 ));
 
-// ─── 右侧世界之门：家园 / 像素家园 / 梦境——细线胶囊，跟随界面风格 + ◆连饰 ───
-const WorldPortals = React.memo<{ onHome: () => void; onPixel: () => void; onDream: () => void }>(({ onHome, onPixel, onDream }) => {
+// ─── 右侧世界之门：家园 / 彼方 / 梦境——细线胶囊，跟随界面风格 + ◆连饰 ───
+const WorldPortals = React.memo<{ onHome: () => void; onKanata: () => void; onDream: () => void }>(({ onHome, onKanata, onDream }) => {
     const portals = [
         { key: 'home', label: '家园', en: 'HOME', icon: ICON.door, onClick: onHome },
-        { key: 'pixel', label: '像素', en: 'PIXEL', icon: ICON.tv, onClick: onPixel },
+        { key: 'kanata', label: '彼方', en: 'KANATA', icon: <Icons.VRWorld className="w-full h-full" />, onClick: onKanata },
         { key: 'dream', label: '梦境', en: 'DREAM', icon: ICON.moon, onClick: onDream },
     ];
     return (
@@ -778,6 +780,7 @@ const DockBtn: React.FC<{ glyph: React.ReactNode; cn: string; en: string; badge?
 // ─── 主组件 ───────────────────────────────────────────────────
 const TamagotchiHome: React.FC = () => {
     const { openApp, characters, activeCharacterId, setActiveCharacterId, virtualTime, unreadMessages, isDataLoaded, lastMsgTimestamp, addToast, userProfile, apiConfig } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     const char: CharacterProfile | null = useMemo(
         () => characters.find(c => c.id === activeCharacterId) || characters[0] || null,
         [characters, activeCharacterId]
@@ -816,11 +819,18 @@ const TamagotchiHome: React.FC = () => {
             addToast(err?.message || '图片处理失败', 'error');
         }
     }, [addToast, char?.id]);
-    const clearBoardImg = useCallback(() => {
+    const clearBoardImg = useCallback(async () => {
+        const ok = await requestConfirm({
+            title: '恢复默认看板？',
+            message: '将清除当前自定义的直播看板图片，恢复为默认样式。',
+            confirmText: '确认恢复',
+            variant: 'warning',
+        });
+        if (!ok) return;
         setBoardImg('');
         if (char) try { localStorage.removeItem(`tama_board_img_${char.id}`); } catch { /* ignore */ }
         // 旧 blob 不主动删（见 blobRef 注释的防碎图策略），交给后续 GC
-    }, [char?.id]);
+    }, [char?.id, requestConfirm]);
     // 看板排版层文字色（有自定义图时生效，默认白）：原生取色器，选完即存
     const boardColorRef = useRef<HTMLInputElement>(null);
     const [boardFg, setBoardFg] = useState(''); // 空=自动（暗板白字/浅板深字）
@@ -893,8 +903,10 @@ const TamagotchiHome: React.FC = () => {
     // + 消息卡的最近 3 条文本气泡预览（同一次查询顺手带出，不多读一次库）
     useEffect(() => {
         if (!isDataLoaded || !char) { setStat({ msgCount: 0, pokeLines: [], recent: [] }); return; }
+        let cancelled = false;
         DB.getMessagesByCharId(char.id).then(msgs => {
-            const visible = msgs.filter(m => m.role !== 'system');
+            if (cancelled) return;
+            const visible = msgs.filter(isChatPreviewMessage);
             const lines = visible
                 .filter(m => m.role === 'assistant')
                 .map(m => m.content.replace(/\[.*?\]/g, '').trim())
@@ -910,8 +922,9 @@ const TamagotchiHome: React.FC = () => {
                     mine: m.role === 'user',
                     text: m.content.length > 56 ? m.content.slice(0, 56) + '…' : m.content,
                 }));
-            setStat({ msgCount: visible.length, pokeLines: lines, recent });
+            setStat({ msgCount: msgs.filter(m => m.role !== 'system').length, pokeLines: lines, recent });
         }).catch(() => {});
+        return () => { cancelled = true; };
     }, [char?.id, lastMsgTimestamp, isDataLoaded]);
 
     // 今日日程：换角色 / 有新消息（聊天会触发生成）时刷一次
@@ -1012,7 +1025,7 @@ const TamagotchiHome: React.FC = () => {
     const openChat = useCallback(() => openApp(AppID.Chat), [openApp]);
     // 世界化入口：带意图打开小屋 App（RoomApp 挂载时消费，落到对应分区 / 开梦境）
     const openHomeland = useCallback(() => { roomLaunch.request({ tab: 'worldHome' }); openApp(AppID.Room); }, [openApp]);
-    const openPixelHome = useCallback(() => { roomLaunch.request({ tab: 'pixelHome', charId: char?.id }); openApp(AppID.Room); }, [char, openApp]);
+    const openKanata = useCallback(() => openApp(AppID.VRWorld), [openApp]);
     const openDream = useCallback(() => { if (char) { roomLaunch.request({ charId: char.id, openDream: true }); openApp(AppID.Room); } }, [char, openApp]);
     const switchChar = useCallback(() => {
         if (characters.length < 2 || !char) return;
@@ -1159,7 +1172,7 @@ const TamagotchiHome: React.FC = () => {
                                         style={{ background: PAL.card, border: `1.5px solid ${PAL.frameSoft}` }}>
                                         <span className="w-3.5 h-3.5 rounded-full" style={{ background: boardFg || (style.dark ? '#ffffff' : 'var(--tg-grape)'), boxShadow: '0 0 0 1.5px var(--tg-frame-a30)' }} />
                                     </button>
-                                    <button onClick={clearBoardImg} aria-label="恢复默认看板"
+                                    <button onClick={() => void clearBoardImg()} aria-label="恢复默认看板"
                                         className="w-[2.4rem] py-2 rounded-xl flex items-center justify-center active:scale-95 transition-transform"
                                         style={{ background: PAL.card, border: `1.5px solid ${PAL.frameSoft}`, color: PAL.fade }}>
                                         <svg viewBox="0 0 24 24" className="w-3 h-3" fill="none" stroke="currentColor" strokeWidth="2.5"><path strokeLinecap="round" d="M6 6l12 12M18 6L6 18" /></svg>
@@ -1192,7 +1205,7 @@ const TamagotchiHome: React.FC = () => {
                     {scrollOpen && <DayScroll slots={scrollSlots} onPeek={runTheater} onClose={() => setScrollOpen(false)} />}
 
                     {/* 右侧世界之门：家园 / 像素家园 / 梦境 */}
-                    <WorldPortals onHome={openHomeland} onPixel={openPixelHome} onDream={openDream} />
+                    <WorldPortals onHome={openHomeland} onKanata={openKanata} onDream={openDream} />
 
                     {/* 地板上的 ta 的手机（未读会亮；点开小弹窗，一键去回） */}
                     <FloorPhone unread={charUnread} open={phoneOpen} msgs={stat.recent}
@@ -1279,12 +1292,13 @@ const TamagotchiHome: React.FC = () => {
                     <div className="flex-1 overflow-y-auto no-scrollbar px-5 pb-8" onClick={(e) => e.stopPropagation()}>
                         <div className="grid grid-cols-4 gap-y-5 gap-x-2 place-items-center">
                             {drawerApps.map(app => (
-                                <AppIcon key={app.id} app={app} size="md" onClick={() => { setDrawerOpen(false); openApp(app.id); }} />
+                                <AppIcon key={app.id} app={app} size="md" contentColorOverride={PAL.ink} onClick={() => { setDrawerOpen(false); openApp(app.id); }} />
                             ))}
                         </div>
                     </div>
                 </div>
             )}
+            {confirmDialog}
         </div>
     );
 };

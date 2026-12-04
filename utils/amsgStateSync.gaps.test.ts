@@ -43,7 +43,7 @@ describe('utils 层直写 DB 后的内存回灌（事件名契约）', () => {
     const handler = sliceBetween(src, 'const tasksAdoptedHandler', 'const musicProfileSyncHandler');
     expect(handler).toContain('detail || {}).charId');
     // 顺序钉住：任务清单只落在 DB，必须重读 DB 再合并，不能拿内存里那份旧的。
-    expect(handler).toMatch(/DB\.getAllCharacters\(\)[\s\S]*?activeMsg2Config: fresh\.activeMsg2Config/);
+    expect(handler).toMatch(/DB\.getCharacter\(charId\)[\s\S]*?activeMsg2Config: fresh\.activeMsg2Config/);
     // 只搬 activeMsg2Config 一个字段：整对象覆盖会把内存里更新的字段顶回去。
     expect(handler).not.toMatch(/setCharacters\([\s\S]*?\?\s*fresh\s*:/);
     // 合并进内存 + 打脏是一套动作，缺哪一半都算断供。
@@ -117,13 +117,16 @@ describe('其余打脏入口接线', () => {
       // 用户资料是全角色共享素材（名字烤在模板里），走 ForAll
       ['const updateUserProfile', 'const addCustomTheme'],
       // 世界书同步角色缓存那两处绕开了 updateCharacter 的汇聚点
-      ['const updateWorldbook', 'const deleteWorldbook'],
-      ['const deleteWorldbook', '// Novel Methods'],
-      // 情绪 buff 广播：一个点堵住 emotionApply / memoryDive / instant push 三个上游
+      ['const mutateWorldbooks', 'const updateWorldbooks'],
+      // 情绪 buff 广播：一个点堵住 emotionApply / memoryDive 等几个上游
       ['const buffSyncHandler', '// 本地 fetch 聊天回复的全局回落'],
     ] as const) {
       expect(sliceBetween(src, start, end), `${start} 里少了打脏调用`).toMatch(/markAmsgStateDirty(ForAll)?\(/);
     }
+    expect(src).toContain('=> mutateWorldbooks(ids, updates)');
+    expect(src).toContain('=> mutateWorldbooks(ids, null)');
+    expect(src).toContain('=> updateWorldbooks([id], updates)');
+    expect(src).toContain('await deleteWorldbooks([id])');
 
     // 群名 / 成员变了，成员的 fire_pack 里那份群信息要跟着刷（走 markGroupMembersDirty）
     expect(sliceBetween(src, 'const markGroupMembersDirty', 'const createGroup'))

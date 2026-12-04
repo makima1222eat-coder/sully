@@ -13,9 +13,13 @@ import React, {
 } from 'react';
 import { cachedCall as _cachedCall, invalidate as _invalidateCache, clearAll as _clearAllCache } from '../utils/musicCache';
 import { DB } from '../utils/db';
-import { getProxyWorkerUrl, DEFAULT_PROXY_WORKER, PROXY_WORKER_CHANGED_EVENT } from '../utils/proxyWorker';
+import { getProxyWorkerUrl, DEFAULT_PROXY_WORKER, PROXY_WORKER_CHANGED_EVENT, isLegacyProxyWorkerUrl } from '../utils/proxyWorker';
 import type { PostProcessMusicHooks } from '../utils/applyAssistantPostProcessing';
 import { resolveRefToDataUrl } from '../utils/blobRef';
+import { formatUnknownError } from '../utils/errorSelfCheck';
+import { packageHas } from '../utils/iosPackage';
+import { keepHiddenEntries } from '../utils/packageHiddenEntries';
+import { readLocalTrackFile } from '../utils/localMusic';
 
 /* ───────────── 类型 ───────────── */
 export type MusicQuality = 'standard' | 'higher' | 'exhigh' | 'lossless' | 'hires';
@@ -39,6 +43,8 @@ export interface Song {
   local?: boolean;
   /** IndexedDB key (under DB.assets) where the audio Blob lives. */
   localAssetKey?: string;
+  /** 本地曲库里导入的文件（utils/localMusic.ts）。有它就是用户自己导入的音频，没有网易云 id。 */
+  localFileId?: number;
   /** Optional MIME type — used to set <audio> source correctly. */
   localMimeType?: string;
   /** Cover gradient/color for songs without album art. */
@@ -112,14 +118,13 @@ export const resolveMusicWorkerUrl = (
 //   2. 当前的公共默认实例；
 //   3. 跟当前中心地址一模一样的——老版本会把中心地址抄一份存进音乐配置。
 // 只有跟以上都不同的地址才原样保留。读到需要改写时落盘一次。
-const FOLLOW_CENTRAL_HOSTS = [/sully-n\.qegj567\.workers\.dev/i, /sullymeow\.ccwu213\.cc/i];
 const migrateWorkerUrl = (url: string | undefined): string => {
   const own = normalizeHost(url || '');
   if (!own) return '';
   const lower = own.toLowerCase();
   if (lower === normalizeHost(DEFAULT_PROXY_WORKER).toLowerCase()) return '';
   if (lower === normalizeHost(getProxyWorkerUrl()).toLowerCase()) return '';
-  if (FOLLOW_CENTRAL_HOSTS.some((re) => re.test(lower))) return '';
+  if (isLegacyProxyWorkerUrl(own)) return '';
   return own;
 };
 
@@ -173,7 +178,7 @@ export const loadMusicPlaybackSnapshot = (): MusicPlaybackSnapshot | null => __m
 /**
  * 模块级 musicHooks 出口 — 给 ChatParser.MUSIC_ACTION 用的三个钩子打包成一个对象, 由
  * MusicProvider mount 后持续写入最新闭包. 让 useChatAI (本地 fetch 路径) 和
- * activeMsgRuntime (instant push 路径) 都从这里取, 避免逻辑双份维护 / push 路径漏注入.
+ * activeMsgRuntime (云端回复的冲刷) 都从这里取, 避免逻辑双份维护 / push 路径漏注入.
  * 行为细节见 chatParser.ts 的 MUSIC_ACTION 分支.
  */
 let __musicHooks: PostProcessMusicHooks | null = null;
@@ -188,12 +193,46 @@ const loadState = (): { queue: Song[]; idx: number } => {
     const raw = localStorage.getItem(LS_STATE_KEY);
     if (!raw) return { queue: [], idx: -1 };
     const s = JSON.parse(raw);
-    return { queue: Array.isArray(s.queue) ? s.queue : [], idx: typeof s.idx === 'number' ? s.idx : -1 };
+    const state = { queue: Array.isArray(s.queue) ? s.queue : [], idx: typeof s.idx === 'number' ? s.idx : -1 };
+    return packageHas('neteaseMusic') ? state : withoutNeteaseSongs(state);
   } catch { return { queue: [], idx: -1 }; }
 };
 
+// iOS 包没有网易云音源（docs/ios-package.md）：备份带来的队列里的网易云歌只在内存里跳过，
+// 存着的那份不改，导回网页版照常能续播。
+const withoutNeteaseSongs = (state: { queue: Song[]; idx: number }) => {
+  const current = state.queue[state.idx];
+  const queue = state.queue.filter(s => s?.local);
+  return { queue, idx: current ? queue.indexOf(current) : -1 };
+};
+
+/**
+ * 角色能不能把这首收进自己的歌单。角色歌单按网易云歌曲 id 存、之后还会按 id 拉歌词，
+ * 所以本地导入的文件和 iOS 包（没有网易云音源，见 docs/ios-package.md）都不提供。
+ * 不知道在放哪首时按网页版原样放行。
+ */
+export const canAddSongToCharPlaylist = (song?: Song | null): boolean =>
+  packageHas('neteaseMusic') && song?.localFileId == null;
+
 const saveState = (queue: Song[], idx: number) => {
-  try { localStorage.setItem(LS_STATE_KEY, JSON.stringify({ queue, idx })); } catch {}
+  try {
+    if (queue.length === 0 && idx === -1 && !localStorage.getItem(LS_STATE_KEY)) return;
+    localStorage.setItem(LS_STATE_KEY, JSON.stringify(packageHas('neteaseMusic') ? { queue, idx } : withStoredNeteaseSongs(queue, idx)));
+  } catch {}
+};
+
+// iOS 包内存里的队列不含网易云歌（见 withoutNeteaseSongs）。写回时以存储里的队列为底，
+// 网易云歌留在原位置，只把本地歌那几格换成现在的，回到网页版还能续播（docs/ios-package.md「数据往返无损」）。
+const withStoredNeteaseSongs = (queue: Song[], idx: number) => {
+  let stored: { queue?: unknown; idx?: unknown } | null = null;
+  try { stored = JSON.parse(localStorage.getItem(LS_STATE_KEY) || 'null'); } catch { /* 存的那份读不了就按没有处理 */ }
+  const storedQueue: Song[] = Array.isArray(stored?.queue) ? stored!.queue as Song[] : [];
+  const merged = keepHiddenEntries(storedQueue, queue, s => !s?.local);
+  // 正在放的是本地歌就指向它；没在放（网易云歌在 iOS 包里放不了）就保留存储里原来指向的那首网易云歌。
+  const storedIdx = stored?.idx;
+  const storedCurrent = typeof storedIdx === 'number' ? storedQueue[storedIdx] : undefined;
+  const current = queue[idx] ?? (storedCurrent && !storedCurrent.local ? storedCurrent : undefined);
+  return { queue: merged, idx: current ? merged.indexOf(current) : -1 };
 };
 
 export const parseLyric = (txt: string): LyricLine[] => {
@@ -213,7 +252,9 @@ export const parseLyric = (txt: string): LyricLine[] => {
 
 export const normalizeCookie = (raw: string): string => {
   const s = (raw || '').trim(); if (!s) return '';
-  if (s.toUpperCase().startsWith('MUSIC_U=')) return s;
+  // 用户从浏览器开发者工具整段复制 Cookie 时可能包含多个键值对（如 "NMTID=xxx; MUSIC_U=yyy"），
+  // 已含 MUSIC_U= 时原样保留（顺带保留 NMTID/__csrf），仅在裸填令牌值时补前缀。
+  if (/(?:^|;\s*)MUSIC_U=/i.test(s)) return s;
   return `MUSIC_U=${s}`;
 };
 
@@ -231,20 +272,46 @@ export const toHttps = (url: string): string => {
 };
 
 /* ───────────── API ───────────── */
+export const NETEASE_UNAVAILABLE_MESSAGE = '这个版本没有网易云音源';
+
+// iOS 安装包不带网易云音源（非官方接口播放有版权的音乐，见 docs/ios-package.md）。
+// 网易云请求都从 musicApi 出去，在这里一并拦下，缓存里的旧结果也不拿出来用。
+const assertNeteaseAvailable = () => {
+  if (!packageHas('neteaseMusic')) throw new Error(NETEASE_UNAVAILABLE_MESSAGE);
+};
+
 export const musicApi = {
   // 内部：真正打网络（不走缓存）
   async _raw(cfg: MusicCfg, path: string, body: any = {}) {
+    assertNeteaseAvailable();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const cookie = normalizeCookie(cfg.cookie);
     if (cookie) headers['X-Netease-Cookie'] = cookie;
     const url = `${resolveMusicWorkerUrl(cfg)}/netease${path.startsWith('/') ? path : '/' + path}`;
     const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body || {}) });
     const j = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(j?.error || j?.message || `HTTP ${res.status}`);
+    if (!res.ok) {
+      // 兼容尚未更新的自建代理 Worker：detail 标明风控时转成可读提示，其余未知上游失败附带具体原因。
+      const rawErr = formatUnknownError(j?.error ?? j?.message, '') || `HTTP ${res.status}`;
+      const detail = typeof j?.detail === 'string' ? j.detail.trim() : '';
+      if (/risk-control|code=-460|code=-7/i.test(detail)) {
+        throw new Error('网易云接口触发风控，请稍后再试');
+      }
+      throw new Error(
+        rawErr === 'netease upstream fetch failed (all sources)' && detail
+          ? `${rawErr} (${detail})`
+          : rawErr
+      );
+    }
+    if (j?.code === -460 || j?.code === -7) {
+      // 单上游旧版 Worker 可能将 HTTP 200 的风控报文直接透传；在此拦截抛错，避免污染本地缓存。
+      throw new Error(j?.message || j?.msg || '网易云接口触发风控，请稍后再试');
+    }
     return j;
   },
   // 对外：默认走 TTL 缓存 + in-flight 去重；无匹配规则的 path 会透传
   async call(cfg: MusicCfg, path: string, body: any = {}) {
+    assertNeteaseAvailable();
     return _cachedCall(path, body, cfg.cookie, () => musicApi._raw(cfg, path, body));
   },
   search(cfg: MusicCfg, keyword: string, offset = 0) {
@@ -340,7 +407,10 @@ interface MusicContextType {
 
   // 用户
   profile: NeteaseProfile | null;
-  refreshProfile: () => Promise<void>;
+  profileLoading: boolean;
+  setAccountViewOpen: (open: boolean) => void;
+  likesStatus: 'loading' | 'ready' | 'error';
+  retryAccount: () => void;
 
   // 操作
   playSong: (song: Song, opts?: { alsoSetQueue?: boolean; replaceQueue?: Song[]; startIdx?: number }) => Promise<void>;
@@ -353,7 +423,7 @@ interface MusicContextType {
   playMode: PlayMode;
   setPlayMode: (m: PlayMode) => void;
   liked: boolean;
-  toggleLike: () => Promise<void>;
+  toggleLike: () => Promise<boolean>;
 
   // 一起听 — 当前哪些 char 和 user 一起听（仅视觉状态，不影响播放）
   // 歌曲切换 / 结束时自动清空
@@ -372,6 +442,8 @@ interface MusicContextType {
   localAlbumSongs: Song[];
   addLocalSong: (song: Song) => void;
   removeLocalSong: (songId: number) => void;
+  /** 本地曲库删掉一个文件后调用：从队列里拿掉，正在放的就停下并释放 object URL。 */
+  forgetLocalFile: (fileId: number) => void;
   // 实时重录状态 — 让音乐 App 即使在切到其他界面也能看到"正在重录"提示
   regeneratingId: number | null;
   regeneratingStatus: string;
@@ -379,6 +451,7 @@ interface MusicContextType {
 }
 
 const MusicContext = createContext<MusicContextType | undefined>(undefined);
+export const MusicPreviewProvider = MusicContext.Provider;
 
 /* ───────────── Provider ───────────── */
 export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -457,8 +530,32 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setQueueState(next);
   }, []);
 
-  // 队列持久化
-  useEffect(() => { saveState(queue, idx); }, [queue, idx]);
+  // 队列持久化。挂载时那一次跳过：读到什么就是什么，不必写回；
+  // iOS 包读出来的是去掉网易云歌的内存版本，写回会改掉存着的那份。
+  const skipInitialSaveRef = useRef(true);
+  useEffect(() => {
+    if (skipInitialSaveRef.current) { skipInitialSaveRef.current = false; return; }
+    saveState(queue, idx);
+  }, [queue, idx]);
+
+  // 响应 localStorage 镜像自愈（lsMirror 回填后派发 storage 事件）或跨标签页同步
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === LS_CFG_KEY) {
+        setCfgState(loadCfg());
+      }
+      if (e.key === null || e.key === LS_STATE_KEY) {
+        const nextState = loadState();
+        setQueueState(nextState.queue);
+        setIdx(nextState.idx);
+      }
+      if (e.key === null || e.key === LS_LOCAL_ALBUM_KEY) {
+        setLocalAlbumSongs(loadLocalAlbum());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   // 播放
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -487,14 +584,28 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   // 用户信息
-  const [profile, setProfile] = useState<NeteaseProfile | null>(null);
-  const refreshProfile = useCallback(async () => {
-    if (!cfg.cookie) { setProfile(null); return; }
-    try {
-      const r = await musicApi.loginStatus(cfg);
+  const [accountViewOpen, setAccountViewOpen] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const retryAccount = () => {
+    _invalidateCache('/login/status', cfg.cookie);
+    _invalidateCache('/likelist', cfg.cookie);
+    setAttempt(n => n + 1);
+  };
+  // 账号接口只依赖凭据和服务地址；切歌和调整音质无需重新读取。
+  // iOS 包按未登录处理（docs/ios-package.md）：备份带来的凭据留在 cfg 里不动，只是不拿来用。
+  const neteaseCookie = packageHas('neteaseMusic') ? cfg.cookie : '';
+  const account = useMemo(() => ({ ...MUSIC_DEFAULT_CFG, cookie: neteaseCookie, workerUrl: effectiveWorkerUrl }),
+    [neteaseCookie, effectiveWorkerUrl]);
+  const [profileResult, setProfileResult] = useState<{ account: MusicCfg; value: NeteaseProfile | null } | null>(null);
+  const [likesResult, setLikesResult] = useState<{ account: MusicCfg; ids: Set<number> | null } | null>(null);
+  useEffect(() => {
+    setProfileResult(null);
+    setLikesResult(null);
+    if (!accountViewOpen || !account.cookie) return;
+    let active = true;
+    musicApi.loginStatus(account).then(r => {
       const p = r?.data?.profile || r?.profile;
-      if (!p) { setProfile(null); return; }
-      setProfile({
+      if (active) setProfileResult({ account, value: p ? {
         userId: p.userId,
         nickname: p.nickname || '',
         avatarUrl: toHttps(p.avatarUrl || ''),
@@ -507,21 +618,18 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         follows: p.follows,
         eventCount: p.eventCount,
         playlistCount: p.playlistCount,
-      });
-    } catch { setProfile(null); }
-  }, [cfg]);
-
-  useEffect(() => { refreshProfile(); }, [refreshProfile]);
-
-  // 喜欢列表
-  const [likedSet, setLikedSet] = useState<Set<number>>(new Set());
-  useEffect(() => {
-    if (!cfg.cookie) { setLikedSet(new Set()); return; }
-    musicApi.call(cfg, '/likelist', {}).then(r => {
-      const ids: number[] = r?.ids || r?.data?.ids || [];
-      setLikedSet(new Set(ids));
-    }).catch(() => {});
-  }, [cfg]);
+      } : null });
+    }).catch(() => { if (active) setProfileResult({ account, value: null }); });
+    musicApi.call(account, '/likelist', {}).then(r => {
+      const ids = r?.ids ?? r?.data?.ids;
+      if (active) setLikesResult({ account, ids: Array.isArray(ids) ? new Set<number>(ids) : null });
+    }).catch(() => { if (active) setLikesResult({ account, ids: null }); });
+    return () => { active = false; };
+  }, [accountViewOpen, account, attempt]);
+  const profile = profileResult?.account === account ? profileResult.value : null;
+  const profileLoading = !!account.cookie && profileResult?.account !== account;
+  const likedSet = likesResult?.account === account ? likesResult.ids : undefined;
+  const likesStatus = likedSet === undefined ? 'loading' : likedSet === null ? 'error' : 'ready';
 
   // 「喜欢」逻辑分两条路:
   //   - 网易云歌 → 走 likelist API
@@ -529,10 +637,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const liked = !!current && (
     current.local
       ? localAlbumSongs.some(s => s.id === current.id)
-      : likedSet.has(current.id)
+      : !!likedSet?.has(current.id)
   );
   const toggleLike = useCallback(async () => {
-    if (!current) return;
+    if (!current) return false;
     // ── 本地歌：toggle from album ──
     if (current.local) {
       const inAlbum = localAlbumSongs.some(s => s.id === current.id);
@@ -543,24 +651,28 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addLocalSong(current);
         toast('已加入「一起写的歌」', 'success');
       }
-      return;
+      return true;
     }
     // ── 网易云歌 ──
-    if (!cfg.cookie) { toast('需要登录网易云账号', 'error'); return; }
+    if (!cfg.cookie) { toast('需要登录网易云账号', 'error'); return false; }
+    if (!likedSet) return false;
     const willLike = !likedSet.has(current.id);
     try {
       await musicApi.call(cfg, '/like', { id: current.id, like: willLike });
       _invalidateCache('/likelist', cfg.cookie);
-      setLikedSet(prev => {
-        const next = new Set(prev);
+      setLikesResult(prev => {
+        if (prev?.account !== account || !prev.ids) return prev;
+        const next = new Set(prev.ids);
         if (willLike) next.add(current.id); else next.delete(current.id);
-        return next;
+        return { account, ids: next };
       });
       toast(willLike ? '已添加到喜欢' : '已取消喜欢', 'success');
+      return true;
     } catch (e: any) {
       toast(`喜欢失败: ${e.message}`, 'error');
+      return false;
     }
-  }, [current, cfg, likedSet, localAlbumSongs, addLocalSong, removeLocalSong, toast]);
+  }, [current, cfg, account, likedSet, localAlbumSongs, addLocalSong, removeLocalSong, toast]);
 
   // 播放模式
   const [playMode, setPlayMode] = useState<PlayMode>('loop');
@@ -606,6 +718,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const modeRef = useRef(playMode); modeRef.current = playMode;
   const cfgRef = useRef(cfg); cfgRef.current = cfg;
   const endedHandlerRef = useRef<() => void>(() => {});
+  const playSeqRef = useRef(0);
 
   // 初始化 audio（仅 Provider 生命周期创建一次）
   useEffect(() => {
@@ -618,8 +731,16 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const onPause = () => setPlaying(false);
     const onTime = () => setProgress(a.currentTime);
     const onMeta = () => setDuration(a.duration || 0);
-    // 播放出错 → 清掉 playing 状态 + 清掉"一起听"伙伴（防止 UI 卡在残留状态）
-    const onErr = () => { setPlaying(false); setListeningTogetherWith([]); toast('播放失败', 'error'); };
+    // 播放出错 → 清掉 playing 状态 + 清掉"一起听"伙伴（防止 UI 卡在残留状态），并记录 MediaError 供报错自检诊断
+    const onErr = () => {
+      setPlaying(false);
+      setListeningTogetherWith([]);
+      // 主动清空或未加载曲目时不计为播放故障（浏览器对空 src 会派发 MEDIA_ERR_SRC_NOT_SUPPORTED）
+      if (!a.getAttribute('src')) return;
+      const mediaErrDesc = a.error ? formatUnknownError(a.error, '') : '';
+      console.error('[Music] 音频播放失败', a.error || 'unknown media error');
+      toast(mediaErrDesc ? `播放失败：${mediaErrDesc}` : '播放失败', 'error');
+    };
     const onEnd = () => { endedHandlerRef.current(); };
 
     a.addEventListener('play', onPlay);
@@ -636,7 +757,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       a.removeEventListener('loadedmetadata', onMeta);
       a.removeEventListener('error', onErr);
       a.removeEventListener('ended', onEnd);
-      try { a.pause(); a.src = ''; } catch {}
+      try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -659,15 +780,19 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
+    const seq = ++playSeqRef.current;
     setLoadingSong(true); setLyric([]); setTlyric([]); setProgress(0); setDuration(0);
     try {
-      // ── Local-source branch ── 本地生成的歌（写歌 App 出歌）从 IndexedDB 取 blob
-      if (song.local && song.localAssetKey) {
+      // ── Local-source branch ── 本地生成的歌（写歌 App 出歌）和本地曲库导入的文件，从 IndexedDB 取 blob
+      if (song.local && (song.localAssetKey || song.localFileId != null)) {
         const a = audioRef.current!;
-        const entry = await DB.getAssetRaw(song.localAssetKey).catch(() => null) as
-          | { blob?: Blob; mimeType?: string }
-          | Blob
-          | null;
+        const entry = song.localFileId != null
+          ? await readLocalTrackFile(song.localFileId).catch(() => null)
+          : await DB.getAssetRaw(song.localAssetKey!).catch(() => null) as
+            | { blob?: Blob; mimeType?: string }
+            | Blob
+            | null;
+        if (seq !== playSeqRef.current) return;
         const blob: Blob | null = entry instanceof Blob ? entry : (entry?.blob instanceof Blob ? entry.blob : null);
         if (!blob) {
           toast('本地歌曲文件丢失', 'error');
@@ -742,10 +867,21 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
-      const [urlRes, lyricRes] = await Promise.all([
+      // 播放直链与歌词各自结算：直链受风控或版权失败时仍正常落盘歌词，避免播放页误显示 no lyrics。
+      const [urlOutcome, lyricOutcome] = await Promise.allSettled([
         musicApi.songUrl(cfgRef.current, song.id),
-        musicApi.lyric(cfgRef.current, song.id).catch(() => null),
+        musicApi.lyric(cfgRef.current, song.id),
       ]);
+      if (seq !== playSeqRef.current) return;
+      if (lyricOutcome.status === 'fulfilled' && lyricOutcome.value) {
+        const lyricRes = lyricOutcome.value;
+        setLyric(parseLyric(lyricRes?.lrc?.lyric || ''));
+        setTlyric(parseLyric(lyricRes?.tlyric?.lyric || ''));
+      }
+      if (urlOutcome.status === 'rejected') {
+        throw urlOutcome.reason;
+      }
+      const urlRes = urlOutcome.value;
       const url: string | null = urlRes?.data?.[0]?.url || null;
       if (!url) {
         toast(urlRes?.data?.[0]?.fee && !cfgRef.current.cookie ? '需要会员 cookie' : '暂无播放地址', 'error');
@@ -753,12 +889,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
       const a = audioRef.current!;
+      if (a.src.startsWith('blob:')) URL.revokeObjectURL(a.src);
       a.src = url.replace(/^http:\/\//i, 'https://');
       a.play().catch(() => {});
-      if (lyricRes) {
-        setLyric(parseLyric(lyricRes?.lrc?.lyric || ''));
-        setTlyric(parseLyric(lyricRes?.tlyric?.lyric || ''));
-      }
       // 媒体会话（锁屏 / 通知栏）
       if ('mediaSession' in navigator) {
         try {
@@ -778,9 +911,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         } catch {}
       }
     } catch (e: any) {
-      toast(`播放失败：${e.message}`, 'error');
+      if (seq === playSeqRef.current) {
+        toast(`播放失败：${e.message}`, 'error');
+      }
     } finally {
-      setLoadingSong(false);
+      if (seq === playSeqRef.current) {
+        setLoadingSong(false);
+      }
     }
   }, [toast]);
 
@@ -834,6 +971,26 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     a.currentTime = Math.max(0, Math.min(duration, duration * pct));
   }, [duration]);
 
+  const forgetLocalFile = useCallback((fileId: number) => {
+    const q = queueRef.current;
+    const cur = q[idxRef.current];
+    if (cur?.localFileId === fileId) {
+      playSeqRef.current++; // 作废还在读文件的那次播放
+      const a = audioRef.current;
+      if (a) {
+        a.pause();
+        if (a.src.startsWith('blob:')) URL.revokeObjectURL(a.src);
+        a.removeAttribute('src');
+        a.load();
+      }
+      setProgress(0); setDuration(0); setLyric([]); setTlyric([]); setLoadingSong(false);
+    }
+    const next = q.filter(s => s.localFileId !== fileId);
+    if (next.length === q.length) return;
+    setQueueState(next);
+    setIdx(cur ? next.indexOf(cur) : -1);
+  }, []);
+
   // Media Session handlers (锁屏播放/暂停/上下首)
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -881,7 +1038,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [current, playing, lyric, activeLyricIdx, listeningTogetherWith, cfg, recentTrackChange]);
 
-  // 把整组 musicHooks 写到模块级 slot — useChatAI 和 instant push activeMsgRuntime 都从这里取.
+  // 把整组 musicHooks 写到模块级 slot — useChatAI 和 activeMsgRuntime 都从这里取.
   // current / addListeningPartner 变化时刷新闭包, 保证读到的是最新 React state.
   // addSongToCharPlaylist 直接落 DB, 落完广播 'char-music-profile-updated' 让 OSContext
   // 把新歌单同步回内存里的角色 (顺带刷主动消息 2.0 的云端快照).
@@ -903,6 +1060,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addListeningPartner(cid);
       },
       addSongToCharPlaylist: async (cid, song, target) => {
+        if (song.id === current?.id && !canAddSongToCharPlaylist(current)) {
+          return current?.localFileId != null ? { refused: 'local-file' as const } : null;
+        }
         try {
           const all = await DB.getAllCharacters();
           const targetChar = all.find(c => c.id === cid);
@@ -986,14 +1146,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     queue, setQueue, idx, current,
     playing, progress, duration, loadingSong,
     lyric, tlyric, activeLyricIdx,
-    profile, refreshProfile,
+    profile, profileLoading, setAccountViewOpen, likesStatus, retryAccount,
     playSong, togglePlay, nextSong, prevSong, seek,
     playMode, setPlayMode,
     liked, toggleLike,
     listeningTogetherWith, addListeningPartner, removeListeningPartner, clearListeningPartners,
     recentTrackChange,
     toast, setToastHandler,
-    localAlbumSongs, addLocalSong, removeLocalSong,
+    localAlbumSongs, addLocalSong, removeLocalSong, forgetLocalFile,
     regeneratingId, regeneratingStatus, markRegenerating,
   };
 

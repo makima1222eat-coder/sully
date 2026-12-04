@@ -17,6 +17,7 @@ import { htmlToText } from './htmlPrompt';
 import { getProxyWorkerUrl } from './proxyWorker';
 import { getVideoParseKey } from './videoParser';
 import { getFirecrawlApiKey, scrapeWebpageWithFirecrawl } from './firecrawl';
+import { formatUnknownError } from './errorSelfCheck';
 
 // sfworker：项目自带的通用代理 Worker（小红书签名 / 网易云 weapi / Brave 搜索 / WebDAV /
 // 网页抓取都走它，代码见 worker/index.js）。地址走中心配置 utils/proxyWorker.ts，
@@ -155,7 +156,7 @@ export function extractXhsShareTitle(text: string): string {
   const xhsUrl = urls.find(candidate => isXhsUrl(candidate.replace(/[.,;:!?'"）)\]】]+$/, '')));
   if (!xhsUrl) return '';
 
-  const prefix = cleanXhsShareTitle(text.slice(0, text.indexOf(xhsUrl)));
+  const prefix = cleanXhsShareTitle(text.slice(0, text.indexOf(xhsUrl)).replace(/\[$/, ''));
   return /^(?:小红书|REDnote)$/i.test(prefix) ? '' : prefix;
 }
 
@@ -170,11 +171,11 @@ export function isXhsUrl(url: string): boolean {
 }
 
 /**
- * 从完整分享文案或单个链接中提取小红书笔记 ID。
+ * 从完整分享文案或单个链接中提取小红书笔记 ID 和已解码的 token。
  * 同时支持国内域名 xiaohongshu.com 和新版国际域名 rednote.com；
  * xhslink.com / xhslink.cn 短链没有 ID，需先 expandShortUrl 后再调用本函数。
  */
-export function extractXhsNoteId(text: string): string | null {
+export function extractXhsNoteLink(text: string): { noteId: string; xsecToken?: string; xsecSource?: string; url: string } | null {
   if (!text) return null;
 
   const candidates: string[] = [...(text.match(/https?:\/\/[^\s，。！？；、"'《》()（）【】]+/ig) || [])];
@@ -183,18 +184,34 @@ export function extractXhsNoteId(text: string): string | null {
 
   for (const candidate of candidates) {
     try {
-      const parsed = new URL(candidate.replace(/[.,;:!?'")\]]+$/, ''));
-      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-      const isNoteHost = ['xiaohongshu.com', 'rednote.com']
-        .some(domain => host === domain || host.endsWith(`.${domain}`));
-      if (!isNoteHost) continue;
-      const noteId = parsed.pathname.match(XHS_NOTE_PATH_RE)?.[1];
-      if (noteId) return noteId;
+      // 分享文本可能来自 Markdown；只还原链接中的常见转义。
+      let parsed = new URL(candidate.replace(/\\([_&])/g, '$1').replace(/[.,;:!?'")\]]+$/, ''));
+      for (let depth = 0; depth < 4; depth++) {
+        const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+        const isNoteHost = ['xiaohongshu.com', 'rednote.com']
+          .some(domain => host === domain || host.endsWith(`.${domain}`));
+        if (!isNoteHost || !/^https?:$/.test(parsed.protocol)) break;
+        const noteId = parsed.pathname.match(XHS_NOTE_PATH_RE)?.[1];
+        if (noteId) {
+          // URLSearchParams 解码一次即可：手机分享常带 %3D，不能原样送给详情 API。
+          return { noteId, xsecToken: parsed.searchParams.get('xsec_token') || undefined,
+            xsecSource: parsed.searchParams.get('xsec_source') || undefined, url: parsed.href };
+        }
+        // 兼容旧代理一路 follow 到验证码页的响应，不需要访问或通过验证码。
+        if (parsed.pathname !== '/website-login/captcha') break;
+        const redirectPath = parsed.searchParams.get('redirectPath');
+        if (!redirectPath) break;
+        parsed = new URL(redirectPath, parsed.origin);
+      }
     } catch {
       // 忽略文案里的坏链接，继续检查下一个 URL。
     }
   }
   return null;
+}
+
+export function extractXhsNoteId(text: string): string | null {
+  return extractXhsNoteLink(text)?.noteId || null;
 }
 
 /**
@@ -214,8 +231,8 @@ export async function expandShortUrl(url: string): Promise<string> {
   let parsed: any = null;
   try { parsed = text ? JSON.parse(text) : null; } catch { /* non-json */ }
   if (!res.ok || !parsed?.success) {
-    const err = parsed?.error;
-    throw new Error((err && (err.message || err)) || `短链展开失败 (HTTP ${res.status})`);
+    const errMsg = formatUnknownError(parsed?.error ?? parsed, '');
+    throw new Error(errMsg || `短链展开失败 (HTTP ${res.status})`);
   }
   return String(parsed?.data?.finalUrl || url);
 }
@@ -242,9 +259,8 @@ async function fetchViaWorker(url: string): Promise<WorkerFetchResult> {
 
   if (!res.ok || !parsed?.success) {
     // sfworker 失败返回 { error: '中文说明' }（字符串）；也兼容 { error: { message } }。
-    const err = parsed?.error;
-    const msg = (err && (err.message || err)) || `网页抓取失败 (HTTP ${res.status})`;
-    throw new Error(typeof msg === 'string' ? msg : '网页抓取失败');
+    const msg = formatUnknownError(parsed?.error ?? parsed, '');
+    throw new Error(msg || `网页抓取失败 (HTTP ${res.status})`);
   }
   const data = parsed?.data || {};
   if (data.mode === 'reader' && typeof data.content === 'string' && data.content.trim()) {
@@ -410,6 +426,7 @@ async function extractViaApizero(url: string): Promise<ExtractedWebpage> {
  * 抓取失败（CORS / worker 报错 / 网络）时抛错，调用方负责给用户 toast。
  */
 export async function extractWebpageContent(url: string): Promise<ExtractedWebpage> {
+  const upstreamFailures: string[] = [];
   // 主路径：apizero 正文提取。失败（服务挂 / SPA 壳 / 配额）降级到 sfworker/Jina 老链路。
   const viaApizero = await extractViaApizero(url).catch((e) => {
     console.warn('[webpageExtractor] apizero extract failed, fallback to worker/Jina:', e);
@@ -421,6 +438,7 @@ export async function extractWebpageContent(url: string): Promise<ExtractedWebpa
   // 客户端直连 Firecrawl，不经过公共 Worker，也不会挤作者的共享额度。
   if (getFirecrawlApiKey()) {
     const viaFirecrawl = await scrapeWebpageWithFirecrawl(url).catch((e) => {
+      upstreamFailures.push(`Firecrawl: ${formatUnknownError(e, '抓取失败')}`);
       console.warn('[webpageExtractor] Firecrawl failed, fallback to worker/Jina:', e);
       return null;
     });
@@ -446,6 +464,7 @@ export async function extractWebpageContent(url: string): Promise<ExtractedWebpa
 
   const viaWorker = await fetchViaWorker(url).catch((e) => {
     // sfworker 抓取报错：记录后让直连兜底再试一把。
+    upstreamFailures.push(`代理抓取: ${formatUnknownError(e, '失败')}`);
     console.warn('[webpageExtractor] sfworker fetch failed, will try direct:', e);
     return null;
   });
@@ -477,8 +496,16 @@ export async function extractWebpageContent(url: string): Promise<ExtractedWebpa
     html = viaWorker.html;
     finalUrl = viaWorker.finalUrl;
   } else {
-    const direct = await fetchHtmlDirect(url); // 失败直接抛给调用方
-    html = direct.html;
+    try {
+      const direct = await fetchHtmlDirect(url);
+      html = direct.html;
+    } catch (directErr) {
+      const directMsg = formatUnknownError(directErr, '直连抓取失败');
+      if (upstreamFailures.length > 0) {
+        throw new Error(`${upstreamFailures.join('；')}（浏览器直连兜底亦失败：${directMsg}）`);
+      }
+      throw directErr;
+    }
   }
 
   const parsed = parseWebpageHtml(html, finalUrl || url);

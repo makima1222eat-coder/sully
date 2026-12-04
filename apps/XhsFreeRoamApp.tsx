@@ -50,6 +50,10 @@ const XhsFreeRoamApp: React.FC = () => {
 
     // Character selector — default to activeCharacterId, but user can switch
     const [selectedCharId, setSelectedCharId] = useState<string>(activeCharacterId || characters[0]?.id || '');
+    useAppShortcut(ShortcutAppID.XhsFreeRoam, intent => {
+        if (intent.characterId) setSelectedCharId(intent.characterId);
+        setShowCharPicker(false); setViewMode('profile');
+    });
     const [showCharPicker, setShowCharPicker] = useState(false);
     const [pickerGroupId, setPickerGroupId] = useState<string>(GROUP_FILTER_ALL); // 角色下拉选择器的分组筛选（须在组件顶层，勿移入 renderCharPicker）
 
@@ -751,7 +755,7 @@ const XhsFreeRoamApp: React.FC = () => {
                 <div className="mx-4 mt-3 bg-amber-50 border border-amber-200 rounded-2xl p-3">
                     <p className="text-xs text-amber-700 font-medium">小红书 MCP 未开启</p>
                     <p className="text-[10px] text-amber-500 mt-1">
-                        请前往 设置 → 实时感知 → 小红书 MCP，开启并配置 Server URL。
+                        请前往 设置 → 扩展连接 → 实时感知 → 小红书 MCP，开启并配置 Server URL。
                     </p>
                 </div>
             )}
@@ -828,3 +832,5 @@ const XhsFreeRoamApp: React.FC = () => {
 };
 
 export default XhsFreeRoamApp;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

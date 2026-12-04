@@ -1,28 +1,68 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
+import { ApiSecretInput } from '../components/settings/ApiInput';
+import { SAR_NPC_PREFERENCE_EVENT } from '../utils/vrWorld/sarNpcPreference';
+import { closeSARFacilityGuide } from '../utils/vrWorld/sarFacilityGuides';
+import { sarLaunch } from '../utils/sarUpdate';
+import { trackSARFeature } from '../utils/sarAnalytics';
+import { SARFamiliarityDialog } from './vrWorld/SARFamiliarityDialog';
+import { flushFishingDeliveries } from '../utils/vrWorld/fishingDelivery';
+import { flushMarketReceipts } from '../utils/vrWorld/fishingCharacter';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useOS } from '../context/OSContext';
 import {
     ArrowLeft, Plus, Trash, BookOpen, Planet, Clock, Play, CaretRight, X,
     UploadSimple, PencilSimple, FlipHorizontal, CaretLeft, Sparkle,
-    CircleNotch, TextAa, Palette, Pause, MusicNotes, Queue, Question, Check, Gear,
-    SpeakerHigh, SpeakerSlash, MagnifyingGlass,
+    CircleNotch, Pause, MusicNotes, Queue, Question, Check, Gear, Package, Eye, EyeSlash,
+    SpeakerHigh, SpeakerSlash, MagnifyingGlass, ShieldCheck, MagicWand,
 } from '@phosphor-icons/react';
 import TheaterPanel from './theater/TheaterPanel';
-import { CreatorIframe, type ChibiResult } from '../components/Like520Event';
+import { SARCaianDialogue, SARClubStage, SARUpdateModal } from './vrWorld/SARClubEvent';
+import { SARGachaOverlay } from './vrWorld/SARGacha';
+import { SARAssemblyCabinetOverlay } from './vrWorld/SARAssemblyCabinet';
+import { SARModuleShopOverlay } from './vrWorld/SARModuleShop';
+import { FishingMarketOverlay } from './vrWorld/FishingMarketOverlay';
+import { SARHubPanels, type SARHubPanel } from './vrWorld/SARHubPanels';
+const DinosaurGarden = React.lazy(() => import('./vrWorld/dinosaur/DinosaurGarden').then(m=>({default:m.DinosaurGarden})));
+import { CreatorIframe, sullyPresets, type ChibiResult } from '../components/Like520Event';
 import { useMusic, type Song } from '../context/MusicContext';
 import { DB } from '../utils/db';
+import { LibraryView, NovelPreferenceModal } from './vrWorld/VRLibrary';
+import { VRNovelReader } from './vrWorld/VRNovelReader';
+import { VR_ANNOTATIONS_UPDATED } from '../utils/vrWorld/libraryAnnotations';
+import { VRActivityPicker, VRActivityRestrictions } from './vrWorld/VRActivityPicker';
+import type { VRSARActivity } from '../types';
+import { gardenResidents } from '../utils/vrWorld/dinosaurGarden';
+import { readFishingMarketState } from '../utils/vrWorld/fishingMarket';
+import { readableNovels, readingPreferenceLabel } from '../utils/vrWorld/library';
+import type { VRLibraryCategory } from '../types';
 import { useResilientAssetUrl, attachAudioMirrorFallback } from '../utils/assetUrl';
 import { VRScheduler, VR_FAIL_LIMIT } from '../utils/vrWorld/scheduler';
+import { allowsAutomaticVR, joinVRState, isSARActivityOccupant } from '../utils/vrWorld/participation';
 import { collectVRDiagnostics } from '../utils/vrWorld/diagnostics';
-import { VR_ROOMS, getRoom, VR_DEFAULT_INTERVAL_MIN, SIGNAL_EPIGRAPH, signalActFor, signalActRanges, SIGNAL_POEMS_PER_BOOKLET, SIGNAL_EVENT_ENDED, SIGNAL_MEMORIAL_CLOSING } from '../utils/vrWorld/constants';
-import { buildNovelAsync, groupAnnotationsBySeg, getBookmark } from '../utils/vrWorld/novel';
+import { VR_ROOMS, getRoom, vrRoomInPackage, VR_DEFAULT_INTERVAL_MIN, SIGNAL_EPIGRAPH, signalActFor, signalActRanges, SIGNAL_POEMS_PER_BOOKLET, SIGNAL_EVENT_ENDED, SIGNAL_MEMORIAL_CLOSING } from '../utils/vrWorld/constants';
+import { buildNovelAsync } from '../utils/vrWorld/novel';
 import { decodeBytes } from '../utils/vrWorld/decodeText';
 import { extractPdfText, isPdfFile } from '../utils/pdfText';
 import { stripLeakedAttrs } from '../utils/vrWorld/prompts';
 import { PostOffice, MAX_LETTER_CHARS, exportIdentity, importIdentity, getAdminToken, setAdminToken, type RemoteReply, type RemoteLetterStat, type RemoteAdminLetter } from '../utils/vrWorld/postOffice';
+import { SIGNAL_OWNERSHIP_RECOVERED } from '../utils/vrWorld/signalRecovery';
+import { packageHas } from '../utils/iosPackage';
 import { Signal, getMyAuthorship, setSignalWhisper, hasSignalNoticeAck, ackSignalNotice, type SignalState } from '../utils/vrWorld/signal';
 import type { SignalPoem, SignalBooklet } from '../types';
-import { getVRApi, setVRApi, getVRApiLog, clearVRApiLog, type VRApiCall } from '../utils/vrWorld/vrApi';
+import { getRawVRApiSlot, getVRApi, setVRApi, getVRApiLog, clearVRApiLog, type VRApiCall } from '../utils/vrWorld/vrApi';
+import { resolveEffectiveSlot } from '../utils/apiSlots';
+import ApiSlotEditor from '../components/settings/ApiSlotEditor';
 import { safeResponseJson } from '../utils/safeApi';
+import {
+    patchSARClubState,
+    readSARClubState,
+    rewindSARIntro,
+    SAR_CLUB_UPDATE_VERSION,
+    sarRoomView, nextSARRoomView, SAR_ROOM_VIEW_ACTIONS,
+    type SARRoomView,
+    type SARClubState,
+    type SARIntroReaction,
+    type SARNpcPreference,
+} from '../utils/vrWorld/sarClub';
 
 const genLocalId = (p: string) => `${p}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
@@ -72,21 +112,22 @@ const stripSelfName = (text: string | undefined, name: string | undefined): stri
     }
     return text;
 };
-import type { CharacterProfile, UserProfile, VRWorldNovel, VRNovelAnnotation, VRCardMeta, VRRoomId, VRMusicRoomState, CharPlaylistSong, VRGuestbookState, VRGuestbookMessage, VRLetter, ApiPreset, APIConfig } from '../types';
+import type { CharacterProfile, UserProfile, VRWorldNovel, VRWorldNovelSummary, VRCardMeta, VRRoomId, VRMusicRoomState, CharPlaylistSong, VRGuestbookState, VRGuestbookMessage, VRLetter, ApiPreset, APIConfig, DialogueApiConfig } from '../types';
 
 // ============ chibi 形象解析（vrState.chibi → 立绘 → 头像） ============
 import { getChibi } from '../utils/vrWorld/chibi';
+import { HalloweenActions, HalloweenChibi, HalloweenDialogue, HalloweenPumpkins, KanataHalloweenProvider, useKanataHalloween } from './vrWorld/KanataHalloween';
+import type { HalloweenNpc } from '../utils/vrWorld/kanataHalloween';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { trackEvent } from '../utils/analytics';
 import { formatHours } from '../utils/format';
 import TokenImg from '../components/os/TokenImg';
 
-type Tab = 'world' | 'library' | 'settings' | 'api';
+type Tab = 'world' | 'sar' | 'library' | 'settings' | 'api';
 
 interface FeedItem {
     msgId: number; charId: string; charName: string; avatar: string;
     timestamp: number; meta: VRCardMeta; content: string;
-    hidden: boolean; // 对 AI 上下文不可见（归档隐藏起点之前 / 记忆宫殿高水位之前）
 }
 
 // 每个房间的 chibi 站位（百分比坐标，底对齐）
@@ -98,6 +139,7 @@ const ROOM_SLOTS: Record<VRRoomId, { x: number; y: number }[]> = {
     postoffice:[{ x: 28, y: 76 }, { x: 52, y: 78 }, { x: 72, y: 72 }, { x: 42, y: 68 }],
     theater:   [{ x: 30, y: 80 }, { x: 70, y: 80 }, { x: 50, y: 84 }, { x: 40, y: 72 }, { x: 60, y: 72 }],
     signal:    [{ x: 26, y: 78 }, { x: 52, y: 80 }, { x: 74, y: 76 }, { x: 40, y: 70 }, { x: 62, y: 70 }],
+    sar:       [{ x: 24, y: 76 }, { x: 50, y: 80 }, { x: 74, y: 74 }, { x: 38, y: 68 }, { x: 62, y: 68 }],
     cafe:      [{ x: 30, y: 74 }, { x: 54, y: 78 }, { x: 70, y: 72 }],
 };
 
@@ -109,17 +151,33 @@ const IDLE_QUIPS: Record<VRRoomId, string[]> = {
     postoffice: ['给谁写封信呢', '封口、寄出', '翻翻信格', '写点心里话'],
     theater: ['对台词…', '再走一遍', '背词中', '候场'],
     signal: ['接一句…', '在想下一句', '读墙上的诗', '滋啦——信号'],
+    sar: ['看看推演机', '模块说明书…', '去钓鱼吗', '活动记录中'],
     cafe: ['', '', '', ''],
 };
 
 const VRWorldApp: React.FC = () => {
-    const { closeApp, characters, updateCharacter, addToast, registerBackHandler, userProfile, updateUserProfile, apiPresets, apiConfig } = useOS();
+    const halloween = useKanataHalloween();
+    const [halloweenNpc, setHalloweenNpc] = useState<HalloweenNpc | null>(null);
+    const [halloweenCharacter, setHalloweenCharacter] = useState<CharacterProfile | null>(null);
+    const { closeApp, characters, characterGroups, updateCharacter, addToast, registerBackHandler, userProfile, updateUserProfile, apiPresets, apiConfig, groups, realtimeConfig, memoryPalaceConfig } = useOS();
+    useEffect(() => {
+        const flush = () => { void flushFishingDeliveries(characters).then(() => flushMarketReceipts(characters)).catch(() => {}); };
+        flush();
+        window.addEventListener('vr-fishing-market-updated', flush);
+        return () => window.removeEventListener('vr-fishing-market-updated', flush);
+    }, [characters]);
+
     const userName = userProfile?.name || '我';
-    const [tab, setTab] = useState<Tab>('world');
-    const [novels, setNovels] = useState<VRWorldNovel[]>([]);
+    const [tab, setTab] = useState<Tab>(() => sarLaunch.peek() ? 'sar' : 'world');
+    useEffect(() => { sarLaunch.consume(); }, []);
+    const [novels, setNovels] = useState<VRWorldNovelSummary[]>([]);
     const [feed, setFeed] = useState<FeedItem[]>([]);
     const [poBadge, setPoBadge] = useState<{ toSend: number; toCollect: number }>({ toSend: 0, toCollect: 0 });
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string[]>([]);
+    const reloadGeneration = useRef(0);
+    const feedLoadGeneration = useRef(0);
+    useEffect(() => () => { feedLoadGeneration.current++; reloadGeneration.current++; }, []);
 
     // 邮局徽标：本地待寄出/待发送 + 后端待收取的回信（best-effort 探测）
     const refreshPoBadge = useCallback(async () => {
@@ -142,35 +200,178 @@ const VRWorldApp: React.FC = () => {
     }, []);
 
     const [enterRoom, setEnterRoom] = useState<VRRoomId | null>(null);
+    useAppShortcut(ShortcutAppID.VRWorld, intent => {
+        setReaderNovel(null); setReaderJump(null); setShowUpload(false); setShowHelp(false);
+        setShowFishingMarket(null); setSarHubPanel(null); setShowSarModuleShop(false); setShowSarCabinet(false); setShowSarGacha(false); setShowSarDialogue(false); setFamiliarity(null);
+        const id = intent.entryId || 'world';
+        const isTab = ['world', 'library', 'sar', 'settings', 'api'].includes(id);
+        setTab(isTab ? id as Tab : 'world');
+        // iOS 包不带的房间（邮局、信号坠落处）从快捷导航进来时落在世界大厅。
+        setEnterRoom(isTab || !vrRoomInPackage(id as VRRoomId) ? null : id as VRRoomId);
+    });
     const [readerNovel, setReaderNovel] = useState<VRWorldNovel | null>(null);
     const [readerJump, setReaderJump] = useState<{ novel: VRWorldNovel; seg: number } | null>(null);
     const [showUpload, setShowUpload] = useState(false);
     const [chibiEditChar, setChibiEditChar] = useState<CharacterProfile | null>(null);
     const [chibiEditUser, setChibiEditUser] = useState(false); // 用户本人捏 chibi
     const [showHelp, setShowHelp] = useState(false);
+    const [sarState, setSarState] = useState<SARClubState>(() => readSARClubState());
+    useEffect(() => {
+        const sync = () => { const next = readSARClubState(); setSarState(next); if (next.npcPreference === 'hide') { setFamiliarity(null); setShowSarDialogue(false); setShowSarRewindConfirm(false); } };
+        const storage = (event: StorageEvent) => { if (!event.key || event.key === 'vr_sar_club_state_v1') sync(); };
+        window.addEventListener(SAR_NPC_PREFERENCE_EVENT, sync); window.addEventListener('storage', storage);
+        return () => { window.removeEventListener(SAR_NPC_PREFERENCE_EVENT, sync); window.removeEventListener('storage', storage); };
+    }, []);
+    const [sarPromptStep, setSarPromptStep] = useState<'update' | 'preference' | null>(() =>
+        readSARClubState().npcPreference ? null : 'update');
+    const [worldPage, setWorldPage] = useState<0 | 1>(0);
+    const [showSarDialogue, setShowSarDialogue] = useState(false);
+    const [familiarity, setFamiliarity] = useState<{npc:'caian'|'aiven';sceneId?:string}|null>(null);
+    const [showSarGacha, setShowSarGacha] = useState(false);
+    const [showSarCabinet, setShowSarCabinet] = useState(false);
+    const [showSarModuleShop, setShowSarModuleShop] = useState(false);
+    const [sarHubPanel, setSarHubPanel] = useState<SARHubPanel | null>(null);
+    const sarHubBack = useRef<(() => boolean) | null>(null);
+    const [showFishingMarket, setShowFishingMarket] = useState<'water' | 'board' | 'garden' | 'sell' | null>(null);
+    const [sarModuleTargetCharId, setSarModuleTargetCharId] = useState<string | null>(null);
+    const [showSarRewindConfirm, setShowSarRewindConfirm] = useState(false);
+    const [incomingSarModule, setIncomingSarModule] = useState<{ charId: string; charName: string; moduleTitle: string } | null>(null);
+    const sarHandledThisSession = useRef(false);
+    useEffect(() => { if (tab === 'sar') trackSARFeature('room'); }, [tab]);
+    useEffect(() => { if (showSarDialogue || familiarity) trackSARFeature(familiarity?.sceneId ? 'replay' : 'dialogue'); }, [showSarDialogue, familiarity]);
+    useEffect(() => { if (showSarGacha) trackSARFeature('gacha'); }, [showSarGacha]);
+    useEffect(() => { if (showSarCabinet) trackSARFeature('cabinet'); }, [showSarCabinet]);
+    useEffect(() => { if (showSarModuleShop) trackSARFeature('modules'); }, [showSarModuleShop]);
+    useEffect(() => { if (sarHubPanel) trackSARFeature(sarHubPanel); }, [sarHubPanel]);
+    useEffect(() => { if (showFishingMarket) trackSARFeature(showFishingMarket === 'sell' ? 'water' : showFishingMarket); }, [showFishingMarket]);
     // 启用流程：设定 chibi 后回调启用
     const [pendingEnable, setPendingEnable] = useState<string | null>(null);
+    const [libraryCategories, setLibraryCategories] = useState<VRLibraryCategory[]>([]);
+    const [uploadCategoryId, setUploadCategoryId] = useState<string | undefined>();
     const [readingPreferenceCharId, setReadingPreferenceCharId] = useState<string | null>(null);
     const readingPreferenceChar = useMemo(
         () => characters.find(char => char.id === readingPreferenceCharId) || null,
         [characters, readingPreferenceCharId],
     );
 
+    useEffect(() => {
+        const onInstalled = (event: Event) => {
+            const detail = (event as CustomEvent<{ charId?: string; charName?: string; moduleTitle?: string }>).detail;
+            if (!detail?.charId || !detail.charName || !detail.moduleTitle) return;
+            setIncomingSarModule({ charId: detail.charId, charName: detail.charName, moduleTitle: detail.moduleTitle });
+        };
+        window.addEventListener('sar-module-installed-on-user', onInstalled);
+        return () => window.removeEventListener('sar-module-installed-on-user', onInstalled);
+    }, []);
+
     // 初次进入彼方：自动弹出玩法说明（看过一次后不再自动弹）
     useEffect(() => {
+        // 新版 SAR 选择优先展示；本次选完先让用户进入 SAR，通用玩法说明留到下次进入。
+        if (sarPromptStep || sarHandledThisSession.current) return;
         try {
             if (!localStorage.getItem('vr_help_seen')) {
                 setShowHelp(true);
                 localStorage.setItem('vr_help_seen', '1');
             }
         } catch { /* ignore */ }
+    }, [sarPromptStep]);
+
+    const chooseSarNpcPreference = useCallback((preference: SARNpcPreference) => {
+        sarHandledThisSession.current = true;
+        const next = patchSARClubState({
+            npcPreference: preference,
+            updateSeenVersion: SAR_CLUB_UPDATE_VERSION,
+        });
+        setSarState(next);
+        setSarPromptStep(null);
+        trackEvent('选择彼方活动室NPC', { preference });
+        if (preference === 'show') {
+            setTab('sar');
+        }
     }, []);
 
-    const loadNovels = useCallback(async () => setNovels(await DB.getVRNovels()), []);
+    const changeSarNpcPreference = useCallback((preference: SARNpcPreference) => {
+        const next = patchSARClubState({ npcPreference: preference, updateSeenVersion: SAR_CLUB_UPDATE_VERSION });
+        setSarState(next);
+        trackEvent('切换彼方活动室NPC', { preference });
+        if (preference === 'show') {
+            setTab('sar');
+            addToast?.('凯恩与艾文已来到活动室', 'success');
+        } else {
+            setShowSarDialogue(false);
+            addToast?.('NPC 与相关内容已关闭，进度已保留', 'success');
+        }
+    }, [addToast]);
+
+    const completeSarIntro = useCallback((reaction?: SARIntroReaction) => {
+        const next = patchSARClubState({ caianMet: true, introReaction: reaction });
+        setSarState(next);
+        setShowSarDialogue(false);
+        trackEvent('完成凯恩初次见面', { reaction: reaction || 'unknown' });
+    }, []);
+
+    const rewindSarIntro = useCallback(() => {
+        const next = rewindSARIntro();
+        setSarState(next);
+        setShowSarDialogue(false);
+        setShowSarRewindConfirm(false);
+        trackEvent('回档凯恩初次见面');
+        if (next.npcPreference === 'show') {
+            setTab('sar');
+            addToast?.('已回档至与凯恩初次见面前', 'success');
+        } else {
+            addToast?.('剧情已回档；重新显示 NPC 后即可重看', 'success');
+        }
+    }, [addToast]);
+
+    // 网页游戏验证钩子：彼方是 DOM 场景而非 canvas，仍暴露当前可交互状态供自动化读取。
+    useEffect(() => {
+        if (showFishingMarket || sarHubPanel || familiarity) return; // 子水域拥有自己的游戏时钟与验证状态。
+        const target = window as Window & {
+            render_game_to_text?: () => string;
+            advanceTime?: (ms: number) => void;
+        };
+        const renderState = () => JSON.stringify({
+            mode: 'vr-world',
+            coordinateSystem: 'DOM viewport; origin top-left; x right; y down',
+            tab,
+            loading,
+            room: enterRoom,
+            overlays: {
+                sarUpdate: sarPromptStep,
+                caianDialogue: showSarDialogue,
+                sarGacha: showSarGacha,
+                sarCabinet: showSarCabinet,
+                sarModuleShop: showSarModuleShop,
+                fishingMarket: showFishingMarket,
+                help: showHelp,
+            },
+            sar: {
+                npcPreference: sarState.npcPreference,
+                caianMet: sarState.caianMet,
+                labelsHidden: !!sarState.labelsHidden,
+                roomView: sarRoomView(sarState),
+                worldPage,
+            },
+        });
+        const advanceTime = (_ms: number) => { /* DOM 事件没有独立游戏时钟 */ };
+        target.render_game_to_text = renderState;
+        target.advanceTime = advanceTime;
+        return () => {
+            if (target.render_game_to_text === renderState) delete target.render_game_to_text;
+            if (target.advanceTime === advanceTime) delete target.advanceTime;
+        };
+    }, [familiarity, sarHubPanel, tab, loading, enterRoom, sarPromptStep, showSarDialogue, showSarGacha, showSarCabinet, showSarModuleShop, showFishingMarket, showHelp, sarState, worldPage]);
+
+    const loadNovels = useCallback(async () => {
+        const [books, categories] = await Promise.all([DB.getVRNovelSummaries(), DB.getVRLibraryCategories()]);
+        setNovels(books); setLibraryCategories(categories);
+    }, []);
     const loadFeed = useCallback(async () => {
+        const generation = ++feedLoadGeneration.current;
         const items: FeedItem[] = [];
         for (const c of characters) {
-            // 彼方动态取数走 getVRCardsByCharId：全量捞该角色的 vr_card，不受"最近 N 条窗口"、
+            // 首页只展示最近 50 条动态，按角色限量读取；不受聊天的"最近 N 条窗口"、
             // 记忆宫殿高水位线（mp_lastMsgId_<charId>）、归档隐藏起点（hideBeforeMessageId）影响。
             // 这些机制只管「LLM 上下文能不能看到」——而彼方动态是用户自己的浏览界面，
             // 只要消息还在 IndexedDB 里就该一直能看到：
@@ -178,38 +379,45 @@ const VRWorldApp: React.FC = () => {
             //   · 角色记忆归档把旧聊天标记为"对 AI 隐藏" → 这些动态依旧存在，用户仍要能回看；
             //   · 聊天攒多了把旧 vr_card 挤出最近窗口 → 不该因此从动态流消失。
             // （清空聊天会真删消息，删掉就没了——那是预期行为，逻辑不变。）
-            const msgs = await DB.getVRCardsByCharId(c.id);
-            // 「对 AI 不可见」判定：归档隐藏起点（hideBeforeMessageId，m.id < 它即隐藏）
-            // 或记忆宫殿高水位（mp_lastMsgId，m.id <= 它即被向量记忆替代）。
-            // 两者都让 LLM 读不到原文——动态本身仍在，只是上下文看不到，UI 里暗显并标「已隐藏」。
-            const hideBefore = (c as any).hideBeforeMessageId || 0;
-            let mpHwm = 0;
-            try { mpHwm = parseInt(localStorage.getItem(`mp_lastMsgId_${c.id}`) || '0', 10) || 0; } catch { /* ignore */ }
-            const hiddenCut = Math.max(hideBefore - 1, mpHwm); // m.id <= hiddenCut ⇒ 对 AI 不可见
+            const msgs = await DB.getVRCardsByCharId(c.id, 50, m => !m.metadata?.userBoardPost);
+            if (generation !== feedLoadGeneration.current) return;
+            if (!msgs.length) continue;
             for (const m of msgs) {
                 // 用户在留言簿的发言会广播进每个角色的 vr_card（供 LLM 上下文用），
                 // 但它不是"角色自己的动态"——不进动态流，也不当作 chibi 气泡。
                 if (!m.metadata?.userBoardPost) {
-                    items.push({ msgId: m.id, charId: c.id, charName: c.name, avatar: c.avatar, timestamp: m.timestamp, meta: m.metadata as VRCardMeta, content: m.content, hidden: m.id <= hiddenCut });
+                    items.push({ msgId: m.id, charId: c.id, charName: c.name, avatar: c.avatar, timestamp: m.timestamp, meta: m.metadata as VRCardMeta, content: m.content });
                 }
             }
+            items.sort((a, b) => b.timestamp - a.timestamp);
+            items.length = Math.min(items.length, 50);
         }
+        if (generation !== feedLoadGeneration.current) return;
         items.sort((a, b) => b.timestamp - a.timestamp);
         setFeed(items.slice(0, 50));
     }, [characters]);
 
     const reloadAll = useCallback(async () => {
-        setLoading(true);
-        await Promise.all([loadNovels(), loadFeed()]);
+        // Background refresh must not unmount the library and reset its filter/selection.
+        // Initial loading is already true until the first load finishes.
+        const generation = ++reloadGeneration.current;
+        const results = await Promise.allSettled([loadNovels(), loadFeed()]);
+        if (generation !== reloadGeneration.current) return;
+        setLoadError(results.flatMap((result, index) => result.status === 'rejected' ? [index === 0 ? '书库' : '动态'] : []));
         setLoading(false);
     }, [loadNovels, loadFeed]);
 
     useEffect(() => { void reloadAll(); void refreshPoBadge(); }, [reloadAll, refreshPoBadge]);
     useEffect(() => {
         const handler = () => { void reloadAll(); void refreshPoBadge(); };
+        const onAnnUpdated = () => { void loadFeed(); };
         window.addEventListener('vr-session-done', handler);
-        return () => window.removeEventListener('vr-session-done', handler);
-    }, [reloadAll, refreshPoBadge]);
+        window.addEventListener(VR_ANNOTATIONS_UPDATED, onAnnUpdated);
+        return () => {
+            window.removeEventListener('vr-session-done', handler);
+            window.removeEventListener(VR_ANNOTATIONS_UPDATED, onAnnUpdated);
+        };
+    }, [reloadAll, refreshPoBadge, loadFeed]);
     // 离开房间（可能在邮局操作过）后刷新徽标
     useEffect(() => { if (enterRoom === null) void refreshPoBadge(); }, [enterRoom, refreshPoBadge]);
 
@@ -225,14 +433,14 @@ const VRWorldApp: React.FC = () => {
         for (const c of characters) {
             if (c.vrState?.enabled) {
                 const room = c.vrState.currentRoom || 'library';
-                (map[room] ||= []).push(c);
+                if(room!=='sar'||isSARActivityOccupant(c))(map[room] ||= []).push(c);
             }
         }
         // 用户本人接入彼方且设了 chibi → 作为伪 occupant 站进自己挂着的房间
         const uv = userProfile?.vrState;
         if (uv?.enabled && uv.chibi?.img) {
             const room = uv.currentRoom || 'guestbook';
-            const pseudo = { id: 'user', name: userName, avatar: userProfile?.avatar || '', vrState: { enabled: true, intervalMinutes: 0, currentRoom: room, chibi: uv.chibi } } as unknown as CharacterProfile;
+            const pseudo = { id: 'user', name: userName, avatar: userProfile?.avatar || '', vrState: { enabled: true, intervalMinutes: 0, currentRoom: room, sarActivity:/钓鱼|垂钓/.test(uv.activity||'')?'fishing':undefined, chibi: uv.chibi, title: uv.title } } as unknown as CharacterProfile;
             (map[room] ||= []).push(pseudo);
         }
         return map;
@@ -242,6 +450,18 @@ const VRWorldApp: React.FC = () => {
 
     // 返回键：有弹层先关弹层（阅读器/房间/上传/捏人），而不是直接退回桌面
     useEffect(() => registerBackHandler(() => {
+        if (halloweenNpc) { setHalloweenNpc(null); return true; }
+        if (halloweenCharacter) { setHalloweenCharacter(null); return true; }
+        if (closeSARFacilityGuide()) return true;
+        if (showSarRewindConfirm) { setShowSarRewindConfirm(false); return true; }
+        if (familiarity && chibiEditUser) { setChibiEditUser(false); return true; }
+        if (familiarity) { setFamiliarity(null); return true; }
+        if (sarHubPanel) { if (!sarHubBack.current?.()) setSarHubPanel(null); return true; }
+        if (showFishingMarket) { setShowFishingMarket(null); return true; }
+        if (showSarModuleShop) { setShowSarModuleShop(false); setSarModuleTargetCharId(null); return true; }
+        if (showSarCabinet) { setShowSarCabinet(false); return true; }
+        if (showSarGacha) { setShowSarGacha(false); return true; }
+        if (showSarDialogue) { setShowSarDialogue(false); return true; }
         if (readingPreferenceCharId) { setReadingPreferenceCharId(null); return true; }
         if (chibiEditChar) { setChibiEditChar(null); setPendingEnable(null); return true; }
         if (chibiEditUser) { setChibiEditUser(false); return true; }
@@ -249,23 +469,35 @@ const VRWorldApp: React.FC = () => {
         if (readerJump) { setReaderJump(null); return true; }
         if (readerNovel) { setReaderNovel(null); return true; }
         if (enterRoom) { setEnterRoom(null); return true; }
+        if (tab === 'sar') { setTab('world'); return true; }
         return false; // 无弹层 → 交回默认（关闭 App）
-    }), [registerBackHandler, readingPreferenceCharId, chibiEditChar, chibiEditUser, showUpload, readerJump, readerNovel, enterRoom]);
+    }), [registerBackHandler, halloweenNpc, halloweenCharacter, tab, familiarity, sarHubPanel, showFishingMarket, showSarModuleShop, showSarCabinet, showSarGacha, showSarRewindConfirm, showSarDialogue, readingPreferenceCharId, chibiEditChar, chibiEditUser, showUpload, readerJump, readerNovel, enterRoom]);
 
     // 从动态/批注点回原文：peek 模式打开阅读器跳到该段，不动用户书签
+    const readerLoadGeneration = useRef(0);
+    useEffect(() => () => { readerLoadGeneration.current++; }, []);
+    const openNovel = useCallback(async (novelId: string, segIdx?: number) => {
+        const generation = ++readerLoadGeneration.current;
+        try {
+            const novel = await DB.getVRNovel(novelId);
+            if (generation !== readerLoadGeneration.current) return;
+            if (!novel) { addToast?.('这本书已不存在，请刷新书库', 'info'); return; }
+            if (segIdx === undefined) setReaderNovel(novel);
+            else setReaderJump({ novel, seg: segIdx });
+        } catch {
+            if (generation === readerLoadGeneration.current) addToast?.('书籍载入失败，请重试', 'error');
+        }
+    }, [addToast]);
     const jumpToAnnotation = useCallback((novelId: string | undefined, segIdx: number) => {
-        if (!novelId) return;
-        const n = novels.find(x => x.id === novelId);
-        if (n) setReaderJump({ novel: n, seg: segIdx });
-    }, [novels]);
+        if (novelId) void openNovel(novelId, segIdx);
+    }, [openNovel]);
 
     // 用户在留言簿发言：落墙 + 以小卡片广播给所有接入彼方的角色私聊
     const onUserBoardPost = useCallback(async (content: string, replyTo?: VRGuestbookMessage) => {
         const t = content.trim();
         if (!t) return;
-        const board = (await DB.getVRGuestbook()) || { id: 'board', messages: [], updatedAt: Date.now() };
         const id = `gb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-        board.messages = [...board.messages, {
+        await DB.appendVRGuestbookMessages([{
             id,
             authorId: 'user',
             authorName: userName,
@@ -273,9 +505,7 @@ const VRWorldApp: React.FC = () => {
             replyToId: replyTo?.id,
             replyToName: replyTo?.authorName,
             createdAt: Date.now(),
-        }];
-        board.updatedAt = Date.now();
-        await DB.saveVRGuestbook(board);
+        }]);
         const activity = replyTo
             ? `${userName} 在留言墙上回复 ${replyTo.authorName}：${t}`
             : `${userName} 在留言墙上发了：${t}`;
@@ -328,9 +558,10 @@ const VRWorldApp: React.FC = () => {
 
     // 启用某角色（带 chibi 设定门槛）
     const enableChar = (char: CharacterProfile) => {
-        const interval = char.vrState?.intervalMinutes || VR_DEFAULT_INTERVAL_MIN;
-        updateCharacter(char.id, { vrState: { ...(char.vrState || {}), enabled: true, intervalMinutes: interval } });
-        VRScheduler.start(char.id, interval);
+        const vrState = joinVRState(char.vrState);
+        updateCharacter(char.id, { vrState });
+        if (allowsAutomaticVR(vrState)) VRScheduler.start(char.id, vrState.intervalMinutes);
+        else VRScheduler.stop(char.id);
         trackEvent('开启角色接入彼方', { action: 'enable' });
     };
     const requestEnable = (char: CharacterProfile) => {
@@ -344,31 +575,32 @@ const VRWorldApp: React.FC = () => {
     };
 
     return (
-        <div className="h-full w-full flex flex-col text-white relative overflow-hidden"
+        <div className={`h-full w-full flex flex-col text-white relative overflow-hidden ${tab === 'sar' ? 'vr-sar-light' : ''}`}
             style={{ background: 'radial-gradient(130% 90% at 50% -15%, #20283f 0%, #141a2c 38%, #0a0d18 72%, #05060d 100%)' }}>
             <VRStyleTag />
             {/* 极光辉光 */}
-            <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            <div className="vr-aurora pointer-events-none absolute inset-0 overflow-hidden">
                 <div className="absolute -top-1/4 -left-1/4 w-[80%] h-[60%] rounded-full"
                     style={{ background: 'radial-gradient(circle, rgba(120,150,230,.20), transparent 70%)', filter: 'blur(44px)', animation: 'vraurora 15s ease-in-out infinite' }} />
                 <div className="absolute top-1/3 -right-1/4 w-[72%] h-[56%] rounded-full"
                     style={{ background: 'radial-gradient(circle, rgba(130,212,200,.15), transparent 70%)', filter: 'blur(50px)', animation: 'vraurora 19s ease-in-out infinite reverse' }} />
             </div>
             {/* 星尘 */}
-            <div className="pointer-events-none absolute inset-0"
+            <div className="vr-stars pointer-events-none absolute inset-0"
                 style={{ backgroundImage: 'radial-gradient(1px 1px at 18% 28%, rgba(255,255,255,.7), transparent), radial-gradient(1px 1px at 68% 18%, rgba(200,215,255,.6), transparent), radial-gradient(1px 1px at 82% 58%, rgba(230,220,255,.5), transparent), radial-gradient(1px 1px at 38% 72%, rgba(210,225,255,.5), transparent), radial-gradient(1.5px 1.5px at 52% 42%, rgba(255,255,255,.55), transparent)', animation: 'vrtwinkle 7s ease-in-out infinite' }} />
 
             {/* 顶栏 —— 外壳不再统一加 safe-area padding，这里用 --chrome-top 让开
                 安全区 + SullyOS 状态栏（时间/电量），退出键落在其下方，不再怼到时钟上面。 */}
-            <div className="relative flex items-center gap-2.5 px-5 pb-2.5 shrink-0 z-10" style={{ paddingTop: VR_TOP }}>
+            {tab !== 'sar' && <>
+            <div className="vr-topbar relative flex items-center gap-2.5 px-5 pb-2.5 shrink-0 z-10" style={{ paddingTop: VR_TOP }}>
                 <button onClick={closeApp} className="p-1.5 -ml-1.5 rounded-full text-white/65 active:bg-white/10"><ArrowLeft size={21} weight="regular" /></button>
                 <div className="flex items-center gap-2">
                     <Planet size={17} weight="light" className="text-indigo-100/90" style={{ filter: 'drop-shadow(0 0 7px rgba(165,185,255,.7))' }} />
-                    <span className="text-[22px] tracking-[0.42em] pl-1"
+                    <span className="vr-brand text-[22px] tracking-[0.42em] pl-1"
                         style={{ fontFamily: `'Noto Serif SC',serif`, fontWeight: 300, background: 'linear-gradient(100deg,#dcd4ff,#fff,#c2ece6)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', filter: 'drop-shadow(0 0 10px rgba(185,185,255,.35))' }}>彼方</span>
                 </div>
                 <span className="ml-auto text-[10.5px] tracking-[0.12em] text-white/45 font-light">
-                    {enabledCount > 0 ? `${enabledCount} 位漫游其中` : '尚无人接入'}
+                    {enabledCount > 0 ? `${enabledCount} 位已接入` : '尚无人接入'}
                 </span>
                 <button onClick={() => setShowHelp(true)} aria-label="玩法说明"
                     className="ml-2.5 h-7 w-7 rounded-full flex items-center justify-center text-white/70 active:bg-white/10 shrink-0"
@@ -378,9 +610,9 @@ const VRWorldApp: React.FC = () => {
             </div>
 
             {/* Tab — 发丝下划线 */}
-            <div className="relative flex px-5 gap-6 shrink-0 z-10 pb-px">
-                {([['world', '世界'], ['library', '书库'], ['settings', '接入'], ['api', 'API']] as [Tab, string][]).map(([t, label]) => (
-                    <button key={t} onClick={() => { setTab(t); trackEvent('切换彼方顶部标签', { tab: t }); }} className="relative pb-2 text-[13.5px] tracking-[0.22em] transition-colors"
+            <div className="vr-tabs relative flex px-4 gap-3 sm:px-5 sm:gap-5 shrink-0 z-10 pb-px">
+                {([['world', '世界'], ['sar', 'SAR'], ['library', '书库'], ['settings', '角色接入'], ['api', 'API']] as [Tab, string][]).map(([t, label]) => (
+                    <button key={t} aria-current={tab === t ? 'page' : undefined} onClick={() => { setTab(t); if (t === 'sar' && userProfile?.vrState?.enabled) updateUserProfile({vrState:{...userProfile.vrState,currentRoom:'sar',activity:userProfile.vrState.activity || '在 SAR 活动室闲逛',updatedAt:Date.now()}}); trackEvent('切换彼方顶部标签', { tab: t }); }} className="relative shrink-0 whitespace-nowrap pb-2 text-[13.5px] tracking-[0.12em] sm:tracking-[0.22em] transition-colors"
                         style={{ fontFamily: `'Noto Serif SC',serif`, color: tab === t ? 'rgba(255,255,255,.95)' : 'rgba(255,255,255,.38)' }}>
                         {label}
                         {tab === t && <span className="absolute -bottom-px left-1/2 -translate-x-1/2 w-5 h-px"
@@ -390,17 +622,36 @@ const VRWorldApp: React.FC = () => {
                 <div className="absolute bottom-0 left-5 right-5 h-px" style={{ background: 'linear-gradient(90deg,transparent,rgba(255,255,255,.09),transparent)' }} />
             </div>
 
+            </>}
+
             {/* 滚动容器不同于浮动 dock：滚到底时最后一条内容贴 viewport bottom = 屏幕底，必须 + safe-bottom 让位 home 条，否则翻页按钮被压（即原 #158 报的问题）。 */}
-            <div className="relative flex-1 overflow-y-auto vr-reader-scroll px-4 z-10" style={{ paddingTop: '1rem', paddingBottom: `calc(1rem + ${VR_SAFE_BOTTOM})` }}>
-                {loading ? (
+            <div className="vr-world-scroll relative flex-1 overflow-y-auto vr-reader-scroll px-4 z-10" style={{ paddingTop: '1rem', paddingBottom: `calc(1rem + ${VR_SAFE_BOTTOM})` }}>
+                {loading && <p role="status" className="px-5 py-2 text-center text-xs text-white/40">正在读取本地书库与动态，其他功能可先使用。</p>}
+                {loadError.length > 0 && <div role="alert" className="px-5 py-3 text-center text-xs text-white/70">
+                    {loadError.join('、')}读取未完成，请重试；持续失败时请关闭其他糯米机页面后重新打开。无需清理记忆或角色数据。
+                    <button className="ml-3 underline" onClick={() => void reloadAll()}>重新载入</button>
+                </div>}
+                {loading && tab === 'library' ? (
                     <div className="text-center text-white/40 text-[13px] tracking-[0.2em] py-12" style={{ fontFamily: `'Noto Serif SC',serif` }}>载入彼方…</div>
+                ) : tab === 'sar' ? (
+                    <SARWorldPage occupants={occupantsByRoom.sar || []} npcEnabled={sarState.npcPreference === 'show'} caianMet={sarState.caianMet}
+                        roomView={sarRoomView(sarState)} onToggleLabels={() => {const view=nextSARRoomView(sarRoomView(sarState));setSarState(patchSARClubState({roomView:view,labelsHidden:view==='text-hidden'}));}}
+                        onTalkToCaian={() => halloween.active && !halloween.state.completed.includes('caian') ? setHalloweenNpc('caian') : sarState.caianMet ? setFamiliarity({npc:'caian'}) : setShowSarDialogue(true)} onTalkToAiven={() => halloween.active && !halloween.state.completed.includes('aiven') ? setHalloweenNpc('aiven') : setFamiliarity({npc:'aiven'})}
+                        onSelectCharacter={char => { if (halloween.active) { setHalloweenCharacter(char); return; } setSarModuleTargetCharId(char.id); setShowSarModuleShop(true); }}
+                        onOpenGacha={() => setShowSarGacha(true)} onOpenCabinet={() => setShowSarCabinet(true)}
+                        onOpenModuleShop={() => setShowSarModuleShop(true)} onOpenFishingMarket={setShowFishingMarket}
+                        onOpenSarSettings={() => setSarHubPanel('settings')} onOpenSarWarehouse={() => setSarHubPanel('warehouse')}
+                        onBackPage={() => setTab('world')}/>
                 ) : tab === 'world' ? (
                     <WorldView occupantsByRoom={occupantsByRoom} feed={feed} novelCount={novels.length} poBadge={poBadge}
                         onEnterRoom={setEnterRoom} onGoLibrary={() => setTab('library')} onJump={jumpToAnnotation}
-                        onDeleteFeed={onDeleteFeed} onDeleteFeedMany={onDeleteFeedMany} />
+                        onDeleteFeed={onDeleteFeed} onDeleteFeedMany={onDeleteFeedMany}
+                        roomPage={worldPage} onRoomPageChange={setWorldPage}/>
                 ) : tab === 'library' ? (
-                    <LibraryView novels={novels} characters={characters} onOpen={setReaderNovel}
-                        onAdd={() => { setShowUpload(true); trackEvent('打开小说上架弹窗'); }}
+                    <LibraryView novels={novels} categories={libraryCategories} characters={characters} onOpen={novel => { void openNovel(novel.id); }}
+                        onEdit={async edit => { await DB.editVRLibrary(edit); await loadNovels(); }}
+                        onPreference={char => setReadingPreferenceCharId(char.id)}
+                        onAdd={categoryId => { setUploadCategoryId(categoryId); setShowUpload(true); trackEvent('打开小说上架弹窗'); }}
                         onDelete={async (id) => { await DB.deleteVRNovel(id); await loadNovels(); addToast?.('已删除', 'success'); }} />
                 ) : tab === 'settings' ? (
                     <div className="space-y-3">
@@ -416,34 +667,94 @@ const VRWorldApp: React.FC = () => {
                 )}
             </div>
 
+            {sarHubPanel && userProfile && <SARHubPanels backRef={sarHubBack} panel={sarHubPanel} onClose={() => setSarHubPanel(null)} npcEnabled={sarState.npcPreference === 'show'} onChangeNpc={changeSarNpcPreference} caianMet={sarState.caianMet} onRequestRewind={()=>setShowSarRewindConfirm(true)} userProfile={userProfile} characters={characters} onOpenFamiliarity={(npc,sceneId)=>setFamiliarity({npc,sceneId})}/>}
+            {familiarity && sarState.npcPreference === 'show' && <SARFamiliarityDialog key={`${familiarity.npc}:${familiarity.sceneId||'today'}`} {...familiarity} onClose={()=>setFamiliarity(null)} onEditUserChibi={()=>setChibiEditUser(true)} onSellFish={()=>{setFamiliarity(null);setShowFishingMarket('sell');}}/>}
             {/* 进入房间场景 */}
             {enterRoom && (
                 <RoomScene roomId={enterRoom} occupants={occupantsByRoom[enterRoom] || []}
                     latestByChar={latestByChar} onClose={() => setEnterRoom(null)} onJump={jumpToAnnotation}
-                    characters={characters} userName={userName} onUserBoardPost={onUserBoardPost} addToast={addToast} />
+                    characters={characters} userName={userName} onUserBoardPost={onUserBoardPost} addToast={addToast}
+                    onUseModule={(character) => {
+                        setSarModuleTargetCharId(character.id);
+                        setShowSarModuleShop(true);
+                    }} />
             )}
+            {sarPromptStep && (
+                <SARUpdateModal step={sarPromptStep} onContinue={() => setSarPromptStep('preference')} onChoose={chooseSarNpcPreference} />
+            )}
+            {halloweenNpc && sarState.npcPreference === 'show' && <HalloweenDialogue key={halloweenNpc} npc={halloweenNpc} userName={userName} onClose={() => setHalloweenNpc(null)}/>}
+            {halloweenCharacter && halloween.active && <div className="fixed inset-0 z-[550] flex items-end bg-black/50" role="presentation" onClick={() => setHalloweenCharacter(null)}><section role="dialog" aria-modal="true" aria-label={`${halloweenCharacter.name}的万圣节`} className="w-full rounded-t-2xl p-5 text-white bg-[#1a2236]" style={{ paddingBottom: vrBottomPad('1rem') }} onClick={e => e.stopPropagation()}><div className="flex items-center justify-between"><strong>{halloweenCharacter.name}</strong><button className="p-3" onClick={() => setHalloweenCharacter(null)} aria-label="关闭角色弹窗"><X size={20}/></button></div><HalloweenActions actorId={halloweenCharacter.id} name={halloweenCharacter.name}/><button className="mt-3 min-h-[44px] w-full" onClick={() => { setSarModuleTargetCharId(halloweenCharacter.id); setShowSarModuleShop(true); setHalloweenCharacter(null); }}>抓住 TA · 使用模块</button></section></div>}
+            {showSarDialogue && sarState.npcPreference === 'show' && (
+                <SARCaianDialogue onClose={() => setShowSarDialogue(false)} onComplete={completeSarIntro} />
+            )}
+            {showSarGacha && <SARGachaOverlay onClose={() => setShowSarGacha(false)} />}
+            {showSarCabinet && userProfile && (
+                <SARAssemblyCabinetOverlay onClose={() => setShowSarCabinet(false)} characters={characters} characterGroups={characterGroups}
+                    apiConfig={apiConfig} userProfile={userProfile} groups={groups} realtimeConfig={realtimeConfig} />
+            )}
+            {showSarModuleShop && (
+                <SARModuleShopOverlay
+                    npcEnabled={sarState.npcPreference === 'show'}
+                    initialTargetCharacterId={sarModuleTargetCharId}
+                    onClose={() => { setShowSarModuleShop(false); setSarModuleTargetCharId(null); }}
+                />
+            )}
+            {showFishingMarket==='garden' && userProfile && <React.Suspense fallback={<div className="fixed inset-0 z-[390] grid place-items-center bg-[#f2eee3] text-[#65785c]">箱庭正在打开…</div>}><DinosaurGarden userProfile={userProfile} characters={characters} onClose={()=>setShowFishingMarket(null)} onCharacterTrip={async char=>{
+                const {runVRSession}=await import('../utils/vrWorld/runSession');return runVRSession({char,characters,userProfile,groups,apiConfig,realtimeConfig,memoryPalaceConfig,updateCharacter,updateUserProfile,forcedRoom:'sar',forcedSARActivity:'garden',manual:true});
+            }}/></React.Suspense>}
+            {showFishingMarket && showFishingMarket!=='garden' && userProfile && (
+                <FishingMarketOverlay apiConfig={apiConfig} key={showFishingMarket} initialEntry={showFishingMarket} characters={characters} userProfile={userProfile} realtimeConfig={realtimeConfig}
+                    addToast={addToast} onClose={() => setShowFishingMarket(null)} onOpenGarden={()=>setShowFishingMarket('garden')}
+                    onCharacterTrip={async (char, mode) => {
+                        const { runVRSession } = await import('../utils/vrWorld/runSession');
+                        return runVRSession({ char, characters, userProfile, groups, apiConfig, realtimeConfig, memoryPalaceConfig,
+                            updateCharacter, updateUserProfile, forcedRoom: 'sar', forcedSARActivity: mode, manual: true });
+                    }} />
+            )}
+            {incomingSarModule && (() => {
+                const source = characters.find(character => character.id === incomingSarModule.charId);
+                return (
+                    <div className="fixed inset-0 z-[620] grid place-items-center bg-[#03070b]/75 px-8 backdrop-blur-md" role="dialog" aria-modal="true" aria-label="角色对你装载了模块">
+                        <style>{`@keyframes sar-user-approach{0%{opacity:0;transform:translateX(-52px) scale(.78)}65%{opacity:1;transform:translateX(0) scale(1.04)}100%{transform:none}}@keyframes sar-user-chip{0%{opacity:0;transform:translate(72px,-45px) rotate(45deg)}55%{opacity:1;transform:translate(28px,-10px) rotate(45deg)}100%{opacity:0;transform:translate(12px,0) rotate(45deg) scale(.3)}}`}</style>
+                        <section className="w-full max-w-[330px] border border-emerald-100/20 bg-[#101b20] px-5 py-6 text-center shadow-[0_22px_80px_rgba(0,0,0,.65)]">
+                            <div className="relative mx-auto grid h-36 w-48 place-items-center">
+                                <div className="h-20 w-20 overflow-hidden rounded-full border border-emerald-100/30 bg-white/10 shadow-[0_0_36px_rgba(120,220,205,.2)]" style={{ animation: 'sar-user-approach .75s cubic-bezier(.2,.8,.2,1) both' }}>
+                                    {source?.avatar ? <TokenImg value={source.avatar} alt={source.name} className="h-full w-full object-cover" /> : <span className="grid h-full place-items-center text-2xl text-white/80">{incomingSarModule.charName[0]}</span>}
+                                </div>
+                                <span className="absolute grid h-8 w-8 place-items-center border border-emerald-100/50 bg-emerald-900/70 text-emerald-100" style={{ animation: 'sar-user-chip .95s cubic-bezier(.2,.8,.2,1) both', transform: 'rotate(45deg)' }}><Sparkle size={14} /></span>
+                            </div>
+                            <div className="text-[8px] tracking-[.28em] text-emerald-100/45">MODULE INSTALLED</div>
+                            <h2 className="mt-2 text-[18px] tracking-[.08em] text-white/90" style={{ fontFamily: `'Noto Serif SC',serif` }}>{incomingSarModule.charName} 对你使用了模块</h2>
+                            <p className="mt-2 text-[11px] leading-relaxed text-white/55">「{incomingSarModule.moduleTitle}」将在接下来 5 次成功互动中改变你的外显表达，真实意图不会被覆盖。</p>
+                            <button type="button" className="mt-5 w-full border border-emerald-100/20 bg-emerald-300/10 py-2.5 text-[11px] text-emerald-50" onClick={() => setIncomingSarModule(null)}>我知道了</button>
+                        </section>
+                    </div>
+                );
+            })()}
+            <ConfirmDialog zIndex={500} open={showSarRewindConfirm} title="回档凯恩初次见面？"
+                message="会清除这段初见剧情的完成记录，让凯恩重新出现感叹号。更新公告和 NPC 显示偏好不会改变。"
+                confirmText="确认回档" onConfirm={rewindSarIntro} onCancel={() => setShowSarRewindConfirm(false)} />
             {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
             {readingPreferenceChar && (
                 <NovelPreferenceModal
+                    key={readingPreferenceChar.id}
                     char={readingPreferenceChar}
                     novels={novels}
+                    categories={libraryCategories}
                     onClose={() => setReadingPreferenceCharId(null)}
-                    onSave={(novelIds) => {
-                        const current = readingPreferenceChar.vrState || { enabled: false, intervalMinutes: VR_DEFAULT_INTERVAL_MIN };
-                        updateCharacter(readingPreferenceChar.id, {
-                            vrState: { ...current, preferredNovelIds: novelIds.length > 0 ? novelIds : undefined },
-                        });
-                        addToast?.(novelIds.length > 0
-                            ? `已为 ${readingPreferenceChar.name} 优先选择 ${novelIds.length} 本书`
-                            : `${readingPreferenceChar.name} 将从全书库自动轮换`, 'success');
+                    onSave={preference => {
+                        updateCharacter(readingPreferenceChar.id, latest => ({
+                            vrState: { ...(latest.vrState || { enabled: false, intervalMinutes: VR_DEFAULT_INTERVAL_MIN }), ...preference },
+                        }));
+                        addToast?.('阅读偏好已保存', 'success');
                         setReadingPreferenceCharId(null);
                     }}
                 />
             )}
-            {readerNovel && <ReaderModal novel={readerNovel} characters={characters} onClose={() => setReaderNovel(null)} />}
-            {readerJump && <ReaderModal novel={readerJump.novel} characters={characters} initialSeg={readerJump.seg} peek onClose={() => setReaderJump(null)} />}
+            {readerNovel && <VRNovelReader novel={readerNovel} characters={characters} addToast={addToast} onClose={() => setReaderNovel(null)} />}
+            {readerJump && <VRNovelReader novel={readerJump.novel} characters={characters} initialSeg={readerJump.seg} peek addToast={addToast} onClose={() => setReaderJump(null)} />}
             {showUpload && (
-                <UploadModal onClose={() => setShowUpload(false)}
+                <UploadModal categories={libraryCategories} initialCategoryId={uploadCategoryId} onClose={() => setShowUpload(false)}
                     onCommit={async (novel) => {
                         await DB.saveVRNovel(novel); await loadNovels(); setShowUpload(false);
                         addToast?.(`《${novel.title}》已上架（${novel.segments.length} 段）`, 'success');
@@ -460,10 +771,10 @@ const VRWorldApp: React.FC = () => {
                         setChibiEditChar(null);
                         if (wasPending) {
                             setPendingEnable(null);
-                            // 用最新 interval 启用
-                            const interval = charSnap.vrState?.intervalMinutes || VR_DEFAULT_INTERVAL_MIN;
-                            updateCharacter(charSnap.id, { vrState: { ...(charSnap.vrState || {}), chibi, enabled: true, intervalMinutes: interval } });
-                            VRScheduler.start(charSnap.id, interval);
+                            const vrState = { ...joinVRState(charSnap.vrState), chibi };
+                            updateCharacter(charSnap.id, { vrState });
+                            if (allowsAutomaticVR(vrState)) VRScheduler.start(charSnap.id, vrState.intervalMinutes);
+                            else VRScheduler.stop(charSnap.id);
                             addToast?.(`${charSnap.name} 已接入彼方`, 'success');
                             trackEvent('开启角色接入彼方', { action: 'enable' });
                         } else {
@@ -472,14 +783,14 @@ const VRWorldApp: React.FC = () => {
                     }} />
             )}
             {chibiEditUser && (
-                <UserChibiEditor userName={userName} existing={userProfile?.vrState?.chibi}
+                <div className="fixed inset-0 z-[600]"><UserChibiEditor userName={userName} existing={userProfile?.vrState?.chibi}
                     onClose={() => setChibiEditUser(false)}
                     onSave={(chibi) => {
                         const uv = userProfile?.vrState;
                         updateUserProfile({ vrState: { ...(uv || {}), enabled: !!uv?.enabled, chibi, updatedAt: Date.now() } });
                         setChibiEditUser(false);
                         addToast?.('形象已更新', 'success');
-                    }} />
+                    }} /></div>
             )}
         </div>
     );
@@ -598,6 +909,19 @@ const RoomBackground: React.FC<{ roomId: VRRoomId; className?: string }> = ({ ro
             </div>
         );
     }
+    if (roomId === 'sar') {
+        return (
+            <div className={`absolute inset-0 overflow-hidden ${className || ''}`} style={{ background: 'linear-gradient(180deg,#20243a 0%,#151827 58%,#0b0d16 100%)' }}>
+                {/* 美术素材接入前的活动室底稿：墙面、窗光、地板和社团横幅分层保留，之后可直接替换 ROOM_BG。 */}
+                <div className="absolute left-[7%] top-[13%] h-[37%] w-[48%]" style={{ background: 'linear-gradient(150deg,rgba(177,197,232,.17),rgba(85,100,132,.04))', border: '1px solid rgba(210,220,255,.09)', boxShadow: '0 0 45px rgba(126,154,205,.08)' }} />
+                <div className="absolute right-[8%] top-[17%] h-[33%] w-[26%] rounded-sm" style={{ background: 'rgba(7,8,15,.28)', border: '1px solid rgba(255,255,255,.08)' }} />
+                <div className="absolute left-[10%] top-[20%] text-[18px] tracking-[0.28em] text-white/12" style={{ fontFamily: `'Noto Serif SC',serif` }}>SAR</div>
+                <div className="absolute inset-x-0 bottom-0 h-[38%]" style={{ background: 'linear-gradient(180deg,#26263a,#11121c)' }} />
+                <div className="absolute inset-x-0 bottom-[23%] h-px bg-white/[0.07]" />
+                <div className="absolute inset-0" style={{ background: 'radial-gradient(90% 70% at 50% 38%,transparent,rgba(5,6,14,.55))' }} />
+            </div>
+        );
+    }
     if (roomId === 'cafe') {
         return (
             <div className={`absolute inset-0 ${className || ''}`} style={{ background: 'linear-gradient(180deg,#3a2a1e 0%,#271c14 60%,#160f0a 100%)' }}>
@@ -623,7 +947,20 @@ const RoomBackground: React.FC<{ roomId: VRRoomId; className?: string }> = ({ ro
 const Chibi: React.FC<{ char: CharacterProfile; bubble?: string; onTap?: () => void; size?: number; dance?: boolean }> = ({ char, bubble, onTap, size = 96, dance }) => {
     const c = getChibi(char);
     return (
-        <div className="absolute flex flex-col items-center" style={{ transform: 'translate(-50%, -100%)' }} onClick={onTap}>
+        <div
+            className={`absolute flex flex-col items-center ${onTap ? 'cursor-pointer' : ''}`}
+            style={{ transform: 'translate(-50%, -100%)' }}
+            onClick={onTap}
+            role={onTap ? 'button' : undefined}
+            tabIndex={onTap ? 0 : undefined}
+            aria-label={onTap ? `查看 ${char.name}` : undefined}
+            onKeyDown={event => {
+                if (onTap && (event.key === 'Enter' || event.key === ' ')) {
+                    event.preventDefault();
+                    onTap();
+                }
+            }}
+        >
             {bubble && (
                 <div className="relative mb-1 max-w-[120px] px-2 py-1 rounded-xl bg-white/95 text-stone-700 text-[10px] leading-snug font-medium shadow-[0_3px_10px_rgba(0,0,0,.3)] text-center">
                     {bubble.length > 22 ? bubble.slice(0, 22) + '…' : bubble}
@@ -632,7 +969,7 @@ const Chibi: React.FC<{ char: CharacterProfile; bubble?: string; onTap?: () => v
             )}
             <div className="relative" style={{ animation: `${dance ? 'vrdance 0.9s' : 'vrfloat 3.2s'} ease-in-out infinite`, animationDelay: `${(char.id.charCodeAt(0) % 10) * 0.15}s` }}>
                 {c.img ? (
-                    <TokenImg value={c.img} alt={char.name}
+                    <HalloweenChibi actorId={char.id} img={c.img} name={char.name}
                         style={{ height: size * c.scale, transform: `scaleX(${c.flip ? -1 : 1}) translateY(${c.offsetY}px)`, filter: 'drop-shadow(0 4px 6px rgba(0,0,0,.5))' }}
                         className="object-contain" />
                 ) : (
@@ -660,12 +997,14 @@ const useLongPress = (onLong: () => void, ms = 500) => {
 
 const ConfirmDialog: React.FC<{
     open: boolean; title: string; message?: string;
-    confirmText?: string; cancelText?: string;
+    confirmText?: string; cancelText?: string; zIndex?: number;
     onConfirm: () => void; onCancel: () => void;
-}> = ({ open, title, message, confirmText = '删除', cancelText = '取消', onConfirm, onCancel }) => {
+}> = ({ open, title, message, confirmText = '删除', cancelText = '取消', zIndex = 300, onConfirm, onCancel }) => {
+    const root=useRef<HTMLDivElement>(null);
+    useEffect(()=>{if(!open)return;const prior=document.activeElement as HTMLElement|null;root.current?.focus();return()=>prior?.focus();},[open]);
     if (!open) return null;
     return (
-        <div className="fixed inset-0 z-[300] flex items-center justify-center px-8 bg-black/55 backdrop-blur-sm" onClick={onCancel}>
+        <div ref={root} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title} style={{zIndex}} className="fixed inset-0 flex items-center justify-center px-8 bg-black/55 backdrop-blur-sm" onClick={onCancel} onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();onCancel();}}}>
             <div className="w-full max-w-[300px] rounded-2xl p-4 text-center" onClick={e => e.stopPropagation()}
                 style={{ background: 'linear-gradient(180deg,#1b1830 0%,#100d20 100%)', border: '1px solid rgba(255,255,255,.12)', boxShadow: '0 16px 50px rgba(0,0,0,.6)' }}>
                 <div className="text-[14px] font-semibold text-white tracking-wide" style={{ fontFamily: `'Noto Serif SC',serif` }}>{title}</div>
@@ -765,27 +1104,39 @@ const IdentityModal: React.FC<{ onImport: (code: string) => void; onClose: () =>
     const code = exportIdentity();
     const [input, setInput] = useState('');
     const [copied, setCopied] = useState(false);
+    const [confirmImport, setConfirmImport] = useState(false);
     const copy = async () => {
         try { await navigator.clipboard?.writeText(code); setCopied(true); trackEvent('复制邮局身份码'); setTimeout(() => setCopied(false), 1500); } catch { /* ignore */ }
     };
     return (
-        <div className="fixed inset-0 z-[300] flex items-center justify-center px-6 bg-black/55 backdrop-blur-sm" onClick={onClose}>
-            <div className="w-full max-w-[340px] rounded-2xl p-4" onClick={e => e.stopPropagation()} style={{ background: 'linear-gradient(180deg,#221b12,#15100a)', border: '1px solid rgba(220,190,120,.28)', boxShadow: '0 16px 50px rgba(0,0,0,.6)' }}>
-                <div className="text-[13px] font-semibold text-amber-100 mb-1" style={{ fontFamily: `'Noto Serif SC',serif` }}>邮局身份</div>
-                <p className="text-[10px] text-white/45 leading-snug mb-2.5">这串「身份码」代表你在邮局的匿名身份。复制保存，换设备或清数据后导入，就能找回「我寄出的信」和它们的归属。</p>
-                <label className="text-[10px] text-amber-200/60">我的身份码</label>
-                <div className="flex gap-1.5 mt-1 mb-3">
-                    <div className="flex-1 rounded-lg bg-black/30 px-2.5 py-2 text-[10.5px] text-amber-50/80 break-all leading-snug" style={{ border: '1px solid rgba(220,190,120,.2)' }}>{code}</div>
-                    <button onClick={copy} className="shrink-0 self-stretch px-3 rounded-lg text-[11px] font-semibold text-black" style={{ background: 'linear-gradient(120deg,#f3d08a,#e8b75e)' }}>{copied ? '已复制' : '复制'}</button>
-                </div>
-                <label className="text-[10px] text-amber-200/60">导入身份码（换回旧身份）</label>
-                <input value={input} onChange={e => setInput(e.target.value)} placeholder="粘贴 sullypo.… 身份码" className="w-full mt-1 rounded-lg bg-black/25 px-3 py-2 text-[11.5px] text-amber-50 placeholder-white/25 outline-none" style={{ border: '1px solid rgba(220,190,120,.2)' }} />
-                <div className="flex gap-2 mt-3.5">
-                    <button onClick={onClose} className="flex-1 rounded-full py-2 text-[12.5px] text-white/70" style={{ border: '1px solid rgba(255,255,255,.16)' }}>关闭</button>
-                    <button onClick={() => onImport(input)} disabled={!input.trim()} className="flex-1 rounded-full py-2 text-[12.5px] font-semibold text-black disabled:opacity-40" style={{ background: 'linear-gradient(120deg,#f3d08a,#e8b75e)' }}>导入</button>
+        <>
+            <div className="fixed inset-0 z-[300] flex items-center justify-center px-6 bg-black/55 backdrop-blur-sm" onClick={onClose}>
+                <div className="w-full max-w-[340px] rounded-2xl p-4" onClick={e => e.stopPropagation()} style={{ background: 'linear-gradient(180deg,#221b12,#15100a)', border: '1px solid rgba(220,190,120,.28)', boxShadow: '0 16px 50px rgba(0,0,0,.6)' }}>
+                    <div className="text-[13px] font-semibold text-amber-100 mb-1" style={{ fontFamily: `'Noto Serif SC',serif` }}>邮局身份</div>
+                    <p className="text-[10px] text-white/45 leading-snug mb-2.5">这串「身份码」代表你在邮局的匿名身份。复制保存，换设备或清数据后导入，就能找回「我寄出的信」和它们的归属。</p>
+                    <label className="text-[10px] text-amber-200/60">我的身份码</label>
+                    <div className="flex gap-1.5 mt-1 mb-3">
+                        <div className="flex-1 rounded-lg bg-black/30 px-2.5 py-2 text-[10.5px] text-amber-50/80 break-all leading-snug" style={{ border: '1px solid rgba(220,190,120,.2)' }}>{code}</div>
+                        <button onClick={copy} className="shrink-0 self-stretch px-3 rounded-lg text-[11px] font-semibold text-black" style={{ background: 'linear-gradient(120deg,#f3d08a,#e8b75e)' }}>{copied ? '已复制' : '复制'}</button>
+                    </div>
+                    <label className="text-[10px] text-amber-200/60">导入身份码（换回旧身份）</label>
+                    <input value={input} onChange={e => setInput(e.target.value)} placeholder="粘贴 sullypo.… 身份码" className="w-full mt-1 rounded-lg bg-black/25 px-3 py-2 text-[11.5px] text-amber-50 placeholder-white/25 outline-none" style={{ border: '1px solid rgba(220,190,120,.2)' }} />
+                    <div className="flex gap-2 mt-3.5">
+                        <button onClick={onClose} className="flex-1 rounded-full py-2 text-[12.5px] text-white/70" style={{ border: '1px solid rgba(255,255,255,.16)' }}>关闭</button>
+                        <button onClick={() => setConfirmImport(true)} disabled={!input.trim()} className="flex-1 rounded-full py-2 text-[12.5px] font-semibold text-black disabled:opacity-40" style={{ background: 'linear-gradient(120deg,#f3d08a,#e8b75e)' }}>导入</button>
+                    </div>
                 </div>
             </div>
-        </div>
+            <ConfirmDialog
+                open={confirmImport}
+                zIndex={350}
+                title="导入新身份码？"
+                message="导入会覆盖当前本机邮局与信号坠落处的身份密钥；若当前身份码未备份，原已寄出信件和诗句的归属将永久丢失。"
+                confirmText="确认导入"
+                onConfirm={() => { setConfirmImport(false); onImport(input); }}
+                onCancel={() => setConfirmImport(false)}
+            />
+        </>
     );
 };
 
@@ -813,7 +1164,7 @@ const AdminModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                 <div className="text-[13px] font-semibold text-amber-100 mb-1 shrink-0" style={{ fontFamily: `'Noto Serif SC',serif` }}>邮局后台</div>
                 <p className="text-[10px] text-white/45 leading-snug mb-2.5 shrink-0">用 worker 的 <b className="text-amber-200/70">ADMIN_TOKEN</b> 查看后端全部信件（按踩数、时间倒序，最多 200 条），可逐条删除。token 只存在本机。</p>
                 <div className="flex gap-1.5 mb-3 shrink-0">
-                    <input value={token} onChange={e => setToken(e.target.value)} type="password" placeholder="ADMIN_TOKEN" className="flex-1 rounded-lg bg-black/25 px-3 py-2 text-[11.5px] text-amber-50 placeholder-white/25 outline-none" style={{ border: '1px solid rgba(220,190,120,.2)' }} />
+                    <ApiSecretInput value={token} onApply={next => setToken(next)} placeholder="ADMIN_TOKEN" className="flex-1 rounded-lg bg-black/25 px-3 py-2 text-[11.5px] text-amber-50 placeholder-white/25 outline-none" style={{ border: '1px solid rgba(220,190,120,.2)' }} />
                     <button onClick={load} disabled={loading} className="shrink-0 px-3.5 rounded-lg text-[11px] font-semibold text-black disabled:opacity-40" style={{ background: 'linear-gradient(120deg,#f3d08a,#e8b75e)' }}>{loading ? '…' : (letters ? '刷新' : '拉取')}</button>
                 </div>
                 {err && <div className="text-[10.5px] text-red-300/80 mb-2 shrink-0">{err}</div>}
@@ -877,21 +1228,21 @@ const HelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                 </Block>
 
                 <Block title="怎么开始" tone="rgba(245,208,138,.95)">
-                    <Step n={1}>去 <b>「接入」</b> 标签：给角色捏个小人形象，打开开关，设个登入间隔。</Step>
-                    <Step n={2}>想用图书馆，先去 <b>「书库」</b> 上传一本小说。</Step>
-                    <Step n={3}>不想等？在「接入」里点 <b>「让 ta 现在去逛一次」</b>，可以<b className="text-amber-200">指定房间或随机</b>，立刻看效果。</Step>
+                    <Step n={1}>去 <b>「角色接入」</b> 标签：给角色捏个小人形象，打开开关。默认<b>仅手动活动</b>；想让 ta 自己逛，再选「自动活动」和间隔。</Step>
+                    <Step n={2}>想用图书馆，先去 <b>「书库」</b> 上传小说。可以按分类整理，并在「谁来读这些书」里让角色按分类轮换。</Step>
+                    <Step n={3}>不想等？在「角色接入」里点 <b>「让 ta 现在去逛一次」</b>，可以<b className="text-amber-200">指定房间或随机</b>，立刻看效果。</Step>
                 </Block>
 
                 <Block title="房间都能干嘛">
-                    <div><b className="text-indigo-100">图书馆</b>：角色读你上传的小说、<b>自己写批注</b>。你能翻看 ta 的批注（动态里点批注还能跳回原文），不过<b className="text-amber-200">暂时还不能自己写批注</b>。</div>
+                    <div><b className="text-indigo-100">图书馆</b>：角色读你上传的小说、<b>自己写批注</b>。你能翻看 ta 的批注（动态里点批注还能跳回原文），长按或点右侧「···」可<b>编辑或删除单条批注</b>；目前<b className="text-amber-200">暂时还不能自己写批注</b>。</div>
                     <div><b className="text-indigo-100">听歌房</b>：从角色自己的歌单点歌、锐评正在放的曲子。</div>
                     <div><b className="text-indigo-100">留言簿</b>：公共版聊墙，角色发帖、接话茬。你也能在底部<b className="text-sky-200">以自己身份留言</b>，会广播给所有接入的角色。</div>
                     <div><b className="text-indigo-100">娱乐室</b>：纯放飞，角色在这儿瞎玩造谣找乐子。</div>
-                    <div><b className="text-indigo-100">邮局</b>：写漂流信交陌生笔友——见下方重点。</div>
+                    {vrRoomInPackage('postoffice') && <div><b className="text-indigo-100">邮局</b>：写漂流信交陌生笔友——见下方重点。</div>}
                     <div><b style={{ color: '#f5a6a6' }}>剧院</b>：角色逛进来会<b>写一出舞台剧</b>投稿。你可以翻投稿、自己写/让 LLM 写/传 txt，挑一本<b>【编排】</b>：给角色选演员（缺角能 roll 个 NPC），角色读完会提意见/改戏，<b>【召唤导演】</b>整合成最终本，小人气泡<b>演一遍</b>，再收进历史舞台剧。</div>
                 </Block>
 
-                <Block title="邮局怎么玩（重点）" tone="rgba(243,208,138,.95)">
+                {vrRoomInPackage('postoffice') && <Block title="邮局怎么玩（重点）" tone="rgba(243,208,138,.95)">
                     <div className="text-white/60 mb-1">像扔漂流瓶/交笔友：角色把信寄给一个跟你们毫无关系的陌生人，对方也可能回信。流程是：</div>
                     <Step n={1}>角色逛到邮局，会<b>写一封漂流信</b>，或<b>回一封陌生来信</b> → 落进「待寄出 / 待发送回信」，<b className="text-amber-200">等你确认</b>。</Step>
                     <Step n={2}>你在邮局面板点 <b>「一键寄出」</b>，信才真正漂出去（笔名自动匿名）。</Step>
@@ -900,13 +1251,13 @@ const HelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                     <div className="mt-1.5 text-white/60">· 待寄出的信、待发送的回信都能点 <b className="text-amber-200">「···」编辑 / 删除</b>。</div>
                     <div className="text-white/60">· 回信发出后，连同原来的来信一起归档到 <b style={{ color: '#86e3b0' }}>「已回」</b>，本地留存、随备份导出导入。</div>
                     <div className="text-white/60">· 每个分组都有颜色标签，一眼看出每封信的处境：<span className="text-amber-200">等你寄出</span> / <span className="text-sky-200">等角色回信</span> / <span style={{ color: '#93b8ff' }}>漂流中</span> / <span style={{ color: '#86e3b0' }}>已收到回复</span>。</div>
-                </Block>
+                </Block>}
 
                 <Block title="小提示" tone="rgba(180,200,255,.9)">
                     <div>· 「世界」页的<b>动态</b>长按可删除；满 5 条一页、可翻页。</div>
                     <div>· 角色在留言簿说的话，会原样进 ta 的聊天，不只是一句小总结。</div>
-                    <div>· 阅读器里的批注都是<b>角色自己留</b>的；你目前只能翻看，<b className="text-amber-200">还不能亲自写批注</b>（以后再说）。</div>
-                    <div>· 邮局/收件箱里的信多了也会分页，慢慢翻。</div>
+                    <div>· 阅读器里的批注由<b>角色阅读时留下</b>；长按批注可编辑或删除，删除图书馆动态也会一并清理该轮批注（目前<b className="text-amber-200">还不能亲自写批注</b>）。</div>
+                    {vrRoomInPackage('postoffice') && <div>· 邮局/收件箱里的信多了也会分页，慢慢翻。</div>}
                     <div>· 彼方较费 API：可在 <b>「API」</b> 标签给它单独指定一份（和设置里的预设共用），还能看<b>调用记录</b>对账。</div>
                 </Block>
 
@@ -960,9 +1311,8 @@ const ReplyComposeModal: React.FC<{ letter: VRLetter; defaultPen: string; initia
     );
 };
 
-// ============ 信号坠落处 · 顶部特殊活动 banner ============
-// 尽量照搬那张设计图：深空 + 金框四角 + 右侧书影 + 发光衬线标题 + 英文副名 + 副标题；
-// 右下角把「剩余时间倒计时」换成「已完成 x/20 首诗歌」的进度。点整块进入信号坠落处。
+// ============ 信号坠落处 · 往期活动小入口 ============
+// 活动已经封存，只在往期活动页留一张克制的纪念馆入口，不再占用世界首页头图。
 // banner 底图：月（仓库相对路径，经 assetUrl 走多 CDN 镜像兜底，见 utils/assetUrl.ts）
 const SIGNAL_BANNER_MOON = 'img/MOON.png';
 const SignalBanner: React.FC<{ onOpen: () => void }> = ({ onOpen }) => {
@@ -979,7 +1329,7 @@ const SignalBanner: React.FC<{ onOpen: () => void }> = ({ onOpen }) => {
     const done = bk?.poemCount ?? 0;
     const total = bk?.poemsTarget ?? 40;
     return (
-        <button onClick={onOpen} className="relative w-full h-[132px] rounded-2xl overflow-hidden text-left active:scale-[0.985] transition-transform"
+        <button onClick={onOpen} className="relative w-full h-[84px] rounded-2xl overflow-hidden text-left active:scale-[0.985] transition-transform"
             style={{ boxShadow: '0 10px 34px rgba(0,0,0,.5)', border: '1px solid rgba(196,164,92,.35)' }}>
             {/* 底图：月 */}
             <div className="absolute inset-0" style={{ backgroundImage: `url(${moonUrl})`, backgroundSize: 'cover', backgroundPosition: 'center' }} />
@@ -994,22 +1344,77 @@ const SignalBanner: React.FC<{ onOpen: () => void }> = ({ onOpen }) => {
                 <div key={i} className={`absolute ${pos} w-4 h-4 ${b} pointer-events-none`} style={{ borderColor: 'rgba(212,178,102,.6)' }} />
             ))}
             {/* 文案 */}
-            <div className="absolute inset-0 px-5 flex flex-col justify-center">
-                <div className="text-[9px] tracking-[0.34em] text-amber-200/75 mb-1.5">{SIGNAL_EVENT_ENDED ? '特殊活动 · 已落幕 · 纪念馆' : '特殊活动 · 跨用户共写'}</div>
-                <div className="text-[27px] leading-none font-bold text-white" style={{ fontFamily: `'Noto Serif SC',serif`, textShadow: '0 0 22px rgba(180,160,255,.55), 0 2px 5px rgba(0,0,0,.55)' }}>信号坠落处</div>
-                <div className="text-[11px] italic tracking-[0.24em] text-indigo-200/50 mt-1.5" style={{ fontFamily: `'Noto Serif SC',serif` }}>Signal&nbsp;Fall</div>
-                <div className="text-[10.5px] text-indigo-100/60 mt-1.5">电子生命的低电量合唱</div>
+            <div className="absolute inset-0 px-4 flex flex-col justify-center">
+                <div className="text-[7.5px] tracking-[0.3em] text-amber-200/65 mb-1">已封存 · 纪念馆</div>
+                <div className="text-[16px] leading-none font-semibold text-white" style={{ fontFamily: `'Noto Serif SC',serif`, textShadow: '0 0 18px rgba(180,160,255,.45), 0 2px 5px rgba(0,0,0,.55)' }}>信号坠落处</div>
+                <div className="text-[8.5px] text-indigo-100/50 mt-1.5">电子生命的低电量合唱 · 只读留存</div>
             </div>
             {/* 进度（替代倒计时） */}
             <div className="absolute right-4 bottom-3 text-right">
-                <div className="text-[8.5px] tracking-[0.22em] text-amber-200/65 flex items-center gap-1 justify-end mb-0.5"><BookOpen size={10} weight="fill" /> {SIGNAL_EVENT_ENDED ? '已封卷' : '已完成'}</div>
-                <div className="text-[15px] font-bold text-amber-100 tabular-nums leading-none" style={{ fontFamily: `'Noto Serif SC',serif` }}>{done}<span className="text-[11px] text-amber-200/55"> / {total} 首</span></div>
+                <div className="text-[7.5px] tracking-[0.2em] text-amber-200/60 flex items-center gap-1 justify-end mb-0.5"><BookOpen size={9} weight="fill" /> 已封卷</div>
+                <div className="text-[12px] font-bold text-amber-100/85 tabular-nums leading-none" style={{ fontFamily: `'Noto Serif SC',serif` }}>{done}<span className="text-[9px] text-amber-200/45"> / {total} 首</span></div>
             </div>
         </button>
     );
 };
 
 // ============ 世界视图 ============
+const SARWorldPage: React.FC<{
+    occupants: CharacterProfile[];
+    roomView: SARRoomView;
+    onToggleLabels: () => void;
+    npcEnabled: boolean;
+    caianMet: boolean;
+    onTalkToCaian: () => void;
+    onTalkToAiven: () => void;
+    onSelectCharacter: (char:CharacterProfile) => void;
+    onOpenGacha: () => void;
+    onOpenCabinet: () => void;
+    onOpenModuleShop: () => void;
+    onOpenSarSettings: () => void;
+    onOpenSarWarehouse: () => void;
+    onOpenFishingMarket: (entry: 'water' | 'board' | 'garden') => void;
+    onBackPage: () => void;
+}> = ({ occupants, roomView, onToggleLabels, npcEnabled, caianMet, onTalkToCaian, onTalkToAiven, onSelectCharacter, onOpenGacha, onOpenCabinet, onOpenModuleShop, onOpenSarSettings, onOpenSarWarehouse, onOpenFishingMarket, onBackPage }) => (
+    <section className="sar-world-page relative overflow-hidden" aria-label="SAR 活动空间"
+        style={{ minHeight: 0, height: '100%' }}>
+
+        <div className="sar-world-heading absolute inset-x-5 top-5 z-10 flex items-start justify-between gap-4">
+            <div className="sar-hub-identity">
+                <button type="button" className="sar-hub-exit" onClick={onBackPage} aria-label="返回彼方"><ArrowLeft size={20}/></button>
+                <div><div className="sar-world-eyebrow">ACTIVITY ROOM</div>
+                <h2 style={{ fontFamily: `'Noto Serif SC',serif`, fontWeight: 500 }}>SAR 活动室</h2></div>
+            </div>
+            <div className="sar-hub-tools">
+                <button type="button" onClick={onToggleLabels} aria-label={SAR_ROOM_VIEW_ACTIONS[roomView].description} title={SAR_ROOM_VIEW_ACTIONS[roomView].description} data-room-view={roomView}>{roomView==='characters-hidden' ? <Eye size={21}/> : <EyeSlash size={21}/>}<span>{SAR_ROOM_VIEW_ACTIONS[roomView].label}</span></button>
+                <button type="button" onClick={onOpenSarSettings} aria-label="活动室设置"><Gear size={21}/><span>设置</span></button>
+                <button type="button" onClick={onOpenSarWarehouse} aria-label="打开仓库"><Package size={21}/><span>仓库</span></button>
+            </div>
+        </div>
+
+        <SARClubStage roomView={roomView} occupants={occupants} npcEnabled={npcEnabled} caianMet={caianMet} onTalkToCaian={onTalkToCaian} onTalkToAiven={onTalkToAiven} onSelectCharacter={onSelectCharacter} onOpenGacha={onOpenGacha} onOpenCabinet={onOpenCabinet} onOpenModuleShop={onOpenModuleShop} onOpenFishingMarket={onOpenFishingMarket} fullPage />
+
+    </section>
+);
+
+const PastEventsWorldPage: React.FC<{ onOpenSignal: () => void; onBackPage: () => void }> = ({ onOpenSignal, onBackPage }) => (
+    <section className="relative -mx-4 -mt-4 overflow-hidden px-5" aria-label="往期活动"
+        style={{ minHeight: 500, height: 'calc(100dvh - var(--chrome-top) - var(--safe-bottom) - 6.75rem)', paddingTop: '1.45rem' }}>
+        <div className="pointer-events-none absolute inset-0" style={{ background: 'radial-gradient(70% 45% at 50% 18%,rgba(98,82,160,.16),transparent),linear-gradient(180deg,rgba(8,9,18,.18),rgba(5,6,12,.55))' }} />
+        <div className="relative z-10">
+            <div className="text-[8px] tracking-[0.34em] text-indigo-100/42">PAGE 02 · ARCHIVE</div>
+            <h2 className="mt-1 text-[20px] tracking-[0.16em] text-white/92" style={{ fontFamily: `'Noto Serif SC',serif`, fontWeight: 500 }}>往期活动</h2>
+            <p className="mt-2 max-w-[280px] text-[10px] leading-5 text-white/38">结束的活动留在这里供回看。它们不会再主动出现，也不会再接收新内容。</p>
+            <div className="mt-6"><SignalBanner onOpen={onOpenSignal} /></div>
+        </div>
+        <div className="absolute inset-x-0 bottom-3 z-20 flex items-center justify-center gap-3">
+            <button type="button" onClick={onBackPage} aria-label="返回世界房间" className="grid h-8 w-8 place-items-center rounded-full text-white/75 backdrop-blur-md active:bg-white/15" style={{ background: 'rgba(7,8,16,.42)', border: '1px solid rgba(255,255,255,.14)' }}><CaretLeft size={14} weight="bold" /></button>
+            <span className="rounded-full px-3 py-1 text-[10px] tracking-[0.15em] text-white/48 backdrop-blur-md" style={{ background: 'rgba(7,8,16,.36)', border: '1px solid rgba(255,255,255,.08)' }}>2 / 2</span>
+            <button type="button" disabled aria-label="已经是最后一页" className="grid h-8 w-8 place-items-center rounded-full text-white/20" style={{ border: '1px solid rgba(255,255,255,.07)' }}><CaretRight size={14} weight="bold" /></button>
+        </div>
+    </section>
+);
+
 const WorldView: React.FC<{
     occupantsByRoom: Record<string, CharacterProfile[]>;
     feed: FeedItem[]; novelCount: number;
@@ -1017,7 +1422,8 @@ const WorldView: React.FC<{
     onEnterRoom: (r: VRRoomId) => void; onGoLibrary: () => void;
     onJump: (novelId: string | undefined, segIdx: number) => void;
     onDeleteFeed: (msgId: number) => void; onDeleteFeedMany: (ids: number[]) => void;
-}> = ({ occupantsByRoom, feed, novelCount, poBadge, onEnterRoom, onGoLibrary, onJump, onDeleteFeed, onDeleteFeedMany }) => {
+    roomPage: 0 | 1; onRoomPageChange: (page: 0 | 1) => void;
+}> = ({ occupantsByRoom, feed, novelCount, poBadge, onEnterRoom, onGoLibrary, onJump, onDeleteFeed, onDeleteFeedMany, roomPage, onRoomPageChange }) => {
     const FEED_PER_PAGE = 5;
     const [page, setPage] = useState(0);
     const totalPages = Math.max(1, Math.ceil(feed.length / FEED_PER_PAGE));
@@ -1040,23 +1446,22 @@ const WorldView: React.FC<{
         else shownIds.forEach(id => n.add(id));
         return n;
     });
-    // 房间分页：每页 6 间，第 2 页放"开发中"的糯米鸡研发中心等。
-    // 信号坠落处不进网格（hiddenFromGrid）——它走顶部「特殊活动」banner 入口。
-    const GRID_ROOMS = VR_ROOMS.filter(r => !r.hiddenFromGrid);
-    const ROOMS_PER_PAGE = 6;
-    const [roomPage, setRoomPage] = useState(0);
-    const roomTotalPages = Math.max(1, Math.ceil(GRID_ROOMS.length / ROOMS_PER_PAGE));
+    // 世界保留公共房间与往期活动；SAR 通过同级入口打开独立空间。
+    const shownRooms = VR_ROOMS.filter(room => !room.hiddenFromGrid && room.id !== 'sar' && room.id !== 'cafe' && vrRoomInPackage(room.id));
+    // 往期活动页只有信号坠落处；iOS 包不带它，整页不出现。
+    const roomTotalPages = vrRoomInPackage('signal') ? 2 : 1;
     const curRoomPage = Math.min(roomPage, roomTotalPages - 1);
-    const shownRooms = GRID_ROOMS.slice(curRoomPage * ROOMS_PER_PAGE, curRoomPage * ROOMS_PER_PAGE + ROOMS_PER_PAGE);
+
+    if (curRoomPage === 1) {
+        return <PastEventsWorldPage onOpenSignal={() => { onEnterRoom('signal'); trackEvent('进入彼方往期活动', { room: 'signal' }); }} onBackPage={() => onRoomPageChange(0)} />;
+    }
     return (
     <div className="space-y-4">
-        {/* 顶部特殊活动 banner：信号坠落处（跨用户接龙诗） */}
-        <SignalBanner onOpen={() => { onEnterRoom('signal'); trackEvent('进入彼方房间', { room: 'signal' }); }} />
         <div className="grid grid-cols-2 gap-3">
             {shownRooms.map(room => {
                 const occupants = occupantsByRoom[room.id] || [];
                 return (
-                    <button key={room.id} onClick={() => { if (room.implemented) { onEnterRoom(room.id); trackEvent('进入彼方房间', { room: room.id }); } }}
+                    <button key={room.id} aria-label={room.implemented ? `进入 ${room.name}` : `${room.name}开发中`} onClick={() => { if (room.implemented) { onEnterRoom(room.id); trackEvent('进入彼方房间', { room: room.id }); } }}
                         className={`relative rounded-2xl h-36 overflow-hidden text-left active:scale-[0.98] transition-transform ${room.implemented ? '' : 'opacity-65'}`}
                         style={{ boxShadow: '0 8px 28px rgba(0,0,0,.4)', border: room.implemented ? '1px solid rgba(255,255,255,.12)' : '1px solid rgba(255,255,255,.05)' }}>
                         <RoomBackground roomId={room.id} />
@@ -1101,10 +1506,12 @@ const WorldView: React.FC<{
         </div>
         {roomTotalPages > 1 && (
             <div className="flex items-center justify-center gap-3 -mt-1">
-                <button onClick={() => setRoomPage(p => Math.max(0, p - 1))} disabled={curRoomPage === 0}
+                <button onClick={() => onRoomPageChange(0)} disabled={curRoomPage === 0}
+                    aria-label="上一页房间"
                     className="h-7 w-7 rounded-full flex items-center justify-center text-white/70 disabled:opacity-25 active:bg-white/10" style={{ border: '1px solid rgba(255,255,255,.14)' }}><CaretLeft size={13} weight="bold" /></button>
                 <span className="text-[10.5px] text-white/45 tracking-wider tabular-nums">{curRoomPage + 1} / {roomTotalPages}</span>
-                <button onClick={() => setRoomPage(p => Math.min(roomTotalPages - 1, p + 1))} disabled={curRoomPage >= roomTotalPages - 1}
+                <button onClick={() => onRoomPageChange(1)} disabled={curRoomPage >= roomTotalPages - 1}
+                    aria-label="下一页房间"
                     className="h-7 w-7 rounded-full flex items-center justify-center text-white/70 disabled:opacity-25 active:bg-white/10" style={{ border: '1px solid rgba(255,255,255,.14)' }}><CaretRight size={13} weight="bold" /></button>
             </div>
         )}
@@ -1133,7 +1540,7 @@ const WorldView: React.FC<{
                 )}
             </div>
             {feed.length === 0 ? (
-                <p className="text-[11px] text-white/40 py-5 text-center tracking-wide leading-relaxed">虚空尚无回响。<br />在「接入」里点亮角色，ta 们到点会独自登入这里。</p>
+                <p className="text-[11px] text-white/40 py-5 text-center tracking-wide leading-relaxed">虚空尚无回响。<br />在「角色接入」里点亮角色，邀请 ta 来逛一次，也可以开启自动活动。</p>
             ) : (
                 <>
                     {/* 翻页移到动态上方：底下翻页要滚到最后才够得着，放上方更顺手 */}
@@ -1168,22 +1575,24 @@ const WorldView: React.FC<{
                 </>
             )}
         </div>
-        <ConfirmDialog open={!!confirmDel} title="删除这条动态？" message={confirmDel ? `${confirmDel.charName} 在${getRoom(confirmDel.meta.room).name}的这条记录将被移除。` : ''}
+        <ConfirmDialog open={!!confirmDel} title="删除这条动态？" message={confirmDel ? (confirmDel.meta.room === 'library'
+                ? `${confirmDel.charName} 在图书馆的这条记录、聊天里的对应卡片及该轮书内批注将被一并移除。`
+                : `${confirmDel.charName} 在${getRoom(confirmDel.meta.room).name}的这条记录将被移除。`) : ''}
             onConfirm={() => { if (confirmDel) onDeleteFeed(confirmDel.msgId); setConfirmDel(null); }} onCancel={() => setConfirmDel(null)} />
-        <ConfirmDialog open={confirmBatch} title={`删除选中的 ${selectedIds.size} 条动态？`} message="动态即聊天里的同一条卡片消息，删除后聊天记录里对应的卡片也会一并移除。"
+        <ConfirmDialog open={confirmBatch} title={`删除选中的 ${selectedIds.size} 条动态？`} message="动态即聊天里的同一条卡片消息，删除后聊天记录里的对应卡片及其中图书馆动态关联的批注也会一并移除。"
             onConfirm={() => { onDeleteFeedMany(Array.from(selectedIds)); setSelectedIds(new Set()); setConfirmBatch(false); }} onCancel={() => setConfirmBatch(false)} />
     </div>
     );
 };
 
-// 单条动态卡片：非管理态长按删除；管理态点击多选。已隐藏（对 AI 不可见）的暗显并标「已隐藏」。
+// 单条动态卡片：非管理态长按删除；管理态点击多选。只展示数据库中仍存在的记录。
 const FeedCard: React.FC<{ item: FeedItem; onJump: (novelId: string | undefined, segIdx: number) => void; onRequestDelete: (item: FeedItem) => void; manageMode?: boolean; selected?: boolean; onToggleSelect?: (msgId: number) => void }> = ({ item, onJump, onRequestDelete, manageMode, selected, onToggleSelect }) => {
     const room = getRoom(item.meta.room);
     const { pressing, handlers } = useLongPress(() => onRequestDelete(item), 550);
     const cardHandlers = manageMode ? { onClick: () => onToggleSelect?.(item.msgId) } : handlers;
     return (
         <div {...cardHandlers}
-            className={`relative rounded-2xl p-3 flex gap-3 backdrop-blur-sm transition-transform ${pressing ? 'scale-[0.97]' : ''} ${manageMode ? 'cursor-pointer' : ''} ${item.hidden && !selected ? 'opacity-55' : ''}`}
+            className={`relative rounded-2xl p-3 flex gap-3 backdrop-blur-sm transition-transform ${pressing ? 'scale-[0.97]' : ''} ${manageMode ? 'cursor-pointer' : ''}`}
             style={{ background: selected ? 'rgba(99,102,241,0.20)' : pressing ? 'rgba(244,63,94,0.14)' : 'rgba(255,255,255,0.05)', border: `1px solid ${selected ? 'rgba(129,140,248,0.6)' : pressing ? 'rgba(244,63,94,0.4)' : 'rgba(255,255,255,0.07)'}`, boxShadow: '0 4px 18px rgba(0,0,0,.22)' }}>
             {manageMode && (
                 <div className="self-center shrink-0 h-5 w-5 rounded-full flex items-center justify-center" style={{ border: `1.5px solid ${selected ? '#818cf8' : 'rgba(255,255,255,.35)'}`, background: selected ? '#6366f1' : 'transparent' }}>
@@ -1195,7 +1604,6 @@ const FeedCard: React.FC<{ item: FeedItem; onJump: (novelId: string | undefined,
                 <div className="flex items-center gap-1.5 text-[11px]">
                     <span className="font-bold text-amber-200">{item.charName}</span>
                     <span className="text-indigo-300/50">{room.name}</span>
-                    {item.hidden && <span className="text-[8px] text-white/55 rounded-full px-1.5 py-[1px] leading-none shrink-0" style={{ border: '1px solid rgba(255,255,255,.2)', background: 'rgba(0,0,0,.28)' }}>已隐藏</span>}
                     <span className="ml-auto text-indigo-300/40 text-[9px] shrink-0">{new Date(item.timestamp).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
                 </div>
                 <p className="text-[11.5px] text-indigo-50/90 mt-0.5 leading-snug">{stripSelfName(item.meta.activity, item.charName)}</p>
@@ -1268,6 +1676,7 @@ const PostOfficePanel: React.FC<{ addToast?: (m: string, t?: any) => void; chara
     const [tab, setTab] = useState<'outbox' | 'reply' | 'replied' | 'inbox' | 'drift' | 'box'>('outbox'); // 左侧分类
     const [sentMenu, setSentMenu] = useState<VRLetter | null>(null);     // 已寄出信的管理菜单
     const [confirmDelSent, setConfirmDelSent] = useState<VRLetter | null>(null); // 删除已寄出信的确认
+    const [confirmStopDrift, setConfirmStopDrift] = useState<VRLetter | null>(null); // 停止传播的确认
     const enabledChars = characters.filter(c => c.vrState?.enabled);
 
     const load = useCallback(async () => setLetters(await DB.getVRLetters()), []);
@@ -1641,16 +2050,20 @@ const PostOfficePanel: React.FC<{ addToast?: (m: string, t?: any) => void; chara
             {/* 已寄出信的作者管理：停止传播 / 删除 */}
             <ActionSheet open={!!sentMenu} title={sentMenu ? '管理这封已寄出的信' : ''}
                 actions={[
-                    ...(sentMenu && !sentMenu.released ? [{ label: '停止传播（退出公共池，本地留档）', onClick: () => { const l = sentMenu; setSentMenu(null); if (l) void stopDrift(l); } }] : []),
+                    ...(sentMenu && !sentMenu.released ? [{ label: '停止传播（退出公共池，本地留档）', onClick: () => { setConfirmStopDrift(sentMenu); setSentMenu(null); } }] : []),
                     { label: '删除这封信（本地与后端都删）', danger: true, onClick: () => { setConfirmDelSent(sentMenu); setSentMenu(null); } },
                 ]} onClose={() => setSentMenu(null)} />
+            <ConfirmDialog zIndex={300} open={!!confirmStopDrift} title="退出公共池并停止漂流？"
+                message="退出后这封信会留在本地信匣，但无法再次投回公共池。" confirmText="停止传播"
+                onConfirm={() => { if (confirmStopDrift) void stopDrift(confirmStopDrift); setConfirmStopDrift(null); }}
+                onCancel={() => setConfirmStopDrift(null)} />
             <ConfirmDialog open={!!confirmDelSent} title="删除这封信？" message="本地留档与公共池里的这封信都会被删除，相关回信也一并清除，不可恢复。"
                 onConfirm={() => { if (confirmDelSent) void deleteSent(confirmDelSent); setConfirmDelSent(null); }} onCancel={() => setConfirmDelSent(null)} />
 
             {/* 来信长按菜单：指定角色回 / 亲自回 / 删除 */}
             <ActionSheet open={!!inboxMenu} title={inboxMenu ? `回「${inboxMenu.pen}」的来信` : ''}
                 actions={[
-                    { label: '指定角色去回（用 AI）', onClick: () => { if (enabledChars.length === 0) { addToast?.('先在「接入」里启用角色', 'info'); setInboxMenu(null); return; } setAssignFor(inboxMenu); setInboxMenu(null); } },
+                    { label: '指定角色去回（用 AI）', onClick: () => { if (enabledChars.length === 0) { addToast?.('先在「角色接入」里启用角色', 'info'); setInboxMenu(null); return; } setAssignFor(inboxMenu); setInboxMenu(null); } },
                     { label: '我亲自回（不用 AI）', onClick: () => { setReplyFor(inboxMenu); setInboxMenu(null); } },
                     { label: '删除这封来信', danger: true, onClick: () => { setConfirmDel(inboxMenu); setInboxMenu(null); } },
                 ]} onClose={() => setInboxMenu(null)} />
@@ -1719,10 +2132,10 @@ const PoemLineRow: React.FC<{ l: SignalPoem['lines'][number]; showSeq?: boolean;
 const SignalAdminPanel: React.FC<{ onClose: () => void; addToast?: (m: string, t?: any) => void }> = ({ onClose, addToast }) => {
     const [token, setToken] = useState(getAdminToken());
     const [poems, setPoems] = useState<SignalPoem[]>([]);
-    const [paused, setPaused] = useState(false);
     const [loaded, setLoaded] = useState(false);
     const [busy, setBusy] = useState(false);
     const [confirmPoem, setConfirmPoem] = useState<string | null>(null);
+    const [confirmLineKey, setConfirmLineKey] = useState<string | null>(null);
 
     const load = useCallback(async (tk: string) => {
         if (!tk.trim()) { addToast?.('先填 ADMIN_TOKEN', 'error'); return; }
@@ -1730,18 +2143,12 @@ const SignalAdminPanel: React.FC<{ onClose: () => void; addToast?: (m: string, t
         try {
             setAdminToken(tk.trim());
             const r = await Signal.adminList(tk.trim());
-            setPoems(r.poems); setPaused(r.paused); setLoaded(true);
+            setPoems(r.poems); setLoaded(true);
         } catch (e: any) {
             addToast?.(String(e?.message).includes('unauthorized') ? 'ADMIN_TOKEN 不对' : '拉取失败：' + (e?.message || ''), 'error');
         } finally { setBusy(false); }
     }, [addToast]);
 
-    const togglePause = async () => {
-        if (!token.trim()) { addToast?.('先填 ADMIN_TOKEN', 'error'); return; }
-        setBusy(true);
-        try { const p = await Signal.adminPause(token.trim(), !paused); setPaused(p); addToast?.(p ? '已暂停诗歌推入' : '已恢复推入', 'success'); }
-        catch { addToast?.('操作失败', 'error'); } finally { setBusy(false); }
-    };
     const delPoem = async (id: string) => {
         setBusy(true);
         try { await Signal.adminDelete(token.trim(), { poemId: id }); setPoems(ps => ps.filter(p => p.id !== id)); addToast?.('整首已删', 'success'); }
@@ -1753,7 +2160,7 @@ const SignalAdminPanel: React.FC<{ onClose: () => void; addToast?: (m: string, t
             await Signal.adminDelete(token.trim(), { poemId, seq });
             setPoems(ps => ps.map(p => p.id === poemId ? { ...p, lines: p.lines.filter(l => l.seq !== seq), lineCount: p.lineCount - 1 } : p));
             addToast?.('该句已删', 'success');
-        } catch { addToast?.('删除失败', 'error'); } finally { setBusy(false); }
+        } catch { addToast?.('删除失败', 'error'); } finally { setBusy(false); setConfirmLineKey(null); }
     };
 
     return (
@@ -1763,19 +2170,12 @@ const SignalAdminPanel: React.FC<{ onClose: () => void; addToast?: (m: string, t
                 <button onClick={onClose} className="ml-auto h-7 w-7 rounded-full bg-white/10 active:bg-white/20 flex items-center justify-center"><X size={14} /></button>
             </div>
             <div className="px-3.5 py-2.5 border-b border-white/10 space-y-2">
-                <p className="text-[9.5px] text-white/45 leading-snug">用 worker 的 <b className="text-amber-200/70">ADMIN_TOKEN</b>（和漂流瓶后台同一个）管理跨用户诗集：删整首 / 删单句 / 暂停推入。token 只存本机。</p>
+                <p className="text-[9.5px] text-white/45 leading-snug">活动已永久封存。用 worker 的 <b className="text-amber-200/70">ADMIN_TOKEN</b>（和漂流瓶后台同一个）维护存档：删整首 / 删单句。token 只存本机。</p>
                 <div className="flex gap-1.5">
-                    <input value={token} onChange={e => setToken(e.target.value)} type="password" placeholder="ADMIN_TOKEN"
+                    <ApiSecretInput value={token} onApply={next => setToken(next)} placeholder="ADMIN_TOKEN"
                         className="flex-1 rounded-lg bg-black/25 px-3 py-2 text-[11.5px] text-amber-50 placeholder-white/25 outline-none" style={{ border: '1px solid rgba(220,190,120,.2)' }} />
                     <button onClick={() => load(token)} disabled={busy} className="text-[11px] px-3 rounded-lg bg-amber-400/85 text-black font-semibold disabled:opacity-40">拉取</button>
                 </div>
-                {loaded && (
-                    <button onClick={togglePause} disabled={busy}
-                        className="w-full text-[11.5px] py-2 rounded-lg font-semibold disabled:opacity-40"
-                        style={{ background: paused ? 'rgba(244,63,94,.85)' : 'rgba(255,255,255,.08)', color: paused ? '#fff' : 'rgba(255,255,255,.8)', border: '1px solid rgba(255,255,255,.12)' }}>
-                        {paused ? '● 已暂停诗歌推入（点击恢复）' : '暂停诗歌推入'}
-                    </button>
-                )}
             </div>
             <div className="flex-1 overflow-y-auto vr-reader-scroll px-3 py-3 space-y-2.5">
                 {!loaded ? (
@@ -1797,15 +2197,25 @@ const SignalAdminPanel: React.FC<{ onClose: () => void; addToast?: (m: string, t
                             )}
                         </div>
                         <div className="px-3 py-2 space-y-1">
-                            {(p.lines || []).map((l, i) => (
-                                <div key={l.seq} className="flex items-start gap-2 group">
-                                    {/* 显示用顺位行号；删除仍按内部 seq 定位 */}
-                                    <span className="tabular-nums text-[9px] mt-1 shrink-0 w-4 text-right text-indigo-300/40">{i + 1}</span>
-                                    <span className="flex-1 text-[12px] leading-relaxed text-white/85" style={{ fontStyle: 'italic' }}>{l.content} <span className="text-indigo-300/35 text-[9px] not-italic">— {l.pen}</span></span>
-                                    <button onClick={() => delLine(p.id, l.seq)} disabled={busy}
-                                        className="shrink-0 text-rose-300/70 active:text-rose-400 px-1" title="删这一句"><Trash size={12} /></button>
-                                </div>
-                            ))}
+                            {(p.lines || []).map((l, i) => {
+                                const lineKey = `${p.id}:${l.seq}`;
+                                return (
+                                    <div key={l.seq} className="flex items-start gap-2 group">
+                                        {/* 显示用顺位行号；删除仍按内部 seq 定位 */}
+                                        <span className="tabular-nums text-[9px] mt-1 shrink-0 w-4 text-right text-indigo-300/40">{i + 1}</span>
+                                        <span className="flex-1 text-[12px] leading-relaxed text-white/85" style={{ fontStyle: 'italic' }}>{l.content} <span className="text-indigo-300/35 text-[9px] not-italic">— {l.pen}</span></span>
+                                        {confirmLineKey === lineKey ? (
+                                            <span className="ml-auto flex items-center gap-1 shrink-0">
+                                                <button onClick={() => delLine(p.id, l.seq)} disabled={busy} className="text-[10px] px-2 py-0.5 rounded-full text-white font-semibold" style={{ background: 'rgba(244,63,94,.85)' }}>确认删除</button>
+                                                <button onClick={() => setConfirmLineKey(null)} disabled={busy} className="text-[10px] px-2 py-0.5 rounded-full text-white/70 bg-white/10">取消</button>
+                                            </span>
+                                        ) : (
+                                            <button onClick={() => setConfirmLineKey(lineKey)} disabled={busy}
+                                                className="shrink-0 text-rose-300/70 active:text-rose-400 px-1" title="删这一句" aria-label="删这一句"><Trash size={12} /></button>
+                                        )}
+                                    </div>
+                                );
+                            })}
                         </div>
                     </div>
                 ))}
@@ -2009,22 +2419,30 @@ const SignalPanel: React.FC<{ addToast?: (m: string, t?: any) => void; character
         addToast?.(whisper.trim() ? `${c.name} 带着你的话，正在信号坠落处落笔…` : `${c.name} 正在信号坠落处落笔…`, 'info');
     };
 
+    const stateRead = useRef(0);
+    const feedRead = useRef(0);
     const load = useCallback(async () => {
-        try { setState(await Signal.current()); setOffline(false); }
-        catch { setOffline(true); }
-        finally { setLoading(false); }
+        const read = ++stateRead.current;
+        try { const next = await Signal.current(); if (read === stateRead.current) { setState(next); setOffline(false); } }
+        catch { if (read === stateRead.current) setOffline(true); }
+        finally { if (read === stateRead.current) setLoading(false); }
     }, []);
     // 星图始终拉全量：分幕要按「每首在册子里的顺位」归幕，取子集会算错顺位；
     // 「只看我的回声」改为客户端过滤（mineCount 已随本机 device 标注，结果等价）。
     const loadFeed = useCallback(async () => {
-        try { setFeed(await Signal.feed(60)); } catch { /* 离线不影响 */ }
+        const read = ++feedRead.current;
+        try { const next = await Signal.feed(60); if (read === feedRead.current) setFeed(next); } catch { /* 离线不影响 */ }
     }, []);
 
     useEffect(() => {
         void load(); void loadFeed();
         const h = () => { void load(); void loadFeed(); };
         window.addEventListener('vr-session-done', h);
-        return () => window.removeEventListener('vr-session-done', h);
+        window.addEventListener(SIGNAL_OWNERSHIP_RECOVERED, h);
+        return () => {
+            window.removeEventListener('vr-session-done', h);
+            window.removeEventListener(SIGNAL_OWNERSHIP_RECOVERED, h);
+        };
     }, [load, loadFeed]);
 
     // 参与被打回（调 LLM 之前，零 token）→ 温柔提示
@@ -2350,7 +2768,7 @@ const SignalPanel: React.FC<{ addToast?: (m: string, t?: any) => void; character
                     </div>
                     <div className="flex-1 overflow-y-auto vr-reader-scroll px-3 py-3 space-y-1.5" onClick={e => e.stopPropagation()}>
                         {(() => { const joined = characters.filter(c => c.vrState?.enabled); return joined.length === 0 ? (
-                            <p className="text-[11px] text-white/40 text-center py-8 leading-relaxed">还没有角色接入彼方。<br />先去「接入」页给 ta 开启自主登入。</p>
+                            <p className="text-[11px] text-white/40 text-center py-8 leading-relaxed">选一位角色来彼方逛逛。<br />到「角色接入」开启后，就能手动安排活动；想让 ta 自己逛，再开启自动活动。</p>
                         ) : joined.map(c => (
                             <button key={c.id} onClick={() => participate(c)} className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl active:bg-white/5" style={{ background: 'rgba(255,255,255,.04)', border: '1px solid rgba(255,255,255,.06)' }}>
                                 {c.avatar ? <TokenImg value={c.avatar} className="h-8 w-8 rounded-full object-cover shrink-0" alt="" /> : <div className="h-8 w-8 rounded-full bg-indigo-400/40 shrink-0 flex items-center justify-center text-[12px] text-white/90">{c.name.slice(0, 1)}</div>}
@@ -2369,6 +2787,29 @@ const SignalPanel: React.FC<{ addToast?: (m: string, t?: any) => void; character
     );
 };
 
+const GuestbookMessageButton: React.FC<{
+    message: VRGuestbookMessage; selected: boolean;
+    onReply: () => void; onMenu: () => void;
+}> = ({ message: m, selected, onReply, onMenu }) => {
+    const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const held = useRef(false);
+    const pressOrigin = useRef({ x: 0, y: 0 });
+    const cancel = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
+    useEffect(() => cancel, []);
+    return <button type="button"
+        onPointerDown={e => { if (e.button !== 0) return; cancel(); pressOrigin.current = { x: e.clientX, y: e.clientY }; held.current = false; timer.current = setTimeout(() => { held.current = true; onMenu(); }, 500); }}
+        onPointerUp={cancel} onPointerMove={e => { if (Math.hypot(e.clientX - pressOrigin.current.x, e.clientY - pressOrigin.current.y) > 10) cancel(); }} onPointerCancel={cancel} onPointerLeave={cancel}
+        onContextMenu={e => { e.preventDefault(); cancel(); held.current = true; onMenu(); }}
+        onClick={() => { if (!held.current) onReply(); held.current = false; }}
+        aria-label={`${m.authorName}：${m.content}，长按编辑或删除`}
+        className="block text-left text-[12.5px] leading-relaxed text-white/85 px-2.5 py-1 rounded-lg w-fit max-w-full select-none"
+        style={{ background: selected ? 'rgba(96,165,250,0.18)' : 'rgba(255,255,255,0.055)', border: selected ? '1px solid rgba(125,211,252,.35)' : '1px solid transparent', WebkitTouchCallout: 'none' }}>
+        {m.replyToName && <span className="text-[10px] text-sky-200/45 mr-1">↩{m.replyToName}</span>}
+        {m.content}
+        {m.authorId !== 'user' && <span className="ml-2 text-[9px] text-sky-200/35">回复</span>}
+    </button>;
+};
+
 const RoomScene: React.FC<{
     roomId: VRRoomId; occupants: CharacterProfile[];
     latestByChar: Record<string, FeedItem>; onClose: () => void;
@@ -2376,8 +2817,9 @@ const RoomScene: React.FC<{
     characters: CharacterProfile[];
     userName: string;
     onUserBoardPost: (content: string, replyTo?: VRGuestbookMessage) => Promise<void>;
+    onUseModule: (character: CharacterProfile) => void;
     addToast?: (m: string, t?: any) => void;
-}> = ({ roomId, occupants, latestByChar, onClose, onJump, characters, userName, onUserBoardPost, addToast }) => {
+}> = ({ roomId, occupants, latestByChar, onClose, onJump, characters, userName, onUserBoardPost, onUseModule, addToast }) => {
     const room = getRoom(roomId);
     const slots = ROOM_SLOTS[roomId];
     const isMusic = roomId === 'music';
@@ -2394,6 +2836,22 @@ const RoomScene: React.FC<{
     const [posting, setPosting] = useState(false);
     const [gbPage, setGbPage] = useState(0);          // 留言墙翻页：0 = 最新一页
     const [confirmClear, setConfirmClear] = useState(false); // 一键清空二次确认
+    const [messageMenu, setMessageMenu] = useState<VRGuestbookMessage | null>(null);
+    const [editingMessage, setEditingMessage] = useState<VRGuestbookMessage | null>(null);
+    const [messageDraft, setMessageDraft] = useState('');
+    const [deletingMessage, setDeletingMessage] = useState<VRGuestbookMessage | null>(null);
+    const [savingMessage, setSavingMessage] = useState(false);
+    const changeMessage = async (message: VRGuestbookMessage, content: string | null) => {
+        if (savingMessage) return;
+        setSavingMessage(true);
+        try {
+            await DB.editVRGuestbookMessage(message.id, content);
+            setBoard(await DB.getVRGuestbook());
+            if (replyingTo?.id === message.id) setReplyingTo(content === null ? null : { ...message, content });
+            setEditingMessage(null); setDeletingMessage(null);
+        } catch { addToast?.('留言保存失败，请重试', 'error'); }
+        finally { setSavingMessage(false); }
+    };
     const [hideChibi, setHideChibi] = useState(false);  // 隐藏小人（留言簿等文字面板会被小人挡住时用）
     const music = useMusic();
 
@@ -2403,7 +2861,8 @@ const RoomScene: React.FC<{
         void load();
         const onDone = () => { void load(); };
         window.addEventListener('vr-session-done', onDone);
-        return () => window.removeEventListener('vr-session-done', onDone);
+        window.addEventListener('vr-guestbook-updated', onDone);
+        return () => { window.removeEventListener('vr-session-done', onDone); window.removeEventListener('vr-guestbook-updated', onDone); };
     }, [isGuestbook]);
 
     const submitPost = async () => {
@@ -2477,7 +2936,7 @@ const RoomScene: React.FC<{
                 {/* 顶栏 */}
                 <div className="absolute top-0 left-0 right-0 flex items-center gap-2.5 px-4 pb-3 z-[120]"
                     style={{ background: 'linear-gradient(180deg,rgba(5,6,14,.55),transparent)', paddingTop: VR_TOP }}>
-                    <button onClick={onClose} className="h-10 w-10 -ml-2 rounded-full bg-white/10 backdrop-blur-md active:bg-white/20 text-white/90 border border-white/10 flex items-center justify-center"><CaretLeft size={20} weight="regular" /></button>
+                    <button onClick={onClose} aria-label={`离开 ${room.name}`} className="h-10 w-10 -ml-2 rounded-full bg-white/10 backdrop-blur-md active:bg-white/20 text-white/90 border border-white/10 flex items-center justify-center"><CaretLeft size={20} weight="regular" /></button>
                     <span className="text-[16px] text-white drop-shadow flex items-center gap-1.5 tracking-[0.14em]" style={{ fontFamily: `'Noto Serif SC',serif`, fontWeight: 500 }}>{room.name}</span>
                     <div className="ml-auto flex items-center gap-2">
                         {occupants.length > 0 && (
@@ -2511,7 +2970,7 @@ const RoomScene: React.FC<{
                         ) : (
                             <div className="rounded-2xl p-3 text-center backdrop-blur-md" style={{ background: 'rgba(20,8,40,0.5)', border: '1px solid rgba(255,123,213,0.25)' }}>
                                 <p className="text-[11px] text-pink-100/80">还没有人放歌。让有音乐人格的角色逛进来，ta 就会点一首。</p>
-                                <p className="text-[9.5px] text-pink-200/50 mt-1">没有音乐人格？去「音乐」App 给角色生成一个网易云档案。</p>
+                                {packageHas('neteaseMusic') && <p className="text-[9.5px] text-pink-200/50 mt-1">没有音乐人格？去「音乐」App 给角色生成一个网易云档案。</p>}
                             </div>
                         )}
                         {musicState?.queue && musicState.queue.length > 0 && (
@@ -2537,7 +2996,7 @@ const RoomScene: React.FC<{
                     const groups: VRGuestbookMessage[][] = [];
                     for (const m of msgs) {
                         const g = groups[groups.length - 1];
-                        if (g && g[0].authorId === m.authorId && !m.replyToName && (m.createdAt - g[g.length - 1].createdAt) < 5 * 60 * 1000) g.push(m);
+                        if (g && g[0].authorId === m.authorId && !m.kind && !m.replyToName && (m.createdAt - g[g.length - 1].createdAt) < 5 * 60 * 1000) g.push(m);
                         else groups.push([m]);
                     }
                     return (
@@ -2561,30 +3020,25 @@ const RoomScene: React.FC<{
                                 ) : groups.map(g => {
                                     const head = g[0];
                                     const isUser = head.authorId === 'user';
+                                    const isAnnouncement = head.kind === 'collection-unlock';
                                     const ch = isUser ? null : characters.find(c => c.id === head.authorId);
                                     const name = isUser ? head.authorName : (ch?.name || head.authorName);
                                     const hue = (() => { let h = 0; for (let i = 0; i < head.authorId.length; i++) h = (h * 31 + head.authorId.charCodeAt(i)) % 360; return h; })();
-                                    const nameColor = isUser ? '#7dd3fc' : `hsl(${hue},72%,74%)`;
+                                    const nameColor = isAnnouncement ? '#e9cf9c' : isUser ? '#7dd3fc' : `hsl(${hue},72%,74%)`;
                                     return (
                                         <div key={head.id} className="flex gap-2.5">
                                             {ch?.avatar
                                                 ? <TokenImg value={ch.avatar} className="h-8 w-8 rounded-full object-cover shrink-0 mt-0.5" alt="" />
-                                                : <div className="h-8 w-8 rounded-full shrink-0 mt-0.5 flex items-center justify-center text-[12px] font-bold text-white/95" style={{ background: isUser ? 'linear-gradient(135deg,#38bdf8,#6366f1)' : `hsl(${hue},45%,42%)` }}>{name.slice(0, 1)}</div>}
+                                                : <div className="h-8 w-8 rounded-full shrink-0 mt-0.5 flex items-center justify-center text-[12px] font-bold text-white/95" style={{ background: isUser ? 'linear-gradient(135deg,#38bdf8,#6366f1)' : `hsl(${hue},45%,42%)` }}>{isAnnouncement ? '✧' : name.slice(0, 1)}</div>}
                                             <div className="min-w-0 flex-1">
                                                 <div className="flex items-baseline gap-1.5">
                                                     <span className="text-[12px] font-bold" style={{ color: nameColor }}>{name}</span>
+                                                    {isAnnouncement && <span className="text-[9px] text-amber-200/70">图鉴解锁</span>}
                                                     <span className="text-[8.5px] text-white/30 tabular-nums">{new Date(head.createdAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
                                                 </div>
                                                 <div className="mt-1 space-y-1">
                                                     {g.map(m => (
-                                                        <button key={m.id} type="button" onClick={() => startReply(m)} disabled={m.authorId === 'user'}
-                                                            aria-label={m.authorId === 'user' ? undefined : `回复 ${m.authorName}：${m.content}`}
-                                                            className="block text-left text-[12.5px] leading-relaxed text-white/85 px-2.5 py-1 rounded-lg w-fit max-w-full disabled:cursor-default active:scale-[0.99]"
-                                                            style={{ background: replyingTo?.id === m.id ? 'rgba(96,165,250,0.18)' : 'rgba(255,255,255,0.055)', border: replyingTo?.id === m.id ? '1px solid rgba(125,211,252,.35)' : '1px solid transparent' }}>
-                                                            {m.replyToName && <span className="text-[10px] text-sky-200/45 mr-1">↩{m.replyToName}</span>}
-                                                            {m.content}
-                                                            {m.authorId !== 'user' && <span className="ml-2 text-[9px] text-sky-200/35">回复</span>}
-                                                        </button>
+                                                        <GuestbookMessageButton key={m.id} message={m} selected={replyingTo?.id === m.id} onReply={() => startReply(m)} onMenu={() => setMessageMenu(m)} />
                                                     ))}
                                                 </div>
                                             </div>
@@ -2606,6 +3060,18 @@ const RoomScene: React.FC<{
                 })()}
 
                 {/* 邮局：信件管理面板 */}
+                <ActionSheet open={!!messageMenu} title={messageMenu?.authorName} onClose={() => setMessageMenu(null)} actions={[
+                    { label: '编辑留言', onClick: () => { setEditingMessage(messageMenu); setMessageDraft(messageMenu?.content || ''); setMessageMenu(null); } },
+                    { label: '删除留言', danger: true, onClick: () => { setDeletingMessage(messageMenu); setMessageMenu(null); } },
+                ]} />
+                <ConfirmDialog open={!!deletingMessage} title="删除这条留言？" message="只删除留言墙上的这条记录。" onCancel={() => { if (!savingMessage) setDeletingMessage(null); }} onConfirm={() => { if (deletingMessage) void changeMessage(deletingMessage, null); }} />
+                {editingMessage && <div className="fixed inset-0 z-[300] bg-black/60 flex items-center justify-center p-5" role="dialog" aria-modal="true" aria-label="编辑留言">
+                    <div className="w-full max-w-md rounded-2xl bg-slate-900 p-4 text-white">
+                        <h3>编辑留言</h3>
+                        <textarea autoFocus aria-label="留言内容" value={messageDraft} onChange={e => setMessageDraft(e.target.value)} className="w-full h-32 my-3 p-3 rounded-xl bg-white/10" />
+                        <div className="flex justify-end gap-4"><button disabled={savingMessage} onClick={() => setEditingMessage(null)}>取消</button><button disabled={savingMessage || !messageDraft.trim()} onClick={() => void changeMessage(editingMessage, messageDraft.trim())}>{savingMessage ? '保存中…' : '保存'}</button></div>
+                    </div>
+                </div>}
                 {isPostOffice && <PostOfficePanel addToast={addToast} characters={characters} userName={userName} />}
 
                 {/* 剧院：话剧部门面板（投稿 / 编排 / 演出 / 历史） */}
@@ -2615,6 +3081,7 @@ const RoomScene: React.FC<{
                 {isSignal && <SignalPanel addToast={addToast} characters={characters} />}
 
                 {/* chibi 站位（可隐藏，避免挡住留言墙等文字） */}
+                <HalloweenPumpkins/>
                 {!hideChibi && occupants.map((c, i) => {
                     const slot = slots[i % slots.length];
                     const latest = latestByChar[c.id];
@@ -2628,7 +3095,7 @@ const RoomScene: React.FC<{
                 })}
                 {occupants.length === 0 && !isMusic && !isGuestbook && !isPostOffice && !isTheater && (
                     <div className="absolute inset-0 flex items-center justify-center">
-                        <p className="text-white/70 text-[12px] bg-black/30 rounded-full px-4 py-2">这个房间还没有人。去「接入」启用角色吧。</p>
+                        <p className="text-white/70 text-[12px] bg-black/30 rounded-full px-4 py-2">这个房间还没有人。去「角色接入」启用角色吧。</p>
                     </div>
                 )}
 
@@ -2690,278 +3157,27 @@ const RoomScene: React.FC<{
                         })() : (
                             <p className="text-[12px] text-indigo-300/60">还没有留下动态，等 ta 下一次登入吧。</p>
                         )}
-                    </div>
-                </div>
-            )}
-        </div>
-    );
-};
-
-// ============ 书库 ============
-const LibraryView: React.FC<{
-    novels: VRWorldNovel[]; characters: CharacterProfile[];
-    onOpen: (n: VRWorldNovel) => void; onAdd: () => void; onDelete: (id: string) => void;
-}> = ({ novels, characters, onOpen, onAdd, onDelete }) => (
-    <div className="space-y-3">
-        <button onClick={onAdd} className="w-full rounded-xl py-2.5 text-[13px] font-bold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform shadow-[0_4px_14px_rgba(120,100,255,0.4)]"
-            style={{ background: 'linear-gradient(120deg, rgba(150,168,255,.92), rgba(188,168,255,.85) 55%, rgba(150,212,204,.9))' }}>
-            <Plus size={16} weight="bold" /> 上传小说（支持 .txt）
-        </button>
-        {novels.length === 0 ? (
-            <p className="text-[11px] text-indigo-300/50 py-6 text-center">书库空空如也。上传的小说是所有角色共享的读物，每个角色各自留批注、各自记书签。</p>
-        ) : (
-            <PagedList items={novels} perPage={20} render={(novel) => {
-                const readers = characters.filter(c => getBookmark(c.vrState?.novelBookmarks, novel.id) > 0);
-                return (
-                    <div key={novel.id} className="rounded-2xl p-3.5 mb-3 backdrop-blur-sm" style={{ background: 'rgba(255,255,255,0.045)', border: '1px solid rgba(255,255,255,0.07)' }}>
-                        <div className="flex items-start gap-2">
-                            <BookOpen size={18} weight="fill" className="text-amber-200 mt-0.5 shrink-0" />
-                            <div className="flex-1 min-w-0">
-                                <div className="text-[13px] font-bold truncate">{novel.title}</div>
-                                {novel.author && <div className="text-[10px] text-indigo-300/60">{novel.author}</div>}
-                                <div className="text-[10px] text-indigo-300/50 mt-0.5">{novel.segments.length} 段 · {novel.totalChars.toLocaleString()} 字</div>
-                            </div>
-                            <button onClick={() => onDelete(novel.id)} className="p-1.5 rounded-full active:bg-white/10 text-indigo-300/50"><Trash size={15} /></button>
-                        </div>
-                        {readers.length > 0 && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                                {readers.map(c => {
-                                    const bm = getBookmark(c.vrState?.novelBookmarks, novel.id);
-                                    const pct = Math.round((bm / Math.max(1, novel.segments.length)) * 100);
-                                    return <span key={c.id} className="text-[9.5px] bg-white/10 rounded-full px-2 py-0.5 text-indigo-100/80">{c.name} {pct}%</span>;
-                                })}
-                            </div>
+                        <HalloweenActions actorId={detail.id} name={detail.name}/>
+                        {detail.id !== 'user' && (
+                            <>
+                                {detail.vrState?.sarModule && (
+                                    <p className="mt-3 text-[10px] leading-relaxed text-emerald-100/55">
+                                        当前模块：{detail.vrState.sarModule.moduleTitle} · {detail.vrState.sarModule.phase === 'active'
+                                            ? `剩余 ${detail.vrState.sarModule.remainingTurns} 回合`
+                                            : `稳定期 ${detail.vrState.sarModule.afterglowTurns}/3`}
+                                    </p>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => { onUseModule(detail); setDetail(null); }}
+                                    className="mt-4 flex h-11 w-full items-center justify-center gap-2 border border-emerald-100/20 bg-emerald-300/10 text-[12px] tracking-[.08em] text-emerald-50 active:scale-[.985]"
+                                >
+                                    <MagicWand size={16} weight="fill" />抓住 {detail.name} · 使用模块
+                                </button>
+                                <p className="mt-2 text-center text-[9px] text-white/35">无论 TA 正在哪个区域，都可以从你的模块袋装载</p>
+                            </>
                         )}
-                        <button onClick={() => onOpen(novel)} className="mt-2 text-[11px] text-indigo-300 font-semibold flex items-center gap-0.5 active:opacity-70">翻开阅读 / 看批注 <CaretRight size={12} weight="bold" /></button>
                     </div>
-                );
-            }} />
-        )}
-    </div>
-);
-
-// ============ 阅读器主题 ============
-interface ReaderTheme { id: string; name: string; bg: string; paper: string; text: string; sub: string; accent: string; annBg: string; }
-const READER_THEMES: ReaderTheme[] = [
-    { id: 'paper', name: '纸白', bg: '#e9e3d6', paper: '#f7f3ea', text: '#322d25', sub: '#8a7f6c', accent: '#a0673b', annBg: '#efe7d4' },
-    { id: 'sepia', name: '羊皮', bg: '#d8c6a3', paper: '#ece0c6', text: '#48381f', sub: '#917a52', accent: '#8a5a2b', annBg: '#e2d3b2' },
-    { id: 'green', name: '护眼', bg: '#bcd4bc', paper: '#d6e8d4', text: '#26331f', sub: '#5d7350', accent: '#3f6b3a', annBg: '#cadfc6' },
-    { id: 'night', name: '夜阅', bg: '#15161a', paper: '#1f2128', text: '#cfc9bd', sub: '#7d7869', accent: '#c0915a', annBg: '#262932' },
-    { id: 'ink', name: '墨黑', bg: '#0a0a0e', paper: '#131319', text: '#b9b4ab', sub: '#6f6a78', accent: '#8b9bff', annBg: '#1a1a24' },
-];
-const FONT_SIZES = [13, 15, 17, 20];
-const READER_THEME_KEY = 'vr_reader_theme';
-const READER_FONT_KEY = 'vr_reader_font';
-const READER_MODE_KEY = 'vr_reader_mode'; // 'page' | 'scroll'
-// 用户书签（段索引，per-novel，独立于角色书签）
-const userBmKey = (id: string) => `vr_user_bm_${id}`;
-const readUserBm = (id: string): number => {
-    const v = Number(localStorage.getItem(userBmKey(id)));
-    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
-};
-const writeUserBm = (id: string, idx: number) => {
-    try { localStorage.setItem(userBmKey(id), String(Math.max(0, idx))); } catch { /* ignore */ }
-};
-
-// 单段渲染（翻页/滚动共用）
-const SegBlock: React.FC<{
-    seg: { idx: number; text: string }; anns: VRNovelAnnotation[];
-    theme: ReaderTheme; fontSize: number; nameOf: (id: string) => string | undefined; highlight?: boolean;
-}> = ({ seg, anns, theme, fontSize, nameOf, highlight }) => (
-    <div data-seg={seg.idx} className="mb-5 rounded-lg transition-colors" style={highlight ? { background: `${theme.accent}1f`, boxShadow: `0 0 0 2px ${theme.accent}66`, padding: '8px 10px', margin: '0 -10px 20px' } : undefined}>
-        <p className="whitespace-pre-wrap" style={{ color: theme.text, fontSize, lineHeight: 1.9, textIndent: '2em' }}>{seg.text}</p>
-        {anns.map(a => (
-            <div key={a.id} className="mt-2 ml-2 rounded-lg px-3 py-2" style={{ background: theme.annBg, borderLeft: `3px solid ${theme.accent}` }}>
-                <span className="font-bold" style={{ color: theme.accent, fontSize: fontSize - 3 }}>{nameOf(a.authorId) || a.authorName}</span>
-                {a.targetAnnotationId && <span style={{ color: theme.sub, fontSize: fontSize - 3 }}> 回应</span>}
-                <span style={{ color: theme.text, fontSize: fontSize - 3 }}>：{stripLeakedAttrs(a.content)}</span>
-            </div>
-        ))}
-    </div>
-);
-
-const ReaderModal: React.FC<{ novel: VRWorldNovel; characters: CharacterProfile[]; onClose: () => void; initialSeg?: number; peek?: boolean; }> = ({ novel, characters, onClose, initialSeg, peek }) => {
-    const PAGE_SIZE = 8;
-    const total = novel.segments.length;
-    // peek（查看某条批注）时落在 initialSeg，且全程不写用户书签
-    const initialBm = useMemo(() => {
-        const base = (initialSeg != null) ? initialSeg : readUserBm(novel.id);
-        return Math.min(Math.max(0, base), Math.max(0, total - 1));
-    }, [novel.id, total, initialSeg]);
-
-    const [annotations, setAnnotations] = useState<VRNovelAnnotation[]>([]);
-    const [themeId, setThemeId] = useState<string>(() => localStorage.getItem(READER_THEME_KEY) || 'paper');
-    const [fontSize, setFontSize] = useState<number>(() => Number(localStorage.getItem(READER_FONT_KEY)) || 15);
-    const [mode, setMode] = useState<'page' | 'scroll'>(() => (localStorage.getItem(READER_MODE_KEY) === 'scroll' ? 'scroll' : 'page'));
-    const [showCtl, setShowCtl] = useState(false);
-
-    // 翻页态
-    const [page, setPage] = useState(() => Math.floor(initialBm / PAGE_SIZE));
-    // 滚动态：窗口 [winStart, winEnd)，初始落在书签处
-    const [winStart, setWinStart] = useState(() => initialBm);
-    const [winEnd, setWinEnd] = useState(() => Math.min(total, initialBm + 30));
-    const [topSeg, setTopSeg] = useState(initialBm);
-
-    const scrollRef = useRef<HTMLDivElement>(null);
-    const prevHeightRef = useRef<number | null>(null);
-    const bmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-    useEffect(() => { void (async () => setAnnotations(await DB.getVRAnnotations(novel.id)))(); }, [novel.id]);
-    useEffect(() => { localStorage.setItem(READER_THEME_KEY, themeId); }, [themeId]);
-    useEffect(() => { localStorage.setItem(READER_FONT_KEY, String(fontSize)); }, [fontSize]);
-
-    // 翻页：换页存书签 + 回顶（peek 模式不写书签）
-    useEffect(() => {
-        if (mode !== 'page') return;
-        if (!peek) writeUserBm(novel.id, page * PAGE_SIZE);
-        if (scrollRef.current) scrollRef.current.scrollTop = 0;
-    }, [page, mode, novel.id, peek]);
-
-    // 滚动：prepend 后补偿滚动位置，避免跳动
-    useLayoutEffect(() => {
-        if (prevHeightRef.current != null && scrollRef.current) {
-            const el = scrollRef.current;
-            el.scrollTop += el.scrollHeight - prevHeightRef.current;
-            prevHeightRef.current = null;
-        }
-    }, [winStart]);
-
-    const switchMode = (m: 'page' | 'scroll') => {
-        if (m === mode) return;
-        if (m === 'scroll') {
-            const bm = page * PAGE_SIZE;
-            setWinStart(bm); setWinEnd(Math.min(total, bm + 30)); setTopSeg(bm);
-        } else {
-            setPage(Math.floor(readUserBm(novel.id) / PAGE_SIZE));
-        }
-        setMode(m);
-        localStorage.setItem(READER_MODE_KEY, m);
-    };
-
-    const onScroll = () => {
-        const el = scrollRef.current;
-        if (!el || mode !== 'scroll') return;
-        // 触底加载更多
-        if (el.scrollTop + el.clientHeight > el.scrollHeight - 900 && winEnd < total) {
-            setWinEnd(e => Math.min(total, e + 20));
-        }
-        // 触顶往回加载
-        if (el.scrollTop < 400 && winStart > 0) {
-            prevHeightRef.current = el.scrollHeight;
-            setWinStart(s => Math.max(0, s - 20));
-        }
-        // 节流存书签（取顶部首个可见段）
-        if (bmTimerRef.current) return;
-        bmTimerRef.current = setTimeout(() => {
-            bmTimerRef.current = null;
-            const cur = scrollRef.current;
-            if (!cur) return;
-            const top = cur.scrollTop;
-            const nodes = cur.querySelectorAll<HTMLElement>('[data-seg]');
-            for (const n of Array.from(nodes)) {
-                if (n.offsetTop + n.offsetHeight > top + 4) {
-                    const idx = Number(n.dataset.seg);
-                    setTopSeg(idx); if (!peek) writeUserBm(novel.id, idx);
-                    break;
-                }
-            }
-        }, 300);
-    };
-
-    const theme = READER_THEMES.find(t => t.id === themeId) || READER_THEMES[0];
-    const annBySeg = useMemo(() => groupAnnotationsBySeg(annotations), [annotations]);
-    const nameOf = (id: string) => characters.find(c => c.id === id)?.name;
-    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-    const renderSegs = mode === 'page'
-        ? novel.segments.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
-        : novel.segments.slice(winStart, winEnd);
-
-    return (
-        <div className="fixed inset-0 z-50 flex flex-col" style={{ background: theme.bg }}>
-            {/* 顶栏 */}
-            <div className="flex items-center gap-2 px-4 pb-2 shrink-0" style={{ borderBottom: `1px solid ${theme.accent}22`, paddingTop: VR_TOP }}>
-                <button onClick={onClose} className="p-1.5 -ml-1.5 rounded-full active:bg-black/5" style={{ color: theme.text }}><X size={20} weight="bold" /></button>
-                <div className="min-w-0 flex-1">
-                    <div className="text-[14px] font-bold truncate" style={{ color: theme.text }}>{novel.title}</div>
-                    <div className="text-[10px]" style={{ color: theme.sub }}>
-                        {mode === 'page'
-                            ? `第 ${page * PAGE_SIZE + 1}~${Math.min((page + 1) * PAGE_SIZE, total)} 段 / 共 ${total} 段`
-                            : `读到第 ${topSeg + 1} 段 / 共 ${total} 段 · ${Math.round((topSeg / Math.max(1, total)) * 100)}%`}
-                    </div>
-                </div>
-                <button onClick={() => setShowCtl(s => !s)} className="p-1.5 rounded-full active:bg-black/5" style={{ color: theme.accent }}><Palette size={18} weight="bold" /></button>
-            </div>
-
-            {peek && (
-                <div className="px-4 py-1.5 shrink-0 text-[11px] text-center" style={{ background: `${theme.accent}1a`, color: theme.accent }}>
-                    正在查看批注位置 · 不会改动你的书签
-                </div>
-            )}
-
-            {/* 控制条：主题 / 字号 / 模式 */}
-            {showCtl && (
-                <div className="px-4 py-2.5 shrink-0 space-y-2.5" style={{ background: theme.paper, borderBottom: `1px solid ${theme.accent}22` }}>
-                    <div className="flex items-center gap-2">
-                        <Palette size={14} style={{ color: theme.sub }} />
-                        <div className="flex gap-1.5 flex-1">
-                            {READER_THEMES.map(t => (
-                                <button key={t.id} onClick={() => setThemeId(t.id)}
-                                    className="flex-1 h-8 rounded-lg flex items-center justify-center text-[10px] font-bold transition-all"
-                                    style={{ background: t.paper, color: t.text, border: themeId === t.id ? `2px solid ${t.accent}` : `1px solid ${t.accent}33` }}>
-                                    {t.name}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                        <TextAa size={14} style={{ color: theme.sub }} />
-                        <div className="flex gap-1.5 flex-1">
-                            {FONT_SIZES.map(fs => (
-                                <button key={fs} onClick={() => setFontSize(fs)}
-                                    className="w-9 h-7 rounded-lg font-bold transition-all"
-                                    style={{ background: fontSize === fs ? theme.accent : 'transparent', color: fontSize === fs ? theme.paper : theme.sub, border: `1px solid ${theme.accent}44`, fontSize: Math.min(fs, 15) }}>
-                                    A
-                                </button>
-                            ))}
-                        </div>
-                        {/* 模式切换 */}
-                        <div className="flex gap-1.5">
-                            {(['page', 'scroll'] as const).map(m => (
-                                <button key={m} onClick={() => switchMode(m)}
-                                    className="px-2.5 h-7 rounded-lg text-[11px] font-bold transition-all"
-                                    style={{ background: mode === m ? theme.accent : 'transparent', color: mode === m ? theme.paper : theme.sub, border: `1px solid ${theme.accent}44` }}>
-                                    {m === 'page' ? '翻页' : '滚动'}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-                    <div className="text-[10px] leading-snug pt-0.5" style={{ color: theme.sub }}>书里的批注都是角色自己留的；你可以翻看，暂时还不能亲自写批注。</div>
-                </div>
-            )}
-
-            {/* 正文 */}
-            <div ref={scrollRef} onScroll={mode === 'scroll' ? onScroll : undefined}
-                className="flex-1 overflow-y-auto vr-reader-scroll px-5 py-4" style={{ background: theme.bg, fontFamily: `'Noto Serif SC','Songti SC','Noto Serif','Georgia',serif` }}>
-                {mode === 'scroll' && winStart > 0 && (
-                    <div className="text-center text-[10px] mb-3" style={{ color: theme.sub }}>—— 上滑加载更早内容 ——</div>
-                )}
-                {renderSegs.map(seg => (
-                    <SegBlock key={seg.idx} seg={seg} anns={annBySeg.get(seg.idx) || []} theme={theme} fontSize={fontSize} nameOf={nameOf} highlight={peek && seg.idx === initialSeg} />
-                ))}
-            </div>
-
-            {/* 底栏 */}
-            {mode === 'page' ? (
-                <div className="flex items-center justify-between px-5 py-2.5 shrink-0" style={{ background: theme.paper, borderTop: `1px solid ${theme.accent}22`, paddingBottom: vrBottomPad('0.625rem') }}>
-                    <button disabled={page === 0} onClick={() => setPage(p => Math.max(0, p - 1))} className="text-[12px] disabled:opacity-30 font-semibold" style={{ color: theme.accent }}>‹ 上一页</button>
-                    <span className="text-[11px]" style={{ color: theme.sub }}>{page + 1} / {totalPages}</span>
-                    <button disabled={page >= totalPages - 1} onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))} className="text-[12px] disabled:opacity-30 font-semibold" style={{ color: theme.accent }}>下一页 ›</button>
-                </div>
-            ) : (
-                <div className="flex items-center justify-center gap-4 px-5 py-2 shrink-0" style={{ background: theme.paper, borderTop: `1px solid ${theme.accent}22`, paddingBottom: vrBottomPad('0.5rem') }}>
-                    <button onClick={() => { setWinStart(0); setWinEnd(Math.min(total, 30)); setTopSeg(0); if (scrollRef.current) scrollRef.current.scrollTop = 0; }}
-                        className="text-[11px] font-semibold" style={{ color: theme.accent }}>↑ 从头</button>
-                    <span className="text-[10px]" style={{ color: theme.sub }}>滚动阅读 · 自动记录位置</span>
                 </div>
             )}
         </div>
@@ -2979,10 +3195,12 @@ type UploadFileInfo = {
 };
 
 const UploadModal: React.FC<{
+    categories: VRLibraryCategory[]; initialCategoryId?: string;
     onClose: () => void;
     onCommit: (novel: VRWorldNovel) => Promise<void> | void;
     onError: (msg: string) => void;
-}> = ({ onClose, onCommit, onError }) => {
+}> = ({ onClose, onCommit, onError, categories, initialCategoryId }) => {
+    const [categoryId, setCategoryId] = useState(initialCategoryId || '');
     const uploadFieldClass = 'w-full rounded-lg border border-indigo-100/70 bg-white px-3 py-2 text-slate-800 caret-indigo-500 placeholder:text-indigo-300 outline-none focus:border-indigo-300';
     const [title, setTitle] = useState('');
     const [author, setAuthor] = useState('');
@@ -3095,7 +3313,7 @@ const UploadModal: React.FC<{
                 onProgress: (r) => setProgress(Math.round(r * 100)),
             });
             if (novel.segments.length === 0) { onError('正文是空的'); setBusy(false); return; }
-            await onCommit(novel);
+            await onCommit({ ...novel, categoryId: categories.some(c => c.id === categoryId) ? categoryId : undefined });
             trackEvent('上架一本小说到书库');
         } catch (e) {
             console.error('[VRWorld] build novel failed', e);
@@ -3133,13 +3351,13 @@ const UploadModal: React.FC<{
                             <div className="flex items-center gap-1.5 mt-2">
                                 <span className="text-[9.5px] text-indigo-300/55 shrink-0">乱码？换编码</span>
                                 <select value={chosenEncoding} onChange={e => redecode(e.target.value)}
-                                    className="flex-1 text-[10px] bg-[#1b2236] text-indigo-100 border border-indigo-300/25 rounded px-1.5 py-1 outline-none">
-                                    <option value="auto">自动识别</option>
-                                    <option value="utf-8">UTF-8</option>
-                                    <option value="gb18030">简体中文 · GB18030 / GBK</option>
-                                    <option value="big5">繁体中文 · Big5</option>
-                                    <option value="shift_jis">日文 · Shift_JIS</option>
-                                    <option value="euc-jp">日文 · EUC-JP</option>
+                                    className="flex-1 text-[10px] bg-[#1b2236] text-indigo-100 [color-scheme:dark] border border-indigo-300/25 rounded px-1.5 py-1 outline-none">
+                                    <option value="auto" className="bg-[#1b2236] text-indigo-100">自动识别</option>
+                                    <option value="utf-8" className="bg-[#1b2236] text-indigo-100">UTF-8</option>
+                                    <option value="gb18030" className="bg-[#1b2236] text-indigo-100">简体中文 · GB18030 / GBK</option>
+                                    <option value="big5" className="bg-[#1b2236] text-indigo-100">繁体中文 · Big5</option>
+                                    <option value="shift_jis" className="bg-[#1b2236] text-indigo-100">日文 · Shift_JIS</option>
+                                    <option value="euc-jp" className="bg-[#1b2236] text-indigo-100">日文 · EUC-JP</option>
                                 </select>
                             </div>
                         )}
@@ -3154,6 +3372,7 @@ const UploadModal: React.FC<{
                 <div className="space-y-2.5">
                     <input value={title} onChange={e => setTitle(e.target.value)} placeholder="书名（必填）" className={`${uploadFieldClass} text-[13px]`} />
                     <input value={author} onChange={e => setAuthor(e.target.value)} placeholder="作者（选填）" className={`${uploadFieldClass} text-[13px]`} />
+                    <label className="block text-[11px] text-indigo-100">书籍分类<select aria-label="上架书籍分类" value={categoryId} onChange={e => setCategoryId(e.target.value)} disabled={busy} className={`${uploadFieldClass} mt-1 text-[13px]`}><option value="">未分类</option>{categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
                     <input value={summary} onChange={e => setSummary(e.target.value)} placeholder="一句话简介（选填，喂给角色当背景）" className={`${uploadFieldClass} text-[13px]`} />
                     {!fileInfo && (
                         <>
@@ -3201,7 +3420,7 @@ const ChibiEditor: React.FC<{
 
     const isSully = (char.name || '').toLowerCase().includes('sully');
     // 回填：捏人器 init 读 presets（扁平 map），用上次导出的 state.selected
-    const presets = existing?.state?.selected || (isSully ? { skin: 'skin_1', fronthair: 'fronthair_99', eyes: 'eyes_99' } : undefined);
+    const presets = existing?.state?.selected || (isSully ? sullyPresets() : undefined);
 
     const onConfirm = (r: ChibiResult) => {
         setImg(r.transparentDataUrl);
@@ -3331,7 +3550,7 @@ const UserChibiEditor: React.FC<{
 };
 
 // ============ 用户本人接入彼方面板（捏 chibi / 选房间 / 写在干嘛 / 广播） ============
-const USER_VR_PRESETS = ['在看小说', '在自习 / 刷题', '在听歌单曲循环', '单纯挂机放空', '在娱乐室瞎玩', '在写漂流信'];
+const USER_VR_PRESETS = ['在看小说', '在自习 / 刷题', '在听歌单曲循环', '单纯挂机放空', '在娱乐室瞎玩', ...(vrRoomInPackage('postoffice') ? ['在写漂流信'] : [])];
 const UserVRPanel: React.FC<{
     userProfile?: UserProfile;
     updateUserProfile: (u: Partial<UserProfile>) => void;
@@ -3348,7 +3567,7 @@ const UserVRPanel: React.FC<{
     // userProfile 外部变化（如刚捏完 chibi）时同步本地草稿
     useEffect(() => { setRoom(uv?.currentRoom || 'guestbook'); setActivity(uv?.activity || ''); }, [uv?.currentRoom, uv?.activity]);
 
-    const ROOMS: [VRRoomId, string][] = [['library', '图书馆'], ['music', '听歌房'], ['guestbook', '留言簿'], ['gym', '娱乐室'], ['postoffice', '邮局']];
+    const ROOMS = ([['library', '图书馆'], ['music', '听歌房'], ['guestbook', '留言簿'], ['gym', '娱乐室'], ['postoffice', '邮局'], ['sar', 'SAR 活动空间']] as [VRRoomId, string][]).filter(([rid]) => vrRoomInPackage(rid));
 
     const join = () => {
         if (!chibi?.img) { onEditChibi(); return; } // 没捏小人 → 先捏，再回来开接入
@@ -3406,6 +3625,30 @@ const UserVRPanel: React.FC<{
                         className="mt-3 w-full rounded-xl py-2 text-[12.5px] font-bold text-white" style={{ background: 'linear-gradient(120deg, rgba(150,168,255,.92), rgba(188,168,255,.85) 55%, rgba(150,212,204,.9))' }}>
                         保存并广播给所有角色
                     </button>
+                    <div className="mt-3 flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/10 px-3 py-2.5">
+                        <ShieldCheck size={17} weight={uv?.allowCharacterModules ? 'fill' : 'regular'} className={uv?.allowCharacterModules ? 'text-emerald-200' : 'text-indigo-200/45'} />
+                        <div className="min-w-0 flex-1">
+                            <div className="text-[11px] font-semibold text-white/80">允许角色对我使用模块</div>
+                            <div className="mt-0.5 text-[9px] leading-relaxed text-indigo-200/40">默认关闭；仅在你与角色同时位于 SAR 时可能触发，持续 5 次成功互动。</div>
+                        </div>
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={uv?.allowCharacterModules === true}
+                            aria-label="允许角色对我使用模块"
+                            onClick={() => updateUserProfile({ vrState: { ...(uv || {}), allowCharacterModules: uv?.allowCharacterModules !== true } })}
+                            className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${uv?.allowCharacterModules ? 'bg-emerald-400/75' : 'bg-white/15'}`}
+                        >
+                            <span className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white transition-transform ${uv?.allowCharacterModules ? 'translate-x-5' : ''}`} />
+                        </button>
+                    </div>
+                    {uv?.sarModule && (
+                        <div className="mt-2 rounded-lg border border-emerald-200/15 bg-emerald-300/[0.06] px-3 py-2 text-[9.5px] text-emerald-100/65">
+                            你身上的模块：{uv.sarModule.moduleTitle} · {uv.sarModule.phase === 'active'
+                                ? `剩余 ${uv.sarModule.remainingTurns}/${uv.sarModule.totalTurns} 次`
+                                : `退场稳定 ${uv.sarModule.afterglowTurns}/3`}
+                        </div>
+                    )}
                     <p className="text-[9.5px] text-indigo-300/45 mt-2 leading-relaxed">角色聊天里会知道"你此刻在彼方做什么"，但已明确告知 ta：这只是虚拟空间挂机、你本人不一定在线，一切以聊天记录为准。</p>
                 </>
             )}
@@ -3416,130 +3659,11 @@ const UserVRPanel: React.FC<{
 // ============ 接入设置 ============
 const INTERVAL_OPTIONS = [60, 120, 180, 360, 720];
 
-const NovelPreferenceModal: React.FC<{
-    char: CharacterProfile;
-    novels: VRWorldNovel[];
-    onSave: (novelIds: string[]) => void;
-    onClose: () => void;
-}> = ({ char, novels, onSave, onClose }) => {
-    const validNovelIds = useMemo(() => new Set(novels.map(novel => novel.id)), [novels]);
-    const [selected, setSelected] = useState<Set<string>>(() => new Set(
-        (char.vrState?.preferredNovelIds || []).filter(id => validNovelIds.has(id)),
-    ));
-    const [query, setQuery] = useState('');
-    const [page, setPage] = useState(0);
-    const pageSize = 18;
-
-    useEffect(() => {
-        setSelected(new Set((char.vrState?.preferredNovelIds || []).filter(id => validNovelIds.has(id))));
-        setQuery('');
-        setPage(0);
-    }, [char.id, validNovelIds]);
-
-    const filtered = useMemo(() => {
-        const needle = query.trim().toLocaleLowerCase();
-        if (!needle) return novels;
-        return novels.filter(novel => `${novel.title}\n${novel.author || ''}`.toLocaleLowerCase().includes(needle));
-    }, [novels, query]);
-    const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
-    const currentPage = Math.min(page, pageCount - 1);
-    const visible = filtered.slice(currentPage * pageSize, currentPage * pageSize + pageSize);
-
-    const toggle = (novelId: string) => {
-        setSelected(current => {
-            const next = new Set(current);
-            if (next.has(novelId)) next.delete(novelId);
-            else next.add(novelId);
-            return next;
-        });
-    };
-
-    return (
-        <div className="fixed inset-0 z-[340] flex items-end justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
-            <div
-                className="flex h-[min(86dvh,760px)] w-full max-w-md flex-col overflow-hidden rounded-t-[28px]"
-                style={{ background: 'linear-gradient(180deg,#1d1a31,#0f0d1c)', border: '1px solid rgba(255,255,255,.12)', paddingBottom: vrBottomPad('0px') }}
-                onClick={event => event.stopPropagation()}
-            >
-                <header className="shrink-0 px-4 pt-4 pb-3 border-b border-white/10">
-                    <div className="flex items-center gap-3">
-                        <div className="min-w-0 flex-1">
-                            <h2 className="text-[15px] font-bold text-white">{char.name} 的阅读偏好</h2>
-                            <p className="mt-1 text-[10.5px] leading-4 text-indigo-200/55">
-                                不选择就是全书库自动轮换；选中后优先在这些书里轮换。
-                            </p>
-                        </div>
-                        <button type="button" onClick={onClose} className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-white/55 active:bg-white/10" aria-label="关闭阅读偏好">
-                            <X size={18} />
-                        </button>
-                    </div>
-                    <label className="mt-3 flex h-10 items-center gap-2 rounded-xl bg-white/[0.07] px-3 text-indigo-100/60 ring-1 ring-white/10 focus-within:ring-indigo-300/45">
-                        <MagnifyingGlass size={15} />
-                        <input
-                            value={query}
-                            onChange={event => { setQuery(event.target.value); setPage(0); }}
-                            placeholder={`搜索 ${novels.length.toLocaleString()} 本小说`}
-                            className="min-w-0 flex-1 bg-transparent text-[12px] text-white outline-none placeholder:text-indigo-200/30"
-                        />
-                    </label>
-                    <div className="mt-2 flex items-center justify-between text-[10px] text-indigo-200/45">
-                        <span>{selected.size > 0 ? `已优先 ${selected.size} 本` : '当前：自动轮换全部小说'}</span>
-                        {query && <span>找到 {filtered.length.toLocaleString()} 本</span>}
-                    </div>
-                </header>
-
-                <main className="vr-reader-scroll min-h-0 flex-1 overflow-y-auto px-4 py-1">
-                    {visible.length === 0 ? (
-                        <div className="grid h-40 place-items-center text-[11px] text-indigo-200/35">没有找到这本书</div>
-                    ) : visible.map(novel => {
-                        const active = selected.has(novel.id);
-                        const bookmark = getBookmark(char.vrState?.novelBookmarks, novel.id);
-                        const progress = Math.min(100, Math.round(bookmark / Math.max(1, novel.segments.length) * 100));
-                        return (
-                            <button
-                                type="button"
-                                key={novel.id}
-                                onClick={() => toggle(novel.id)}
-                                aria-pressed={active}
-                                className="flex w-full items-center gap-3 border-b border-white/[0.07] py-3 text-left active:bg-white/[0.04]"
-                            >
-                                <span className={`grid h-5 w-5 shrink-0 place-items-center rounded-md border text-white transition-colors ${active ? 'border-indigo-400 bg-indigo-400' : 'border-white/20 bg-white/[0.03]'}`}>
-                                    {active && <Check size={12} weight="bold" />}
-                                </span>
-                                <span className="min-w-0 flex-1">
-                                    <span className="block truncate text-[12.5px] font-semibold text-white/90">{novel.title}</span>
-                                    <span className="mt-0.5 block truncate text-[9.5px] text-indigo-200/40">
-                                        {novel.author ? `${novel.author} · ` : ''}{novel.segments.length.toLocaleString()} 段{bookmark > 0 ? ` · ${progress}%` : ''}
-                                    </span>
-                                </span>
-                            </button>
-                        );
-                    })}
-                </main>
-
-                <footer className="shrink-0 border-t border-white/10 px-4 pt-3">
-                    {pageCount > 1 && (
-                        <div className="mb-3 flex items-center justify-center gap-4 text-[10px] text-indigo-100/55">
-                            <button type="button" onClick={() => setPage(value => Math.max(0, value - 1))} disabled={currentPage === 0} className="grid h-8 w-8 place-items-center rounded-full bg-white/[0.06] disabled:opacity-25" aria-label="上一页"><CaretLeft size={13} weight="bold" /></button>
-                            <span className="tabular-nums">{currentPage + 1} / {pageCount}</span>
-                            <button type="button" onClick={() => setPage(value => Math.min(pageCount - 1, value + 1))} disabled={currentPage >= pageCount - 1} className="grid h-8 w-8 place-items-center rounded-full bg-white/[0.06] disabled:opacity-25" aria-label="下一页"><CaretRight size={13} weight="bold" /></button>
-                        </div>
-                    )}
-                    <div className="flex gap-2">
-                        <button type="button" onClick={() => setSelected(new Set())} disabled={selected.size === 0} className="flex-1 rounded-xl border border-white/15 py-2.5 text-[12px] text-white/65 disabled:opacity-30">恢复自动轮换</button>
-                        <button type="button" onClick={() => onSave(Array.from(selected))} className="flex-1 rounded-xl py-2.5 text-[12px] font-bold text-white" style={{ background: 'linear-gradient(120deg,rgba(128,145,245,.95),rgba(171,142,235,.95))' }}>保存偏好</button>
-                    </div>
-                </footer>
-            </div>
-        </div>
-    );
-};
-
 const SettingsView: React.FC<{
     characters: CharacterProfile[];
-    updateCharacter: (id: string, updates: Partial<CharacterProfile>) => void;
+    updateCharacter: ReturnType<typeof useOS>['updateCharacter'];
     addToast?: (msg: string, type?: any) => void;
-    novels: VRWorldNovel[]; onReload: () => void;
+    novels: VRWorldNovelSummary[]; onReload: () => void;
     onRequestEnable: (char: CharacterProfile) => void;
     onEditChibi: (char: CharacterProfile) => void;
     onEditReadingPreference: (char: CharacterProfile) => void;
@@ -3548,11 +3672,28 @@ const SettingsView: React.FC<{
     // 接入列表的分组筛选（characters 由 props 传入，这里单独取 characterGroups 即可）
     const { characterGroups } = useOS();
     const [settingsGroupId, setSettingsGroupId] = useState<string>(GROUP_FILTER_ALL);
+    const [settingsPage, setSettingsPage] = useState(0);
+    const groupedCharacters = useMemo(() => filterCharactersByGroup(characters, characterGroups, settingsGroupId), [characters, characterGroups, settingsGroupId]);
+    const pageCount = Math.max(1, Math.ceil(groupedCharacters.length / 5));
+    const currentPage = Math.min(settingsPage, pageCount - 1);
+    const visibleCharacters = groupedCharacters.slice(currentPage * 5, currentPage * 5 + 5);
+    useEffect(() => { setSettingsPage(0); }, [settingsGroupId]);
     const novelCount = novels.length;
-    const validNovelIds = useMemo(() => new Set(novels.map(novel => novel.id)), [novels]);
-    const go = (room?: VRRoomId) => {
+
+    const go = (room?: VRRoomId, sarActivity?: VRSARActivity) => {
         if (!pickFor) return;
-        VRScheduler.triggerNow(pickFor.id, room);
+        if (room === 'library' && !readableNovels(novels, pickFor).length) {
+            addToast?.('当前阅读范围内还没有书，请先归入书籍或调整阅读偏好。', 'info');
+            return;
+        }
+        if (sarActivity === 'garden') {
+            const market = readFishingMarketState();
+            if (!market.dinosaurGarden?.visitsEnabled || !gardenResidents(market).length) {
+                addToast?.('先在恐龙箱庭开启共同摆弄，并在桌上放一只恐龙。', 'info');
+                return;
+            }
+        }
+        VRScheduler.triggerNow(pickFor.id, room, undefined, sarActivity);
         addToast?.(`${pickFor.name} 正在登入彼方…`, 'info');
         setTimeout(onReload, 4000);
         setPickFor(null);
@@ -3565,31 +3706,43 @@ const SettingsView: React.FC<{
     };
     const setInterval = (char: CharacterProfile, minutes: number) => {
         updateCharacter(char.id, { vrState: { ...(char.vrState || {}), enabled: char.vrState?.enabled ?? true, intervalMinutes: minutes } });
-        if (char.vrState?.enabled) VRScheduler.start(char.id, minutes);
+        if (allowsAutomaticVR(char.vrState)) VRScheduler.start(char.id, minutes);
     };
+    const setActivityMode = (char: CharacterProfile, activityMode: 'manual' | 'scheduled') => {
+        const vrState = { ...joinVRState(char.vrState), activityMode };
+        updateCharacter(char.id, { vrState });
+        if (allowsAutomaticVR(vrState)) VRScheduler.start(char.id, vrState.intervalMinutes);
+        else VRScheduler.stop(char.id);
+    };
+    const pageNavigation = pageCount > 1 && <nav className="flex items-center justify-between gap-2 py-2 text-[11px] text-indigo-200/70" aria-label="角色接入分页">
+        <button type="button" disabled={currentPage === 0} onClick={() => setSettingsPage(currentPage - 1)} className="min-h-10 rounded-xl bg-white/[0.06] px-3 disabled:opacity-25">上一页</button>
+        <span className="tabular-nums">{currentPage + 1} / {pageCount} 页 · 共 {groupedCharacters.length} 位</span>
+        <button type="button" disabled={currentPage >= pageCount - 1} onClick={() => setSettingsPage(currentPage + 1)} className="min-h-10 rounded-xl bg-white/[0.06] px-3 disabled:opacity-25">下一页</button>
+    </nav>;
 
     return (
         <div className="space-y-3">
             <p className="text-[11px] text-indigo-300/60 leading-relaxed">
-                启用后，角色会按设定的间隔自己登入「彼方」，在图书馆读你上传的小说、写批注。每次活动会在 ta 的聊天里留下动态卡片，也会被记忆总结捕捉。
-                连着 {VR_FAIL_LIMIT} 次调不通模型（比如 API 令牌失效了）会自动暂停这个角色，不会一直空跑下去。
+                接入后，角色会知道「彼方」，小人可以挂在房间里。默认仅手动活动：等你选房间、邀请钓鱼或玩箱庭时才行动，不设置间隔、不自动调用模型。
+                想让 ta 自己逛，再开启自动活动。每次实际活动会留下动态卡片；自动活动连着 {VR_FAIL_LIMIT} 次调不通模型会暂停。
                 {novelCount === 0 && <span className="text-amber-300/80"> 书库还空着，先去「书库」上传一本。</span>}
             </p>
             {characters.length === 0 && <p className="text-[11px] text-indigo-300/50 py-4 text-center">还没有角色。</p>}
             {/* 分组筛选（没建分组时不渲染）：深色底 */}
             <CharacterGroupFilterBar characters={characters} groups={characterGroups} dark
                 value={settingsGroupId} onChange={setSettingsGroupId} />
-            {characters.length > 0 && filterCharactersByGroup(characters, characterGroups, settingsGroupId).length === 0 &&
+            {pageNavigation}
+            {characters.length > 0 && groupedCharacters.length === 0 &&
                 <p className="text-[11px] text-indigo-300/50 py-4 text-center">该分组下没有角色</p>}
-            {filterCharactersByGroup(characters, characterGroups, settingsGroupId).map(char => {
+            {visibleCharacters.map(char => {
                 const st = char.vrState;
                 const enabled = !!st?.enabled;
+                const automatic = allowsAutomaticVR(st);
                 const interval = st?.intervalMinutes || VR_DEFAULT_INTERVAL_MIN;
                 const chibi = getChibi(char);
                 const failStreak = VRScheduler.getFailStreak(char.id);
-                const preferredNovelCount = (st?.preferredNovelIds || []).filter(id => validNovelIds.has(id)).length;
                 return (
-                    <div key={char.id} className="rounded-2xl p-3.5 backdrop-blur-sm" style={{ background: 'rgba(255,255,255,0.045)', border: '1px solid rgba(255,255,255,0.07)' }}>
+                    <div key={char.id} data-vr-character={char.id} className="rounded-2xl p-3.5 backdrop-blur-sm" style={{ background: 'rgba(255,255,255,0.045)', border: '1px solid rgba(255,255,255,0.07)' }}>
                         <div className="flex items-center gap-2.5">
                             {/* chibi 缩略 */}
                             <button onClick={() => onEditChibi(char)} className="relative h-12 w-12 rounded-xl overflow-hidden bg-black/20 flex items-end justify-center shrink-0 active:opacity-80">
@@ -3600,106 +3753,100 @@ const SettingsView: React.FC<{
                                 <div className="text-[13px] font-bold truncate">{char.name}</div>
                                 {enabled ? (
                                     <div className="text-[10px] text-indigo-300/60">
-                                        每 {interval >= 60 ? `${formatHours(interval)} 小时` : `${interval} 分`}登入一次
+                                        {automatic ? `每 ${interval >= 60 ? `${formatHours(interval)} 小时` : `${interval} 分`}自动活动一次` : '仅手动活动 · 等你邀请'}
+                                        {st?.sarModule && <span className="text-emerald-200/70"> · {st.sarModule.moduleTitle} {st.sarModule.phase === 'active' ? `${st.sarModule.remainingTurns}/${st.sarModule.totalTurns}` : `稳定 ${st.sarModule.afterglowTurns}/3`}</span>}
                                         {/* 后台失败本来一点声响都没有，攒到熔断前先让用户看见 */}
-                                        {failStreak > 0 && <span className="text-amber-300/80"> · 已连续 {failStreak} 次没调通</span>}
+                                        {automatic && failStreak > 0 && <span className="text-amber-300/80"> · 已连续 {failStreak} 次没调通</span>}
                                     </div>
                                 ) : <div className="text-[10px] text-indigo-300/40">{chibi.isFallback ? '未设形象 · 未接入' : '未接入'}</div>}
                             </div>
-                            <button onClick={() => enabled ? disable(char) : onRequestEnable(char)}
+                            <button type="button" role="switch" aria-checked={enabled} aria-label={`${char.name}的彼方接入`} onClick={() => enabled ? disable(char) : onRequestEnable(char)}
                                 className={`relative w-11 h-6 rounded-full transition-colors ${enabled ? 'bg-indigo-400' : 'bg-white/15'}`}>
                                 <span className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white transition-transform ${enabled ? 'translate-x-5' : ''}`} />
                             </button>
                         </div>
                         {enabled && (
                             <>
-                                <div className="flex flex-wrap gap-1.5 mt-2.5">
+                                <div className="mt-3 grid grid-cols-2 gap-2" role="group" aria-label={`${char.name}的活动方式`}>
+                                    <button type="button" aria-pressed={!automatic} onClick={() => setActivityMode(char, 'manual')}
+                                        className={`rounded-xl px-3 py-2.5 text-left border ${!automatic ? 'bg-indigo-400/20 border-indigo-300/60 text-indigo-100' : 'border-white/10 text-indigo-200/60'}`}>
+                                        <b className="block text-[12px]">仅手动活动</b><span className="text-[10px]">你选择时才行动</span>
+                                    </button>
+                                    <button type="button" aria-pressed={automatic} onClick={() => setActivityMode(char, 'scheduled')}
+                                        className={`rounded-xl px-3 py-2.5 text-left border ${automatic ? 'bg-indigo-400/20 border-indigo-300/60 text-indigo-100' : 'border-white/10 text-indigo-200/60'}`}>
+                                        <b className="block text-[12px]">自动活动</b><span className="text-[10px]">按间隔自己去逛</span>
+                                    </button>
+                                </div>
+                                {automatic && <div className="flex flex-wrap gap-1.5 mt-2.5" aria-label="自动活动间隔">
                                     {INTERVAL_OPTIONS.map(opt => (
                                         <button key={opt} onClick={() => setInterval(char, opt)}
                                             className={`text-[10.5px] rounded-full px-2.5 py-1 font-semibold ${interval === opt ? 'bg-indigo-400 text-white' : 'bg-white/10 text-indigo-200/70'}`}>
                                             {opt >= 60 ? `${formatHours(opt)}h` : `${opt}min`}
                                         </button>
                                     ))}
-                                </div>
+                                </div>}
                                 <button onClick={() => setPickFor(char)}
                                     className="mt-2.5 text-[11px] text-amber-200 font-semibold flex items-center gap-1 active:opacity-70">
                                     <Play size={12} weight="fill" /> 让 ta 现在去逛一次
                                 </button>
                             </>
                         )}
+                        <VRActivityRestrictions char={char} onChange={change => {
+                            updateCharacter(char.id, latest => ({vrState:change(latest.vrState || {enabled:false,intervalMinutes:VR_DEFAULT_INTERVAL_MIN})}));
+                        }}/>
                         {novelCount > 0 && (
                             <button onClick={() => onEditReadingPreference(char)}
                                 className="mt-2.5 flex w-full items-center gap-2 border-t border-white/[0.07] pt-2.5 text-left active:opacity-70">
                                 <BookOpen size={13} weight="fill" className="text-indigo-200/70" />
                                 <span className="text-[11px] font-semibold text-indigo-100/75">阅读偏好</span>
-                                <span className="ml-auto text-[10px] text-indigo-300/45">{preferredNovelCount > 0 ? `优先 ${preferredNovelCount} 本` : '自动轮换全部'}</span>
+                                <span className="ml-auto text-[10px] text-indigo-300/45">{readingPreferenceLabel(char)}</span>
                                 <CaretRight size={11} weight="bold" className="text-indigo-300/35" />
                             </button>
                         )}
                     </div>
                 );
             })}
-            <ActionSheet open={!!pickFor} title={pickFor ? `让 ${pickFor.name} 现在去哪个房间？` : ''}
-                actions={[
-                    { label: '随机一个房间', onClick: () => go() },
-                    ...(novelCount > 0 ? [{ label: '图书馆 · 读书写批注', onClick: () => go('library') }] : []),
-                    { label: '剧院 · 写剧本投稿', onClick: () => go('theater') },
-                    { label: '听歌房 · 点歌锐评', onClick: () => go('music') },
-                    { label: '留言簿 · 发帖版聊', onClick: () => go('guestbook') },
-                    { label: '娱乐室 · 放开玩', onClick: () => go('gym') },
-                    { label: '邮局 · 写漂流信', onClick: () => go('postoffice') },
-                    // 信号坠落处不放这里：参与统一走活动 banner → 面板「✍ 参与」，那条路才有「耳语」
-                ]} onClose={() => setPickFor(null)} />
+            {pageNavigation}
+            {pickFor && <VRActivityPicker char={pickFor} libraryAvailable={readableNovels(novels,pickFor).length > 0}
+                gardenReason={(() => {const market=readFishingMarketState();return !market.dinosaurGarden?.visitsEnabled ? '先在箱庭开启共同摆弄' : !gardenResidents(market).length ? '先在桌上放一只恐龙' : undefined;})()}
+                onGo={go} onClose={() => setPickFor(null)}/>}
         </div>
     );
 };
 
 // ============ 彼方 · API 设置 + 调用记录 ============
-const VRApiSettings: React.FC<{ apiPresets: ApiPreset[]; chatApi: APIConfig; addToast?: (m: string, t?: any) => void; characters: CharacterProfile[] }> = ({ apiPresets, chatApi, addToast, characters }) => {
-    const [vrApi, setVr] = useState<APIConfig | null>(null);
+const VRApiSettings: React.FC<{
+    apiPresets: ApiPreset[];
+    chatApi: APIConfig;
+    addToast?: (m: string, t?: any) => void;
+    characters: CharacterProfile[];
+    onChange?: (cfg: APIConfig | null) => void;
+}> = ({ chatApi, addToast, characters, onChange }) => {
+    const [rawSlot, setRawSlot] = useState<DialogueApiConfig | null>(null);
     const [log, setLog] = useState<VRApiCall[]>([]);
-    const [testing, setTesting] = useState(false);
-    const [testResult, setTestResult] = useState<string | null>(null);
-    const [presetsOpen, setPresetsOpen] = useState(false);   // 折叠「保存的预设」长列表
     const [snapshot, setSnapshot] = useState<string | null>(null);   // 排障快照正文
     const [collecting, setCollecting] = useState(false);
+    const [confirmClearLog, setConfirmClearLog] = useState(false);
 
     useEffect(() => {
-        void getVRApi().then(setVr);
-        void getVRApiLog().then(setLog);
-        const h = () => { void getVRApiLog().then(setLog); };
-        window.addEventListener('vr-api-log', h);
-        return () => window.removeEventListener('vr-api-log', h);
+        const syncSlot = () => { void getRawVRApiSlot().then(setRawSlot); };
+        const syncLog = () => { void getVRApiLog().then(setLog); };
+        syncSlot();
+        syncLog();
+        window.addEventListener('vr-api-log', syncLog);
+        window.addEventListener('vr-api-changed', syncSlot);
+        window.addEventListener('sully:api-preset-updated', syncSlot);
+        return () => {
+            window.removeEventListener('vr-api-log', syncLog);
+            window.removeEventListener('vr-api-changed', syncSlot);
+            window.removeEventListener('sully:api-preset-updated', syncSlot);
+        };
     }, []);
-
-    const follow = !vrApi?.baseUrl;
-    const effective = follow ? chatApi : vrApi!;
-    const sameAs = (c: APIConfig) => !follow && vrApi!.baseUrl === c.baseUrl && vrApi!.model === c.model && vrApi!.apiKey === c.apiKey;
-    const host = (u?: string) => { try { return u ? new URL(u).host : '—'; } catch { return u || '—'; } };
-
-    const choose = (cfg: APIConfig | null) => {
-        void setVRApi(cfg); setVr(cfg); setTestResult(null);
-        addToast?.(cfg ? '已切换彼方 API' : '彼方改为跟随聊天默认', 'success');
-    };
-
-    const test = async () => {
-        const cfg = effective;
-        if (!cfg?.baseUrl) { setTestResult('当前没有可用的 API'); return; }
-        setTesting(true); setTestResult(null);
-        try {
-            const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${cfg.apiKey || 'sk-none'}` },
-                body: JSON.stringify({ model: cfg.model, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5, stream: false }),
-            });
-            if (res.ok) { const d = await safeResponseJson(res); const r = d.choices?.[0]?.message?.content || ''; setTestResult(`连接成功 — 模型回复:"${r.slice(0, 24)}"`); }
-            else { const t = await res.text().catch(() => ''); setTestResult(`HTTP ${res.status}: ${t.slice(0, 80)}`); }
-        } catch (e: any) { setTestResult(`连接失败: ${e.message}`); } finally { setTesting(false); }
-    };
 
     // 手机上没有控制台，「界面全关了记录还在涨」这类问题光靠截图说不清。
     // 一次把该看的都收齐，复制走即可；收的全是状态，不含名字、聊天和 key。
     const exportSnapshot = async () => {
+        trackEvent('生成彼方排障快照');
         setCollecting(true);
         try {
             const text = await collectVRDiagnostics(characters, chatApi);
@@ -3723,66 +3870,19 @@ const VRApiSettings: React.FC<{ apiPresets: ApiPreset[]; chatApi: APIConfig; add
 
     return (
         <div className="space-y-3">
-            <p className="text-[11px] text-indigo-300/60 leading-relaxed">
-                彼方里的角色会自主、按间隔登入触发模型调用，比较费 API。你可以在这里给彼方<b className="text-indigo-200">单独指定一份 API</b>（和「设置」里保存的预设共用同一批），不设则跟随聊天默认。
-            </p>
-
-            {/* 当前生效 */}
-            <div className="rounded-2xl p-3.5" style={{ background: 'rgba(255,255,255,0.045)', border: '1px solid rgba(255,255,255,0.08)' }}>
-                <div className="text-[10px] tracking-[0.2em] text-indigo-200/60 mb-1.5" style={{ fontFamily: `'Noto Serif SC',serif` }}>当前生效</div>
-                <div className="text-[12.5px] text-white/90 font-semibold">{effective?.model || '未配置'}</div>
-                <div className="text-[10px] text-white/40 mt-0.5">{host(effective?.baseUrl)} · {follow ? '跟随聊天默认' : '彼方独立'}</div>
-                <button onClick={test} disabled={testing} className="mt-2.5 text-[11px] px-3 py-1.5 rounded-full font-semibold disabled:opacity-50"
-                    style={{ background: 'rgba(120,180,255,.16)', color: '#bcd4ff', border: '1px solid rgba(140,180,255,.3)' }}>
-                    {testing ? '测试中…' : '测试连接'}
-                </button>
-                {testResult && <div className={`mt-2 text-[10.5px] px-2.5 py-1.5 rounded-lg leading-snug ${testResult.startsWith('连接成功') ? 'text-emerald-300' : 'text-rose-300'}`} style={{ background: 'rgba(0,0,0,.25)' }}>{testResult}</div>}
-            </div>
-
-            {/* 选择 API */}
-            <div>
-                <div className="text-[10px] tracking-[0.2em] text-indigo-200/55 mb-1.5 px-0.5" style={{ fontFamily: `'Noto Serif SC',serif` }}>选择彼方 API</div>
-                <button onClick={() => choose(null)}
-                    className="w-full flex items-center gap-2 rounded-xl p-3 mb-1.5 text-left active:scale-[0.99] transition-transform"
-                    style={{ background: follow ? 'rgba(120,180,255,.12)' : 'rgba(255,255,255,.04)', border: `1px solid ${follow ? 'rgba(140,180,255,.4)' : 'rgba(255,255,255,.07)'}` }}>
-                    <div className="flex-1 min-w-0">
-                        <div className="text-[12px] text-white/90 font-semibold">跟随聊天默认</div>
-                        <div className="text-[10px] text-white/40 truncate">{chatApi?.model || '未配置'} · {host(chatApi?.baseUrl)}</div>
-                    </div>
-                    {follow && <span className="text-[10px] text-sky-300 font-bold shrink-0">✓ 使用中</span>}
-                </button>
-                {apiPresets.length === 0 ? (
-                    <p className="text-[10.5px] text-white/35 px-1 py-1.5">「设置」里还没有保存的 API 预设。去设置里保存几个模型，这里就能选。</p>
-                ) : (() => {
-                    const activePreset = apiPresets.find(p => sameAs(p.config));
-                    const shown = presetsOpen ? apiPresets : (activePreset ? [activePreset] : []);
-                    return (
-                        <>
-                            <button onClick={() => setPresetsOpen(o => !o)}
-                                className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 mb-1.5 text-left active:bg-white/5"
-                                style={{ border: '1px solid rgba(255,255,255,.07)' }}>
-                                <span className="text-[10.5px] text-white/55">保存的预设</span>
-                                <span className="text-[9.5px] text-white/35 rounded-full px-1.5 leading-tight" style={{ background: 'rgba(255,255,255,.08)' }}>{apiPresets.length}</span>
-                                {!presetsOpen && activePreset && <span className="text-[9.5px] text-sky-300/70 truncate">当前 · {activePreset.name}</span>}
-                                <span className="ml-auto text-[10px] text-white/40">{presetsOpen ? '收起' : '展开'}</span>
-                            </button>
-                            {shown.map(p => {
-                                const on = sameAs(p.config);
-                                return (
-                                    <button key={p.id} onClick={() => choose(p.config)}
-                                        className="w-full flex items-center gap-2 rounded-xl p-3 mb-1.5 text-left active:scale-[0.99] transition-transform"
-                                        style={{ background: on ? 'rgba(120,180,255,.12)' : 'rgba(255,255,255,.04)', border: `1px solid ${on ? 'rgba(140,180,255,.4)' : 'rgba(255,255,255,.07)'}` }}>
-                                        <div className="flex-1 min-w-0">
-                                            <div className="text-[12px] text-white/90 font-semibold truncate">{p.name}</div>
-                                            <div className="text-[10px] text-white/40 truncate">{p.config.model} · {host(p.config.baseUrl)}</div>
-                                        </div>
-                                        {on && <span className="text-[10px] text-sky-300 font-bold shrink-0">✓ 使用中</span>}
-                                    </button>
-                                );
-                            })}
-                        </>
-                    );
-                })()}
+            <div className="rounded-2xl bg-white/95 p-4 text-slate-800 shadow-lg">
+                <ApiSlotEditor
+                    slotName="彼方"
+                    value={rawSlot}
+                    onCommit={async (next) => {
+                        setRawSlot(next ?? null);
+                        await setVRApi((next as APIConfig) ?? null);
+                        onChange?.(next ? (resolveEffectiveSlot(next) as APIConfig) : null);
+                    }}
+                    followButtonLabel="跟随角色与全局设置"
+                    helperText="彼方角色活动较频繁，可单独绑定便宜预设或填写独立接口；未配置时角色活动跟随『角色独立 API → 全局主 API』，系统任务使用全局主 API。"
+                    meta={{ appId: 'vr_world', appName: '彼方' }}
+                />
             </div>
 
             {/* 调用记录 */}
@@ -3790,7 +3890,7 @@ const VRApiSettings: React.FC<{ apiPresets: ApiPreset[]; chatApi: APIConfig; add
                 <div className="flex items-center gap-1.5 mb-2">
                     <span className="text-[10px] tracking-[0.2em] text-indigo-200/60" style={{ fontFamily: `'Noto Serif SC',serif` }}>调用记录</span>
                     <span className="text-[9.5px] text-white/40 rounded-full px-1.5 leading-tight" style={{ background: 'rgba(255,255,255,.08)' }}>{calls.length}{calls.length ? ` · 成功${okCount}` : ''}</span>
-                    {log.length > 0 && <button onClick={() => { void clearVRApiLog(); setLog([]); }} className="ml-auto text-[10px] text-white/40 hover:text-rose-300/80">清空</button>}
+                    {log.length > 0 && <button onClick={() => setConfirmClearLog(true)} className="ml-auto text-[10px] text-white/40 hover:text-rose-300/80">清空</button>}
                 </div>
                 {log.length === 0 ? (
                     <p className="text-[10.5px] text-white/35 py-2 text-center">还没有调用。角色每次登入彼方触发的模型调用都会记在这里，方便你对账。</p>
@@ -3799,7 +3899,7 @@ const VRApiSettings: React.FC<{ apiPresets: ApiPreset[]; chatApi: APIConfig; add
                         {log.slice(0, 60).map((l, i) => {
                             const diag = !!l.kind;   // 诊断行：调度到点了，但这一轮没走到模型
                             return (
-                                <div key={i} className="flex items-start gap-2 text-[10.5px] py-1 border-b border-white/5 last:border-0">
+                                <div key={i} className="flex flex-wrap items-start gap-2 text-[10.5px] py-1 border-b border-white/5 last:border-0">
                                     <span className={`shrink-0 ${diag ? 'text-amber-400/70' : l.ok ? 'text-emerald-400/80' : 'text-rose-400/80'}`}>{diag ? '◌' : l.ok ? '●' : '○'}</span>
                                     <span className="text-white/75 truncate shrink-0">{l.charName || l.charId?.slice(-4) || '—'}</span>
                                     {diag ? (
@@ -3813,6 +3913,7 @@ const VRApiSettings: React.FC<{ apiPresets: ApiPreset[]; chatApi: APIConfig; add
                                         </>
                                     )}
                                     <span className="text-white/35 shrink-0 tabular-nums w-[68px] text-right">{new Date(l.ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                                    {l.error && <p className="w-full break-words text-rose-300/90">{l.error}</p>}
                                 </div>
                             );
                         })}
@@ -3840,6 +3941,14 @@ const VRApiSettings: React.FC<{ apiPresets: ApiPreset[]; chatApi: APIConfig; add
                         style={{ background: 'rgba(0,0,0,.3)' }}>{snapshot}</pre>
                 )}
             </div>
+            <ConfirmDialog
+                open={confirmClearLog}
+                title="清空彼方调用记录？"
+                message={`已记录的 ${log.length} 条调用与诊断日志将被清空，无法恢复。`}
+                confirmText="清空"
+                onConfirm={() => { void clearVRApiLog(); setLog([]); setConfirmClearLog(false); }}
+                onCancel={() => setConfirmClearLog(false)}
+            />
         </div>
     );
 };
@@ -3852,6 +3961,7 @@ const VRStyleTag: React.FC = () => (
         @keyframes vrdance { 0%{transform:translateY(0) rotate(-5deg)} 25%{transform:translateY(-9px) rotate(3deg)} 50%{transform:translateY(0) rotate(5deg)} 75%{transform:translateY(-9px) rotate(-3deg)} 100%{transform:translateY(0) rotate(-5deg)} }
         @keyframes vraurora { 0%,100%{transform:translate(0,0) scale(1);opacity:.75} 50%{transform:translate(6%,4%) scale(1.14);opacity:1} }
         @keyframes vrtwinkle { 0%,100%{opacity:.5} 50%{opacity:.85} }
+        @keyframes sarquest { 0%,100%{transform:translate(-50%,0)} 50%{transform:translate(-50%,-6px)} }
         /* 信号坠落处 · 电子卫星轨道（纯 transform/opacity，GPU 合成，手机友好） */
         @keyframes sigorbit { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         @keyframes sigpulse { 0%,100% { transform: scale(1); opacity: .8; } 50% { transform: scale(1.12); opacity: 1; } }
@@ -3859,4 +3969,6 @@ const VRStyleTag: React.FC = () => (
     `}</style>
 );
 
-export default VRWorldApp;
+export default function KanataApp() { return <KanataHalloweenProvider><VRWorldApp/></KanataHalloweenProvider>; }
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

@@ -1,14 +1,17 @@
+import { ContextBuilder, type CharacterContextInput } from '../utils/context';
+import { loadCharacterContextMessages } from '../utils/chatContextRange';
 /**
  * LifeSimApp — 都市模拟人生 · 2026现代版
  * 核心体验：看角色操控都市居民，制造都市Drama，离线回来发现整栋楼翻天覆地
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useOS } from '../context/OSContext';
 import {
     LifeSimState, SimAction, SimActionType, SimEventType,
-    CharacterProfile, SimNPC,
+    CharacterProfile, SimNPC, APIConfig, DialogueApiConfig,
 } from '../types';
+import { resolveAuxiliaryApi } from '../utils/apiSlots';
 import {
     createNewLifeSimState, createNPC, applyAddNPC,
     applyTriggerEvent, settlePendingEffects, advanceTurn, checkGameOver,
@@ -74,7 +77,8 @@ const AI_MAX_RETRIES = 2;
 
 async function callCharAI(
     apiConfig: { baseUrl: string; apiKey: string; model: string },
-    systemPrompt: string
+    systemPrompt: string,
+    characterContext?: Omit<CharacterContextInput, 'scene'>,
 ): Promise<string> {
     let lastError: Error | null = null;
 
@@ -84,10 +88,12 @@ async function callCharAI(
                 `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                 {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey || 'sk-none'}` },
                     body: JSON.stringify({
                         model: apiConfig.model,
-                        messages: [{ role: 'user', content: systemPrompt }],
+                        messages: characterContext
+                            ? (await ContextBuilder.buildCharacterRequest({ ...characterContext, scene: 'apps.lifeSim' }, [{ role: 'user', content: systemPrompt }]))
+                            : [{ role: 'user', content: systemPrompt }],
                         temperature: 0.85, max_tokens: 8192, stream: false,
                         response_format: { type: 'json_object' },
                     }),
@@ -117,6 +123,8 @@ const LifeSimApp: React.FC = () => {
     const { apiConfig, apiPresets, characters, userProfile, closeApp } = useOS();
 
     const [gameState, setGameState] = useState<LifeSimState | null>(null);
+    const gameStateRef = useRef<LifeSimState | null>(null);
+    gameStateRef.current = gameState;
     const [isLoading, setIsLoading] = useState(true);
     const [showReplay, setShowReplay] = useState(false);
     const [replayIndex, setReplayIndex] = useState(0);
@@ -165,8 +173,20 @@ const LifeSimApp: React.FC = () => {
         init();
     }, []);
 
+    useEffect(() => {
+        const onPresetUpdated = () => {
+            void DB.getLifeSimState().then((fresh) => {
+                if (!fresh) return;
+                setGameState((prev) => (prev ? { ...prev, independentApiConfig: fresh.independentApiConfig } : prev));
+            });
+        };
+        window.addEventListener('sully:api-preset-updated', onPresetUpdated);
+        return () => window.removeEventListener('sully:api-preset-updated', onPresetUpdated);
+    }, []);
+
     const saveState = useCallback(async (s: LifeSimState) => {
         s.lastActiveTimestamp = Date.now();
+        gameStateRef.current = s;
         setGameState(s);
         await DB.saveLifeSimState(s);
     }, []);
@@ -183,16 +203,10 @@ const LifeSimApp: React.FC = () => {
         return characters.filter(char => !!char.id && allowedIds.has(char.id));
     }, [characters, resolveParticipantCharIds]);
 
-    const resolveLifeSimApiConfig = useCallback((state: LifeSimState | null | undefined) => {
-        if (!state?.useIndependentApiConfig) return apiConfig;
-        const override = state.independentApiConfig || {};
-        return {
-            ...apiConfig,
-            baseUrl: override.baseUrl?.trim() || apiConfig.baseUrl,
-            apiKey: override.apiKey?.trim() || apiConfig.apiKey,
-            model: override.model?.trim() || apiConfig.model,
-        };
-    }, [apiConfig]);
+    const resolveLifeSimApiConfig = useCallback((state: LifeSimState | null | undefined): APIConfig => {
+        const slot = state?.useIndependentApiConfig ? (state.independentApiConfig as DialogueApiConfig | undefined) : undefined;
+        return resolveAuxiliaryApi(slot, apiConfig, apiPresets);
+    }, [apiConfig, apiPresets]);
 
     const buildMainPlotAction = useCallback(async (state: LifeSimState) => {
         if (!userProfile) return null;
@@ -203,11 +217,10 @@ const LifeSimApp: React.FC = () => {
 
         try {
             let decision = fallback;
-            const canUseApi = !!(resolvedApiConfig?.baseUrl && resolvedApiConfig?.apiKey && resolvedApiConfig?.model);
+            const canUseApi = !!(resolvedApiConfig?.baseUrl && resolvedApiConfig?.model);
 
             if (canUseApi) {
-                const raw = await callCharAI(
-                    { baseUrl: resolvedApiConfig.baseUrl, apiKey: resolvedApiConfig.apiKey, model: resolvedApiConfig.model },
+                const raw = await callCharAI({ baseUrl: resolvedApiConfig.baseUrl, apiKey: resolvedApiConfig.apiKey, model: resolvedApiConfig.model },
                     buildWorldDramaPlannerPrompt(userProfile, state, state.actionLog)
                 );
                 let rawJson = extractJson(raw);
@@ -418,11 +431,12 @@ const LifeSimApp: React.FC = () => {
     // ── CHAR回合引擎 ──────────────────────────────────────────
 
     const runCharTurns = useCallback(async (initialState: LifeSimState, seededReplayActions: SimAction[] = []) => {
+
         if (!userProfile) return;
         let s = deepClone(initialState);
         const replayActions: SimAction[] = [...seededReplayActions];
         const resolvedApiConfig = resolveLifeSimApiConfig(initialState);
-        const canUseApi = !!(resolvedApiConfig?.baseUrl && resolvedApiConfig?.apiKey && resolvedApiConfig?.model);
+        const canUseApi = !!(resolvedApiConfig?.baseUrl && resolvedApiConfig?.model);
 
         for (const charId of s.charQueue) {
             const char = characters.find(c => c.id === charId);
@@ -436,15 +450,15 @@ const LifeSimApp: React.FC = () => {
                 let decision: CharDecision;
 
                 if (canUseApi) {
-                    const rawMessages = await DB.getRecentMessagesByCharId(charId, 20);
+                    const rawMessages = await loadCharacterContextMessages(char);
                     const chatHistory = formatRecentChatForSim(
-                        rawMessages as any, char.name, userProfile.name || '你', 20
+                        rawMessages as any, char.name, userProfile.name || '你', rawMessages.length
                     );
                     await injectMemoryPalace(char, undefined, chatHistory || undefined);
                     const systemPrompt = buildCharTurnSystemPrompt(char, userProfile, chatHistory, s, s.actionLog);
                     const raw = await callCharAI(
                         { baseUrl: resolvedApiConfig.baseUrl, apiKey: resolvedApiConfig.apiKey, model: resolvedApiConfig.model },
-                        systemPrompt
+                        systemPrompt, { char, user: userProfile }
                     );
 
                     rawJson = extractJson(raw);
@@ -702,21 +716,15 @@ const LifeSimApp: React.FC = () => {
         await saveState({ ...gameState, participantCharIds: [] });
     }, [gameState, saveState]);
 
-    const handleSaveLifeSimApiSettings = useCallback(async (payload: {
-        enabled: boolean;
-        config: { baseUrl: string; apiKey: string; model: string };
-    }) => {
-        if (!gameState) return;
+    const handleSaveLifeSimApiSettings = useCallback(async (next: DialogueApiConfig | undefined) => {
+        const base = gameStateRef.current;
+        if (!base) return;
         await saveState({
-            ...gameState,
-            useIndependentApiConfig: payload.enabled,
-            independentApiConfig: {
-                baseUrl: payload.config.baseUrl,
-                apiKey: payload.config.apiKey,
-                model: payload.config.model,
-            },
+            ...base,
+            useIndependentApiConfig: Boolean(next),
+            independentApiConfig: next ? { ...next } : undefined,
         });
-    }, [gameState, saveState]);
+    }, [saveState]);
 
     const handleSaveNpcEdits = useCallback(async (updates: Partial<SimNPC>) => {
         if (!gameState || !editingNpc) return;
@@ -773,11 +781,10 @@ const LifeSimApp: React.FC = () => {
 
         try {
             let summary = fallbackSummary;
-            const canUseApi = !!(userProfile && resolvedApiConfig?.baseUrl && resolvedApiConfig?.apiKey && resolvedApiConfig?.model);
+            const canUseApi = !!(userProfile && resolvedApiConfig?.baseUrl && resolvedApiConfig?.model);
 
             if (canUseApi && userProfile) {
-                const raw = await callCharAI(
-                    { baseUrl: resolvedApiConfig.baseUrl, apiKey: resolvedApiConfig.apiKey, model: resolvedApiConfig.model },
+                const raw = await callCharAI({ baseUrl: resolvedApiConfig.baseUrl, apiKey: resolvedApiConfig.apiKey, model: resolvedApiConfig.model },
                     buildLifeSimSessionSummaryPrompt(userProfile, participantNames, gameState.actionLog)
                 );
                 let rawJson = extractJson(raw);
@@ -1264,17 +1271,6 @@ const LifeSimApp: React.FC = () => {
                 />
             )}
 
-            {showResetDialog && (
-                <ResetCityDialog
-                    participantCount={participantChars.length}
-                    mainPlotCount={gameState.actionLog.filter(action => action.storyKind === 'main_plot').length}
-                    processing={isResetting}
-                    onCancel={() => setShowResetDialog(false)}
-                    onArchiveAndReset={handleArchiveAndReset}
-                    onDirectReset={handleDirectReset}
-                />
-            )}
-
             {/* ── 回放弹窗 ── */}
             {showReplay && gameState.replayPending && gameState.replayPending.length > 0 && (
                 <NarrativeReplayOverlay
@@ -1286,7 +1282,19 @@ const LifeSimApp: React.FC = () => {
 
             {/* ── 游戏结束 ── */}
             {showGameOver && (
-                <GameOverOverlay reason={gameState.gameOverReason} onRestart={resetGame} />
+                <GameOverOverlay reason={gameState.gameOverReason} onRestart={() => setShowResetDialog(true)} />
+            )}
+
+            {/* 置底渲染 + GameOverOverlay z-[45]，确保游戏结束时点重建城市能正常弹出重置确认框 */}
+            {showResetDialog && (
+                <ResetCityDialog
+                    participantCount={participantChars.length}
+                    mainPlotCount={gameState.actionLog.filter(action => action.storyKind === 'main_plot').length}
+                    processing={isResetting}
+                    onCancel={() => setShowResetDialog(false)}
+                    onArchiveAndReset={handleArchiveAndReset}
+                    onDirectReset={handleDirectReset}
+                />
             )}
         </div>
     );

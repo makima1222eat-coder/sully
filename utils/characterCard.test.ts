@@ -36,6 +36,9 @@ describe('stripSensitiveCardFields', () => {
       chromeCustomCss: '.x{}',
       embeddedTheme: { id: 't1' },
       chatBackground: 'bg',
+      thinkingChainPromptMode: 'replace',
+      thinkingChainPromptScope: 'character',
+      thinkingChainCustomPrompt: '私人的心象提示词',
       // 语言
       chatVoiceLang: 'ja',
       dateVoiceLang: 'en',
@@ -59,6 +62,7 @@ describe('stripSensitiveCardFields', () => {
 
     // 全部被剥离
     for (const key of ['bubbleStyle', 'chatFineTune', 'chromeCustomCss', 'embeddedTheme', 'chatBackground',
+      'thinkingChainPromptMode', 'thinkingChainPromptScope', 'thinkingChainCustomPrompt',
       'chatVoiceLang', 'dateVoiceLang', 'activeBuffs', 'buffInjection', 'phoneState', 'savedDateState',
       'videoCallPerformancePersona', 'videoCallPerformancePersonaGeneratedAt', 'companionTouchSettings']) {
       expect(out).not.toHaveProperty(key);
@@ -81,4 +85,34 @@ describe('stripSensitiveCardFields', () => {
       expect(CARD_STRIPPED_FIELDS).toContain(k);
     }
   });
+});
+
+
+it('角色分享卡不携带家园私人数据或同步版本，也不修改本机原档',()=>{
+ const card={name:'角色',home3D:{records:[{text:'秘密'}]},homeDefinition:{notes:'私密设定'},homeContextBridgeVersion:3,chibiStudio:{home3D:{state:{selected:{eyes:'自绘'}}}}};
+ const before=structuredClone(card),out=stripSensitiveCardFields(card);
+ expect(out).toEqual({name:'角色'});expect(card).toEqual(before);
+});
+
+it('角色分享卡不携带聊天备注与 RECALL 提示开关，备注内容照常保留', () => {
+  const card = { name: '小明', description: '一段很长的角色介绍', chatShowRemark: true, hideMonthlyRecallPrompt: false, monthlyRecallEnabled: false };
+  const out = stripSensitiveCardFields(card);
+  expect(out).toEqual({ name: '小明', description: '一段很长的角色介绍' });
+});
+
+it('角色分享卡剥离挂载世界书上的个人分组名与整书静音状态，保留单条停用与世界书名称', () => {
+  const card = {
+    name: '小夏',
+    mountedWorldbooks: [
+      { id: 'w1', title: '背景', content: '正文', category: '世界观A', group: '私人分组', bookDisabled: true, disable: false },
+      { id: 'w2', title: '分割线', content: '---', category: '世界观A', group: '私人分组', bookDisabled: true, disable: true },
+    ],
+  };
+  const before = structuredClone(card);
+  const out = stripSensitiveCardFields(card);
+  expect(card).toEqual(before);
+  expect(out.mountedWorldbooks).toEqual([
+    { id: 'w1', title: '背景', content: '正文', category: '世界观A', disable: false },
+    { id: 'w2', title: '分割线', content: '---', category: '世界观A', disable: true },
+  ]);
 });

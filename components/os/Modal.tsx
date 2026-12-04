@@ -1,6 +1,8 @@
 
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { FloatingSettingsContext } from '../../utils/settingsNavigation';
+import { useLocalBackHandler } from '../../hooks/useLocalBackHandler';
 
 interface ModalProps {
     isOpen: boolean;
@@ -8,10 +10,11 @@ interface ModalProps {
     onClose: () => void;
     children: React.ReactNode;
     footer?: React.ReactNode;
+    className?: string;
     keyboardAware?: boolean;
 }
 
-const Modal: React.FC<ModalProps> = ({ isOpen, title, onClose, children, footer, keyboardAware = false }) => {
+const Modal: React.FC<ModalProps> = ({ isOpen, title, onClose, children, footer, className = '', keyboardAware = false }) => {
     const [viewport, setViewport] = useState<React.CSSProperties>({});
     useEffect(() => {
         if (!isOpen || !keyboardAware) return;
@@ -31,16 +34,18 @@ const Modal: React.FC<ModalProps> = ({ isOpen, title, onClose, children, footer,
             window.removeEventListener('resize', update);
         };
     }, [isOpen, keyboardAware]);
+    const floating = React.useContext(FloatingSettingsContext);
+    useLocalBackHandler(() => { onClose(); return true; }, 40, isOpen && !!floating);
     if (!isOpen) return null;
 
     const content = (
-        <div style={keyboardAware ? viewport : undefined} className={`fixed inset-0 z-[100] flex items-center justify-center animate-fade-in ${keyboardAware ? 'p-3' : 'p-6'}`}>
+        <div className={`fixed inset-0 z-[100] flex items-center justify-center p-6 animate-fade-in ${className}`} style={{ ...(keyboardAware ? viewport : {}), paddingTop: 'calc(var(--safe-top, 0px) + 1rem)', paddingBottom: 'calc(var(--safe-bottom, 0px) + 1rem)', maxHeight: 'var(--visual-viewport-height, 100dvh)' }}>
             <div className="absolute inset-0 bg-black/40" onClick={onClose} />
-            <div role="dialog" aria-label={title} aria-modal="true" className={`relative w-full max-w-sm bg-white rounded-[2.5rem] shadow-2xl border border-white/20 overflow-hidden animate-slide-up ${keyboardAware ? 'max-h-full min-h-0 flex flex-col' : ''}`}>
+            <div role="dialog" aria-label={title} aria-modal="true" className="relative w-full max-w-sm max-h-full flex flex-col min-h-0 bg-white text-slate-800 rounded-[2.5rem] shadow-2xl border border-white/20 overflow-hidden animate-slide-up">
                 <div className="px-6 pt-6 pb-2 shrink-0">
                     <h3 className="text-lg font-bold text-slate-800 text-center">{title}</h3>
                 </div>
-                <div className={`px-6 py-4 overflow-y-auto no-scrollbar ${keyboardAware ? 'min-h-0' : 'max-h-[60vh]'}`}>
+                <div className="px-6 py-4 min-h-0 max-h-[60vh] overflow-y-auto overscroll-contain no-scrollbar">
                     {children}
                 </div>
                 {footer ? (

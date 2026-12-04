@@ -1,5 +1,7 @@
 import React, { Component, ErrorInfo } from 'react';
+import { cleanErrorStack, errorDetails, formatUnknownError } from '../../utils/errorSelfCheck';
 import { isChunkLoadError, tryAutoReloadForChunkError } from '../../utils/chunkLoadRecovery';
+import { formatDiagnosticTimestamp, readCompactBuildString, redactRelayTokensInText } from '../../utils/networkRequestSource';
 import { trackEvent } from '../../utils/analytics';
 import { INSTALLED_APPS, HIDDEN_APP_NAMES } from '../../constants';
 import { AppID } from '../../types';
@@ -11,9 +13,11 @@ const ERROR_PROMPT_LABEL = '\u8bf7\u624b\u52a8\u590d\u5236\u62a5\u9519\u4fe1\u60
 const ERROR_TITLE = '\u5e94\u7528\u8fd0\u884c\u9519\u8bef';
 const ERROR_RETURN_LABEL = '\u8fd4\u56de\u684c\u9762';
 const CHUNK_ERROR_TITLE = '\u8d44\u6e90\u52a0\u8f7d\u5931\u8d25';
-const CHUNK_ERROR_HINT = '\u5e94\u7528\u7ec4\u4ef6\u6ca1\u6709\u52a0\u8f7d\u6210\u529f\uff0c\u901a\u5e38\u662f\u7248\u672c\u521a\u66f4\u65b0\u6216\u7f51\u7edc\u77ac\u65ad\u5bfc\u81f4\u7684\uff0c\u5237\u65b0\u4e00\u6b21\u5373\u53ef\u6062\u590d\u3002';
+const CHUNK_ERROR_HINT = '页面组件未能加载或解析，可能与网络中断或版本更新有关。可以刷新重试；如果仍然报错，请复制报错信息反馈。';
+const CHUNK_ERROR_OFFLINE_HINT = '检测到网络已断开，已暂停自动刷新。请联网后点击「刷新重试」；如果仍然报错，请复制报错信息反馈。';
 const CHUNK_ERROR_RELOADING = '\u6b63\u5728\u81ea\u52a8\u5237\u65b0\u6062\u590d\u2026';
 const CHUNK_ERROR_RELOAD_LABEL = '\u5237\u65b0\u91cd\u8bd5';
+const CHUNK_ERROR_RECOVERY_LABEL = '检查更新并修复';
 
 type AppErrorBoundaryProps = {
     children: React.ReactNode;
@@ -23,12 +27,15 @@ type AppErrorBoundaryProps = {
 
 type AppErrorBoundaryState = {
     hasError: boolean;
-    error: Error | null;
+    error: unknown;
+    componentStack: string;
     copyLabel: string;
     /** 懒加载 chunk 失败 (iOS Safari "Importing a module script failed." 等) — 走刷新恢复 UI */
     isChunkError: boolean;
     /** 已发起自动整页刷新, 页面即将重载 */
     autoReloading: boolean;
+    /** 加载失败时明确离线，保留页面等待用户联网后手动重试 */
+    offlineRecovery: boolean;
 };
 
 class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
@@ -39,13 +46,15 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
         this.state = {
             hasError: false,
             error: null,
+            componentStack: '',
             copyLabel: ERROR_COPY_LABEL,
             isChunkError: false,
             autoReloading: false,
+            offlineRecovery: false,
         };
     }
 
-    static getDerivedStateFromError(error: Error): Partial<AppErrorBoundaryState> {
+    static getDerivedStateFromError(error: unknown): Partial<AppErrorBoundaryState> {
         return { hasError: true, error, isChunkError: isChunkLoadError(error) };
     }
 
@@ -61,20 +70,26 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
 
     componentDidCatch(error: Error, errorInfo: ErrorInfo) {
         console.error('App Crash:', error, errorInfo);
+        const componentStack = typeof errorInfo?.componentStack === 'string' ? errorInfo.componentStack.trim() : '';
+        if (componentStack) {
+            this.setState({ componentStack });
+        }
         // 使用统计: 只报「哪个 App 崩了 + 是哪一类崩」。报错文本留在 console, 不进上报。
         const appName = this.currentAppName();
         trackEvent('触发 App 崩溃兜底页', {
             错误类型: isChunkLoadError(error) ? '资源加载失败' : '运行错误',
             ...(appName ? { 所在App: appName } : {}),
         });
-        // chunk 加载失败: Safari 会把失败缓存进模块表, 同一 URL 本页内重试必失败,
-        // 只有整页 reload 能恢复 — 自动刷一次 (冷却期内返回 false, 留给手动按钮)。
-        if (isChunkLoadError(error) && tryAutoReloadForChunkError()) {
-            trackEvent('自动刷新恢复资源加载失败', { 恢复方式: '已自动刷新' });
-            this.setState({ autoReloading: true });
-        } else if (isChunkLoadError(error)) {
-            // 走到这里 = 是 chunk 错但没自动刷（冷却期内 / sessionStorage 不可用），页面还在。
-            trackEvent('自动刷新恢复资源加载失败', { 恢复方式: '冷却期内不刷' });
+        // chunk 加载失败需要整页重试；明确离线时保留页面，不在联网后擅自刷新。
+        if (isChunkLoadError(error)) {
+            const result = tryAutoReloadForChunkError();
+            trackEvent('自动刷新恢复资源加载失败', {
+                恢复方式: result === 'reloading' ? '已自动刷新'
+                    : result === 'offline' ? '离线不刷'
+                    : result === 'storage-unavailable' ? '存储不可用不刷'
+                    : '冷却期内不刷',
+            });
+            this.setState({ autoReloading: result === 'reloading', offlineRecovery: result === 'offline' });
         }
     }
 
@@ -83,9 +98,11 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
             this.setState({
                 hasError: false,
                 error: null,
+                componentStack: '',
                 copyLabel: ERROR_COPY_LABEL,
                 isChunkError: false,
                 autoReloading: false,
+                offlineRecovery: false,
             });
         }
     }
@@ -108,8 +125,23 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
         }, 1800);
     };
 
+    private buildCopyReport = (): string => {
+        const appName = this.currentAppName();
+        const header = [
+            `应用: ${appName || '桌面/系统'}`,
+            `版本: ${readCompactBuildString()}`,
+            `时间: ${formatDiagnosticTimestamp(Date.now())}`,
+            `类型: ${this.state.isChunkError ? '资源加载失败' : '运行错误'}`,
+        ].join('\n');
+        const details = errorDetails(this.state.error);
+        const compStack = this.state.componentStack
+            ? `\n\nComponent Stack:\n${cleanErrorStack(redactRelayTokensInText(this.state.componentStack))}`
+            : '';
+        return `${header}\n\n${details}${compStack}`;
+    };
+
     private handleCopy = async () => {
-        const errText = this.state.error?.stack || this.state.error?.message || 'Unknown Error';
+        const errText = this.buildCopyReport();
 
         try {
             if (navigator.clipboard?.writeText) {
@@ -157,9 +189,11 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
         this.setState({
             hasError: false,
             error: null,
+            componentStack: '',
             copyLabel: ERROR_COPY_LABEL,
             isChunkError: false,
             autoReloading: false,
+            offlineRecovery: false,
         });
         this.props.onCloseApp();
     };
@@ -174,6 +208,9 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
             return this.props.children;
         }
 
+        const appName = this.currentAppName();
+        const safeErrorSummary = redactRelayTokensInText(formatUnknownError(this.state.error, 'Unknown Error'));
+
         if (this.state.isChunkError) {
             return (
                 <div className="relative isolate z-[120] w-full h-full flex flex-col items-center justify-center bg-slate-900/95 text-white p-6 text-center space-y-4 pointer-events-auto">
@@ -182,10 +219,17 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
                         alt="error"
                         className="w-10 h-10"
                     />
-                    <h2 className="text-lg font-bold">{CHUNK_ERROR_TITLE}</h2>
+                    <h2 className="text-lg font-bold">{CHUNK_ERROR_TITLE}{appName ? `（${appName}）` : ''}</h2>
                     <p className="text-xs text-slate-300 max-w-xs leading-relaxed">
-                        {CHUNK_ERROR_HINT}
+                        {this.state.offlineRecovery ? CHUNK_ERROR_OFFLINE_HINT : CHUNK_ERROR_HINT}
+                        {!this.state.offlineRecovery && import.meta.env.MODE !== 'capacitor' && '刷新无效时，可点击「检查更新并修复」。'}
                     </p>
+                    <details className="w-full max-w-xs text-left">
+                        <summary className="cursor-pointer text-center text-xs text-slate-400">查看具体异常摘要</summary>
+                        <p className="mt-2 text-xs text-slate-300 font-mono bg-black/30 p-3 rounded-2xl max-w-full overflow-auto max-h-40 select-text break-all whitespace-pre-wrap">
+                            {safeErrorSummary}
+                        </p>
+                    </details>
                     {this.state.autoReloading ? (
                         <p className="text-sm font-bold text-slate-200">{CHUNK_ERROR_RELOADING}</p>
                     ) : (
@@ -196,6 +240,21 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
                                 className="w-full px-6 py-3 bg-red-600 rounded-full font-bold text-sm shadow-lg active:scale-95 transition-transform"
                             >
                                 {CHUNK_ERROR_RELOAD_LABEL}
+                            </button>
+                            {import.meta.env.MODE !== 'capacitor' && (
+                                <a
+                                    href={`${import.meta.env.BASE_URL}recover.html`}
+                                    className="w-full px-4 py-2 bg-slate-700 rounded-full text-xs font-bold active:scale-95 transition-transform"
+                                >
+                                    {CHUNK_ERROR_RECOVERY_LABEL}
+                                </a>
+                            )}
+                            <button
+                                type="button"
+                                onClick={this.handleCopy}
+                                className="w-full px-4 py-2 bg-slate-700 rounded-full text-xs font-bold active:scale-95 transition-transform"
+                            >
+                                {this.state.copyLabel}
                             </button>
                             <button
                                 type="button"
@@ -217,9 +276,9 @@ class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundary
                     alt="error"
                     className="w-10 h-10"
                 />
-                <h2 className="text-lg font-bold">{ERROR_TITLE}</h2>
+                <h2 className="text-lg font-bold">{ERROR_TITLE}{appName ? `（${appName}）` : ''}</h2>
                 <p className="text-xs text-slate-300 font-mono bg-black/30 p-3 rounded-2xl max-w-full overflow-auto max-h-40 select-text break-all whitespace-pre-wrap">
-                    {this.state.error?.message || 'Unknown Error'}
+                    {safeErrorSummary}
                 </p>
                 <div className="flex flex-col gap-3 w-full max-w-xs">
                     <button

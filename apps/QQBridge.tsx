@@ -1,3 +1,5 @@
+import { ApiInput, ApiSecretInput } from '../components/settings/ApiInput';
+import { loadCharacterContextMessages } from '../utils/chatContextRange';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOS } from '../context/OSContext';
 import { useChatAI } from '../hooks/useChatAI';
@@ -51,6 +53,7 @@ const QQBridge: React.FC = () => {
     realtimeConfig,
     memoryPalaceConfig,
     updateCharacter,
+    updateUserProfile,
     closeApp,
   } = useOS();
   const [pickerGroupId, setPickerGroupId] = useState<string>(GROUP_FILTER_ALL); // 回复角色的分组筛选
@@ -85,6 +88,7 @@ const QQBridge: React.FC = () => {
   }, []);
 
   const chatAI = useChatAI({
+    worldbookScene: 'chat.qqBridge',
     char: char || undefined,
     userProfile,
     apiConfig,
@@ -96,6 +100,7 @@ const QQBridge: React.FC = () => {
     realtimeConfig,
     memoryPalaceConfig,
     updateCharacter,
+    updateUserProfile,
   });
 
   // Load history when char changes; mark existing assistant msgs as already-forwarded
@@ -106,13 +111,13 @@ const QQBridge: React.FC = () => {
       return;
     }
     let cancelled = false;
-    DB.getRecentMessagesByCharId(char.id, char.contextLimit || 200).then(msgs => {
+    loadCharacterContextMessages(char).then(msgs => {
       if (cancelled) return;
       setMessages(msgs);
       lastForwardedIdRef.current = msgs.reduce((acc, m) => Math.max(acc, m.id), 0);
     });
     return () => { cancelled = true; };
-  }, [char?.id, char?.contextLimit]);
+  }, [char?.id, char?.contextLimit, char?.contextRangeMode, char?.contextUserStartMessageId, char?.autoArchiveEnabled, char?.contextFollowsMemoryPalaceHwm]);
 
   // Forward newly arrived assistant text messages to QQ
   useEffect(() => {
@@ -194,7 +199,7 @@ const QQBridge: React.FC = () => {
       content: text,
       metadata: { source: 'qq', qqUserId: userId },
     });
-    const fresh = await DB.getRecentMessagesByCharId(char.id, char.contextLimit || 200);
+    const fresh = await loadCharacterContextMessages(char);
     setMessages(fresh);
     await chatAI.triggerAI(fresh);
   }, [char, chatAI, log]);
@@ -322,7 +327,7 @@ const QQBridge: React.FC = () => {
 
           <label className="block">
             <div className="text-[11px] text-slate-500 mb-1">WebSocket 地址</div>
-            <input
+            <ApiInput
               type="text"
               value={wsUrl}
               onChange={e => setWsUrl(e.target.value)}
@@ -334,10 +339,9 @@ const QQBridge: React.FC = () => {
 
           <label className="block">
             <div className="text-[11px] text-slate-500 mb-1">Access Token（可选，NapCat 没设可留空）</div>
-            <input
-              type="password"
+            <ApiSecretInput
               value={token}
-              onChange={e => setToken(e.target.value)}
+              onApply={next => setToken(next)}
               placeholder="留空即不发送"
               disabled={enabled}
               className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-sky-300 disabled:opacity-60"
@@ -346,7 +350,7 @@ const QQBridge: React.FC = () => {
 
           <label className="block">
             <div className="text-[11px] text-slate-500 mb-1">QQ 白名单（多个用空格/逗号分隔，留空 = 任何人都能聊）</div>
-            <input
+            <ApiInput
               type="text"
               value={whitelist}
               onChange={e => setWhitelist(e.target.value)}

@@ -1,3 +1,6 @@
+import TurnRevisionPanel, { Bubble, type TurnRevisionControls } from './TurnRevisionPanel';
+import { useLocalBackHandler } from '../../hooks/useLocalBackHandler';
+export type CalibrationTab = 'memory' | 'format' | 'reroll';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -31,7 +34,9 @@ type EditorTarget =
     | { type: 'box'; id: string }
     | null;
 
-interface MemoryRepairPortalProps {
+interface MemoryRepairPortalProps extends TurnRevisionControls {
+    initialTab: CalibrationTab;
+    inline?: boolean;
     char: CharacterProfile;
     user: UserProfile;
     apiConfig: APIConfig;
@@ -52,9 +57,9 @@ function readSkipAnimation(): boolean {
 }
 
 function nodeKindLabel(item: RepairNode): string {
-    if (item.kind === 'summary') return '盒摘要';
-    if (item.kind === 'archived') return '归档子节点';
-    if (item.kind === 'live') return '活跃子节点';
+    if (item.kind === 'summary') return '整合回忆';
+    if (item.kind === 'archived') return '旧细节（已合入总结）';
+    if (item.kind === 'live') return '近期片段';
     return '独立记忆';
 }
 
@@ -75,6 +80,7 @@ function boxDateLabel(nodes: RepairNode[]): string {
 }
 
 const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
+    inline=false, initialTab, roundRows = [], canRevise, onPreview, onAccept,
     char,
     user,
     apiConfig,
@@ -85,6 +91,8 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
     assistantReply,
     onClose,
 }) => {
+    const [tab, setTab] = useState(initialTab);
+    const [saving, setSaving] = useState(false);
     const roomChibi = useBlobRefUrl(char.sprites?.chibi);
     const guideCopy = useMemo(
         () => getMemoryGuideCopy(char, user.name || '你'),
@@ -168,6 +176,14 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
     const recalledCount = snapshot?.receipt?.ids.length || 0;
     const searchActive = searchQuery.trim().length > 0;
 
+    useLocalBackHandler(() => {
+        if (saving) return true;
+        if (editorTarget) setEditorTarget(null);
+        else if (settingsOpen) setSettingsOpen(false);
+        else onClose();
+        return true;
+    }, 40);
+
     const toggleSkipAnimation = () => {
         const next = !skipAnimation;
         setSkipAnimation(next);
@@ -207,7 +223,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
             remoteVectorConfig,
         );
         replaceNode(updated);
-        setNotice('已经写回原处，也重新生成了这条记忆的向量。');
+        setNotice('修改已保存，下次聊到相关话题时会按新内容回忆。');
     };
 
     const submitConcern = async () => {
@@ -283,7 +299,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                     mask-image: linear-gradient(to bottom, black, transparent 75%);
                 }
                 .memory-repair-scroll { position: relative; height: 100%; overflow-y: auto; overscroll-behavior: contain; }
-                .memory-repair-shell { width: min(760px, 100%); min-height: 100%; margin: 0 auto; padding: 76px 22px 140px; }
+                .memory-repair-shell { width: min(760px, 100%); min-height: 100%; margin: 0 auto; padding: calc(76px + var(--safe-top, 0px)) 22px 140px; }
                 .memory-guide-orbit {
                     width: 156px; height: 156px; margin: 8px auto 22px; position: relative;
                     display: grid; place-items: center;
@@ -456,11 +472,11 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
             `}</style>
 
             <div className="memory-top">
-                <button className="memory-icon-btn" onClick={onClose} aria-label="离开记忆链接">
+                <button className="memory-icon-btn" onClick={onClose} disabled={saving} aria-label="离开对话校准">
                     <X size={19} />
                 </button>
                 <div className="flex items-center gap-2">
-                    <span className="text-[11px] tracking-[.18em] text-white/45">记忆链接</span>
+                    <span className="text-[11px] tracking-[.18em] text-white/45">对话校准</span>
                     <button className="memory-icon-btn" onClick={() => setSettingsOpen(value => !value)} aria-label="显影设置">
                         <EyeSlash size={18} />
                     </button>
@@ -485,6 +501,14 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
 
             <div className="memory-repair-scroll">
                 <main className="memory-repair-shell">
+                    <nav aria-label="对话校准工具" className="flex gap-1 p-1 rounded-2xl bg-white/10">
+                        {([['memory', '记忆修补'], ['format', '修复格式'], ['reroll', '重新生成']] as const).map(([value, label]) =>
+                            <button key={value} aria-pressed={tab === value} disabled={saving}
+                                className={`flex-1 rounded-xl min-h-11 text-sm ${tab === value ? 'bg-violet-100 text-slate-900 font-bold' : 'text-white/75'}`}
+                                onClick={() => { setTab(value); setSettingsOpen(false); }}>{label}</button>)}
+                    </nav>
+                    {tab !== 'memory' ? <TurnRevisionPanel key={tab} mode={tab} roundRows={roundRows} canRevise={canRevise}
+                        onPreview={onPreview} onAccept={onAccept} onDone={onClose} setSaving={setSaving} /> : <>
                     <div className="memory-guide-orbit" aria-label={roomChibi ? `${char.name}的小屋 Chibi` : '一枚未知光点'}>
                         {roomChibi
                             ? <img className="memory-guide-image" src={roomChibi} alt="" />
@@ -493,6 +517,10 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                     <div className="memory-guide-name">？？？</div>
                     <p className="memory-guide-line">{guideCopy.greeting}</p>
 
+                    {roundRows.length > 0 && <details className="mt-4 rounded-xl border border-white/15 p-3 text-sm text-white/90">
+                        <summary>本轮回复</summary>
+                        <ul className="mt-2 space-y-2">{roundRows.map(row => <Bubble key={row.id} row={row}/>)}</ul>
+                    </details>}
                     <section className="memory-trail">
                         <div className="memory-trail-title">
                             {loading ? '正在辨认刚才的脚印……' : snapshot?.receipt ? guideCopy.trail : guideCopy.empty}
@@ -539,8 +567,8 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                                             <span>{formatRepairMemoryDate(item.node.createdAt)}</span>
                                             <span>·</span>
                                             <span>{getRoomLabel(item.node.room, user.name)}</span>
-                                            {item.recalled && <span>本轮经过</span>}
-                                            {item.kind === 'archived' && <span>已归档 · 本轮未注入</span>}
+                                            {item.recalled && <span>刚才用到了这条</span>}
+                                            {item.kind === 'archived' && <span>已合入总结 · 刚才没直接读</span>}
                                         </div>
                                         <div className="memory-strip-copy">{item.node.content}</div>
                                     </button>
@@ -586,8 +614,8 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                                             <div className="memory-strip-kicker">
                                                 <span>事件盒</span><span>·</span>
                                                 <span>{boxDateLabel(group.nodes)}</span><span>·</span>
-                                                <span>本轮经过 {group.recalledNodeIds.length} 条</span><span>·</span>
-                                                <span>展开 {group.nodes.length} 个节点</span>
+                                                <span>刚才用到了其中 {group.recalledNodeIds.length} 条</span><span>·</span>
+                                                <span>共 {group.nodes.length} 条相关记录</span>
                                             </div>
                                             <div className="memory-strip-copy">「{group.box.name}」</div>
                                             {hitSuspects.length > 0 && (
@@ -608,11 +636,11 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                                 刚才的问题可能来自模型理解或普通聊天上下文。
                             </div>
                         )}
-                    </section>
+                    </section></>}
                 </main>
             </div>
 
-            <div className="memory-actions">
+            {tab === 'memory' && <div className="memory-actions">
                 <button
                     className="memory-action-quiet flex items-center justify-center gap-2"
                     onClick={() => setEditorTarget({ type: 'box', id: '__dialogue__' })}
@@ -624,7 +652,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                 <button className="memory-action-primary" onClick={finish}>
                     完成修补
                 </button>
-            </div>
+            </div>}
 
             {editorTarget && (
                 <div className="memory-drawer" onMouseDown={event => {
@@ -634,7 +662,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                         <div className="flex items-start justify-between gap-4 mb-3">
                             <div>
                                 <div className="text-[11px] uppercase tracking-[.18em] text-violet-200/45 mb-2">
-                                    {editorTarget.id === '__dialogue__' ? 'memory diagnosis' : 'patch in place'}
+                                    {editorTarget.id === '__dialogue__' ? '核对记忆' : '直接修改'}
                                 </div>
                                 <h2 className="text-xl leading-tight">
                                     {editorTarget.id === '__dialogue__'
@@ -645,8 +673,8 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                                 </h2>
                                 {editorBox && (
                                     <p className="mt-2 text-xs leading-6 text-white/45">
-                                        已完整展开 {editorBox.nodes.length} 个节点；摘要在前，其余按日期排列。
-                                        活跃节点和归档节点都可修改，保存时会原地重建对应向量。
+                                        这里列出了这件事的总括和全部 {editorBox.nodes.length} 条前后经过（按日期排列）。
+                                        任意一条都可以直接修改，保存后立即生效。
                                     </p>
                                 )}
                             </div>
@@ -662,7 +690,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                                         <summary className="cursor-pointer select-none">查看刚才这一轮对话</summary>
                                         <div className="mt-3 pl-3 border-l border-white/10 space-y-2 leading-6">
                                             {userMessage && <p><b className="text-white/65">你：</b>{userMessage}</p>}
-                                            {assistantReply && <p><b className="text-white/65">{char.name}：</b>{assistantReply}</p>}
+                                            {roundRows.length > 0 && <div><b className="text-white/65">{char.name}：</b><ul className="space-y-2 text-white/90">{roundRows.map(row => <Bubble key={row.id} row={row}/>)}</ul></div>}
                                         </div>
                                     </details>
                                 )}
@@ -712,7 +740,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
                                     </button>
                                 </div>
                                 <p className="mt-3 text-[11px] leading-5 text-white/35">
-                                    这里只用角色基础设定和上面这批召回现场进行判断，不会再次搜索向量记忆，也不会读取其它记忆上下文。
+                                    ？？？在这里只对照角色基础设定和上面列出的这几条记忆帮你排查，不会再去翻其它记忆或聊天记录。
                                 </p>
                             </div>
                         ) : editorNode ? (
@@ -744,7 +772,7 @@ const MemoryRepairPortal: React.FC<MemoryRepairPortalProps> = ({
         </div>
     );
 
-    return createPortal(portal, document.body);
+    return inline?portal:createPortal(portal, document.body);
 };
 
 const NodeEditor: React.FC<{
@@ -783,9 +811,9 @@ const NodeEditor: React.FC<{
                     <span>{formatRepairMemoryDate(item.node.createdAt)}</span>
                     <span>·</span>
                     <span>{getRoomLabel(item.node.room)}</span>
-                    {item.recalled && <span className="text-violet-200/75">本轮经过</span>}
-                    {item.kind === 'archived' && <span className="text-white/35">已归档 · 本轮未注入</span>}
-                    {!item.recalled && item.kind !== 'archived' && <span className="text-white/35">同盒展开 · 本轮未直接注入</span>}
+                    {item.recalled && <span className="text-violet-200/75">刚才用到了这条</span>}
+                    {item.kind === 'archived' && <span className="text-white/35">已合入总结 · 刚才没直接读</span>}
+                    {!item.recalled && item.kind !== 'archived' && <span className="text-white/35">同事件顺带列出 · 刚才没直接读</span>}
                 </div>
                 {!editing && (
                     <button
@@ -814,7 +842,7 @@ const NodeEditor: React.FC<{
                             disabled={!dirty || saving || !content.trim()}
                         >
                             {saving ? <Sparkle size={15} className="animate-pulse" /> : <FloppyDisk size={15} />}
-                            {saving ? '正在写回…' : '保存补丁'}
+                            {saving ? '正在保存…' : '保存修改'}
                         </button>
                     </div>
                 </>
