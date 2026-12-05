@@ -12,7 +12,11 @@
 
 白框制作器保持旧 `ChromeCssEditor` 的兼容边界：通用类名、页面变量及旧选择器不作为保存失败的理由，不自动改写作者 CSS；仍检查语法和装扮文件格式。稳定 `.sully-*` 钩子是新作品提示词的推荐约定，气泡、心象等单项制作器继续限制各自范围。错误只显示前三条及总数，避免整屏重复红字。CSS 校验解析时区分注释、字符串、函数参数逗号和动画步骤。
 
+白框保存时用缩短内嵌 base64 后的副本校验语法，原 CSS 与图片按原格式入库。保存成功直接使用本次提交返回的本机预设及收藏列表，供立即应用与显示。
+
 制作器输入即时更新草稿，预览在停笔 300 ms 后更新；保存和应用始终读取最新草稿，不等预览。缩略图仅在接近可视区域时构建，按帧串行处理并取消离屏任务；同一份预览数据通过 memo 避免无关状态变化引发重绘。独立预览的心象、转账和加号交互仍即时响应。
+
+头像框分类的「摘下头像框」按当前角色移除聊天双方的框，保留收藏与其他部件。删除收藏前弹框确认，已应用的头像框继续生效。
 
 头像框上传保留原图、透明度和动画；上传完成后可用滑杆调整左右、上下、缩放和旋转。图片原始 Blob 存入 IndexedDB `blob_assets`，草稿、预设库与角色/全局 `chromeCustomCss` 的 `url(...)` 中只保留 `blobref:` 短引用。旧 CSS 内嵌图片在保存或应用时迁移；旧代码输入框仍折叠长图片。聊天、群聊和装扮缩略图显示时解析为临时 object URL，切换或卸载后回收；不持久化 object URL。复制完整 CSS、单文件导出和码分享才内嵌图片，缺图时报错。完整备份沿用 Blob 旁路，GC 扫描 CSS 中的引用，删除预设不直接删除共享图片。预览场景识别复用 `cssRuleSelectors` 单次扫描，避免大图 base64 触发正则反复回溯。
 
@@ -28,7 +32,7 @@
 
 聊天库顶部由导航栏统一消费安全区，外层不重复留白；详情与草稿编辑器使用 visual viewport 高度及上下安全区，输入文字至少 16px，避免 iOS 聚焦缩放。
 
-聊天「＋」→「聊天装扮」统一布局、气泡、背景、声音和进阶 CSS（原白框）。旧 `chrome-css`、`fine-tune`、`chrome-sound` action 保持兼容。面板支持角色专属 / 全局默认、背景透明度和完整聊天预览。
+聊天「＋」→「聊天装扮」统一布局、气泡、背景、声音和进阶 CSS（原白框）。群聊加号同样只有一个「聊天装扮」，打开同一外壳的面板，只有白框和声音两个分类，写到本群、叠加在全局之上：群没有角色那套布局、气泡和背景字段。旧 `chrome-css`、`fine-tune`、`chrome-sound` action 保持兼容。面板支持角色专属 / 全局默认、背景透明度和完整聊天预览。
 
 私聊停在最新消息后，从消息区底部向上再拉一次可打开角色名片。单指净上移须达到消息区高度的 18%（96–128 CSS px），明显斜划、回拉、选择消息、从历史滚到底的同一次触摸均不触发。
 
@@ -79,14 +83,16 @@ CSS 编辑器的旧预设及分享格式不迁移。CSS 分类保留 body portal
 
 消息时间位置由布局字段 `chatTimestampPosition` 控制，随角色装扮、整套预设导出与装扮预览保存。内置 `WeChat` 布局使用 `top_center`，「银晕」使用 `below_avatar`。
 
-「银晕」以聊天舞台宽高换算 941 × 1670 展示稿的比例。双方文字气泡共用字号与上下内边距，短句随内容收窄，长句在消息行宽度的三分之二处换行。角色连续发言、独立消息和语音各用对应底图，文字气泡通过九宫格保留原稿切角。收发时间在头像下方时，每个用户本地日期的首条对话提供 `.sully-chat-day-divider`，白框可通过 `--sully-chat-day-divider-display: grid` 显示日期。
+「银晕」以聊天舞台宽高换算 941 × 1670 展示稿的比例。双方文字气泡共用字号与上下内边距，短句随内容收窄，长句在消息行宽度的三分之二处换行。角色连续发言、独立消息和语音各用对应底图，文字气泡通过九宫格保留原稿切角。收发时间在头像下方时，每个用户本地日期的首条对话上方显示 `.sully-chat-day-divider` 日期。
 
-群聊的每日日期默认显示在当天首条可见对话处，跟随时间戳的隐藏或悬停设置。气泡下方和头像下方沿用 `.sully-chat-day-divider` 及其显示变量；时间戳在顶部时，日期与时分共用 `.sully-chat-time-divider`。
+私聊和群聊的每日日期默认显示在当天首条可见对话处，跟随时间戳的隐藏或悬停设置。气泡下方和头像下方的日期用 `.sully-chat-day-divider`，白框可用 `--sully-chat-day-divider-display: none` 隐藏；时间戳在顶部时，日期与时分共用 `.sully-chat-time-divider`。
 - `below`（默认）：在同侧连续发言的末条气泡下方 `.sully-chat-timestamp-slot` 中显示 `HH:mm`，与即时对话发送进度 `<ChatSendProgress />` 独立渲染，美化时间样式不影响发送状态提示。
 - `top_center`：按相邻消息绝对时间差（≥ 5 分钟）分段，在每段首条非系统消息上方渲染整行居中的 `.sully-chat-time-divider`（脱离气泡宽度与左滑引用层），跨本地日历日自动附带「昨天 / 月日 / 年月日」（统一使用设备本地时区）；`chatBubbleStyle: 'wechat'`（含内置 `WeChat` 布局预设）默认渲染 4px 小圆角浅灰半透明时间胶囊，其余布局保持无底色灰字以免干扰深色白框。
 - `below_avatar` 在可见的双方头像下居中显示该条消息的收发时间。`.sully-chat-avatar-timestamp` 与头像同处一个槽位，随每条、分组或组首上方头像布局一起移动。独立模块和系统通知沿用其自身布局，发送进度仍在气泡下方。
 
 三种模式共用时间文字节点 `.sully-chat-timestamp`。
+
+云端即时对话那一轮跑过工具时，最后一条气泡下方显示工具记录胶囊 `.sully-chat-tool-trace`（「调用了工具：搜索网页 ×2 · 读取记忆」）。胶囊放在气泡列的正常文档流里，气泡下方的时间是绝对定位、贴着气泡列底边，所以会自动排在胶囊下面，两者不会叠在一起；改样式时不要把胶囊改成绝对定位或负外边距，否则又会压到时间上。胶囊自带浅底深字，任何壁纸上都看得清。布局字段 `chatHideToolTrace` 控制显示与否（默认显示），随角色装扮与整套预设保存；关掉只是不画，消息里的记录照常保留，再打开就回来。白框预览「普通聊天」第二条气泡带一份示例胶囊。
 
 已确认过旧版 `v1:decoration` 公告的用户不会重复弹出。装扮面板本身不再挂公告。聊天加号功能按单一顺序列表每页 8 项自动分页，第二页补入相册；各页固定两行，避免第三页内容少导致面板和翻页圆点跳动。
 
@@ -144,7 +150,7 @@ HTML 卡片仍在独立 iframe 沙盒中；白框控制其外壳和排版，不�
 
 - `.sully-chat-root` 仅包裹聊天舞台本身（顶栏、消息流、底部输入区／加号与表情面板，以及舞台内直出的转账详情弹层 `.sully-chat-transfer-overlay` / `.sully-chat-transfer-dialog`、日程变更卡 `.sully-schedule-change`）。设置弹窗（如心象设置）、装扮工坊与自由搭配面板、小程序（瑞幸／麦当劳）、全屏语音／图片预览、消息内展开的全屏转发／520 信纸弹层及全局确认弹窗均挂载或 Portal 到 `.sully-chat-root` 之外，独立聊天页外层带 `text-slate-900`（家园小手机 `homePhone` 模式除外，保留小手机自身配色与 `.home-phone .fixed` 高度约束），使深色白框的文字配色仅作用于聊天舞台，不向通用弹窗或表单继承。
 - Tailwind Preflight 为 `input`、`textarea`、`select` 设置 `color: inherit`：浅色背景上的输入框与下拉框需要显式声明文字色与占位符色（如 `text-slate-800 placeholder:text-slate-400`；聊天默认浅色输入栏将 `text-slate-800` 放在 `.sully-chat-inputbar` 外壳上，兼顾防顶层白字继承与白框对输入栏的继承覆盖），深色底上的原生 `<select>` 与 `<input type="date">`／`<input type="time">` 声明 `[color-scheme:dark]` 并用 `[&_option]` 覆盖含 `<optgroup>` 在内的选项配色，避免 Windows / Chromium 原生弹出列表出现白底浅字。
-- 内置白框的通用面板／卡片覆盖使用零权重的 `:not(:where(...))` 排除语义功能元素，避免抬高选择器权重压过后续状态规则：颜色色板点（`.sully-chat-swatch-dot`）、未读或状态角标点（`.sully-chat-badge-dot`）、分页指示点（`.sully-chat-page-dot`）、可扫描二维码白底区（`.sully-chat-qr-surface`）、进度条填充（`.sully-chat-meter-fill`），以及自带独立视觉设计的七夕活动卡（`[data-card-variant="qixi_event_card"]`）与 520 典藏卡（`[data-card-variant="like520_card"]`）。回归守卫见 `utils/__tests__/themeContrastInheritance.test.ts`。
+- 内置白框的通用面板／卡片覆盖使用零权重的 `:not(:where(...))` 排除语义功能元素，避免抬高选择器权重压过后续状态规则：颜色色板点（`.sully-chat-swatch-dot`）、未读或状态角标点（`.sully-chat-badge-dot`）、分页指示点（`.sully-chat-page-dot`）、可扫描二维码白底区（`.sully-chat-qr-surface`）、进度条填充（`.sully-chat-meter-fill`），以及自带独立视觉设计的七夕活动卡（`[data-card-variant="qixi_event_card"]`）与 520 典藏卡（`[data-card-variant="like520_card"]`）。时光契约卡片的外层是 `.sully-chat-contract-card[data-card-kind="contract_card"]`，四套信笺主题直接应用在票根上。回归守卫见 `utils/__tests__/themeContrastInheritance.test.ts`。
 
 角色名片心声保持原 `.chat-profile-thought` / `.chat-profile-caption` 选择器，长按展开编辑区采用显式浅底深字；不改变制作器示例格式，装扮预览不允许写心声。删除用顶层确认框，空值阻止回退日程心声。
 
@@ -170,3 +176,16 @@ HTML 卡片仍在独立 iframe 沙盒中；白框控制其外壳和排版，不�
 
 ### 文字备份后的空素材兼容
 文字备份会清空装扮背景和自定义提示音。预设校验将空背景、空提示音规范化为未设置，保留布局、CSS、收藏编号和来源限制；旧收藏缺图不再阻止新装扮入库。不会从文字包恢复原图片或音频，非空的非法资源地址仍拒绝。
+
+
+## 语音输入按钮与旧白框兼容
+
+`utils/chatInputCssCompatibility.ts` 在显示时适配旧输入栏规则，真实聊天与静态预览共用。只有旧 `display:block/inline-block` 包裹层在出现麦克风时改为 flex；`display:contents` 和 grid 保持原布局。旧 `textarea + button` 定位继续作用于表情按钮，未明确指定语音按钮的输入区定位和隐藏规则排除麦克风及其子元素，避免通用隐藏规则吞掉新入口；纯配色规则继续作用于麦克风。明确指定 `.sully-chat-voice-button` 或语音 aria-label 的新样式保持原样。
+
+输入框、麦克风和表情按钮的直接子节点关系保持不变；表情按钮仍是最后一个按钮，原有 `.p-2.shrink-0` 保留。没有语音入口的群聊和家园小手机维持旧层级。兼容处理仅作用于渲染副本，原作者 CSS、收藏、导入导出和分享内容不变；真实聊天按 CSS 内容变化记忆计算结果，不在输入时重复解析。
+
+新作品用 `.sully-chat-voice-button` 与 `.sully-chat-emoji-button` 分别设计麦克风和表情按钮，文字输入用 `.sully-chat-textarea`，避免 `> textarea`、元素序号及笼统的按钮规则。装扮静态预览显示麦克风，但不挂载录音功能、不申请权限。无需新增折叠开关、不迁移或重写作者原始 CSS。
+
+### 剧情放映厅的阅读美化
+
+制作器在 `.meeting-reading` 下展示角色摘要 `.meeting-story-summary`、底栏 `.meeting-story-footer`、备注 `.meeting-story-note`、输入框容器 `.meeting-story-composer` 和输入文字 `.meeting-story-input`。统一底色时在根上设置 `--meeting-paper`，卡片和底栏默认跟随纸色。用 `--meeting-story-bar`、`--meeting-story-card`、`--meeting-story-line` 单独调整底色或边线，标签、说明与输入字号分别用 `--meeting-story-label-size`、`--meeting-story-meta-size`、`--meeting-story-input-size`。在单个容器上重设变量即可局部覆盖。校验、预览与安装沿用剧情美化包格式。

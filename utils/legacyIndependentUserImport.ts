@@ -12,6 +12,8 @@ import { validatedProgressEntries } from './memoryPalace/backupProgress';
 import { importUserSpaces, writeSpaceVectorPage, type ImportUserSpacesOptions } from './userSpaceBackup';
 import { STORY_THEATER_APPEARANCE_STORAGE_KEY } from './storyTheaterBackup';
 import { USAGE_REMINDER_KEY } from './usageReminder';
+import { APP_LOCK_SETTINGS_KEY } from './appLock';
+import { SPARK_RETENTION_KEY } from './sparkRetention';
 import { restoreDecorationMedia } from './decorationMediaBackup';
 import { createLocalId } from './localId';
 
@@ -27,7 +29,7 @@ const tableFields: Partial<Record<keyof FullBackupData, string>> = {
     memoryNodes: 'memory_nodes', memoryVectors: 'memory_vectors', memoryLinks: 'memory_links', topicBoxes: 'topic_boxes',
     anticipations: 'anticipations', eventBoxes: 'event_boxes', roomPlates: 'room_plates', digestReports: 'digest_reports', memoryBatches: 'memory_batches',
     dailySchedules: 'daily_schedule', handbooks: 'handbook', trackers: 'trackers', trackerEntries: 'tracker_entries',
-    lifeRecords: 'life_records', medPlans: 'med_plans', lifeRecordSettings: 'life_record_settings', hotNewsSnapshots: 'hotnews_snapshots',
+    lifeRecords: 'life_records', medPlans: 'med_plans', lifeRecordSettings: 'life_record_settings', workoutRoutines: 'workout_routines', hotNewsSnapshots: 'hotnews_snapshots',
     vrNovels: 'vr_novels', vrAnnotations: 'vr_annotations', customCreatorParts: 'cc_custom_parts', vrScripts: 'vr_scripts',
     vrStagedPlays: 'vr_plays', vrPresets: 'vr_presets', vrLetters: 'vr_letters', vrSettings: 'vr_settings',
     worlds: 'worlds', worldEpisodes: 'world_episodes', pixelHomeAssets: 'pixel_home_assets', pixelHomeLayouts: 'pixel_home_layouts',
@@ -161,6 +163,7 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
         chatTranslateSourceLang: 'chat_translate_source_lang', chatTranslateTargetLang: 'chat_translate_lang',
         chatArchivePrompts: 'chat_archive_prompts', chatActiveArchivePromptId: 'chat_active_archive_prompt_id',
         characterRefinePrompts: 'character_refine_prompts', characterActiveRefinePromptId: 'character_active_refine_prompt_id',
+        appLockSettings: APP_LOCK_SETTINGS_KEY,
     };
     for (const [field, key] of Object.entries(localFields)) {
         const value = (data as any)[field]; put(key, value, !!value && typeof value === 'object');
@@ -175,6 +178,7 @@ export async function importLegacyAsIndependentUser(data: FullBackupData, zip: a
     for (const [id, value] of Object.entries(data.chatSubtitleByChar || {})) put('chat_translate_subtitle_' + id, value, true);
     put('spark_char_handles', data.socialAppData?.charHandles, true);
     put('spark_user_id', data.socialAppData?.userId);
+    put(SPARK_RETENTION_KEY, data.socialAppData?.retention, true);
     put(STORY_THEATER_APPEARANCE_STORAGE_KEY, data.storyTheaterAppearance);
     // 开着是缺省（不存键），只有关掉才写 'off'，所以不能走上面 String(value) 的通用映射。
     if (data.usageReminderEnabled === false) put(USAGE_REMINDER_KEY, 'off');

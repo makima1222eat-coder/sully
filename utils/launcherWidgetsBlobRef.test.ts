@@ -1,16 +1,23 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-// 桌面小组件图（OSTheme.launcherWidgets，槽位 tl / tr / wide / dsq）存的是 `blobref:` 令牌
+// 桌面小组件图（OSTheme.launcherWidgets，槽位 tl / tr / wide；dsq 是方图的旧槽位，迁移成照片组件后清空）存的是 `blobref:` 令牌
 // （见 utils/blobRef.ts），二进制在 IndexedDB 里。令牌塞进裸 <img src> 就是一张裂图，所以：
 //   · 桌面（Launcher）和外观设置页（Appearance）的每一处缩略图都走 TokenImg；
 //   · 上传时用 processImageToBlob + putImageBlob 产出令牌，且必须原样带上各槽位的
-//     maxWidth（wide 800 / dsq 600 / 其余 500）与 quality 0.9——换成 skipCompression
+//     maxWidth（wide 800 / 其余 500）与 quality 0.9——换成 skipCompression
 //     等于把用户的图从压缩过的变成原图直存，体积翻几倍；
 //   · OSContext 往 assets 表写 widget_<slot> 时不能按 `data:` 前缀挑着存：令牌不带这个
 //     前缀，挑的结果是图只剩 localStorage 一份，下次启动小组件直接没了。
 const launcherSource = readFileSync(path.resolve(__dirname, '../apps/Launcher.tsx'), 'utf8');
+// 桌面组件各自的源码在 components/launcher/ 下（注册表、内置组件、以后加的组件），和 Launcher.tsx 一起算「桌面」
+const launcherWidgetDir = path.resolve(__dirname, '../components/launcher');
+const launcherWidgetSources = readdirSync(launcherWidgetDir, { recursive: true, encoding: 'utf8' })
+  .filter(file => file.endsWith('.tsx'))
+  .map(file => readFileSync(path.join(launcherWidgetDir, file), 'utf8'));
+const imageWidgetsSource = readFileSync(path.join(launcherWidgetDir, 'builtin/ImageWidgets.tsx'), 'utf8');
+const widgetRegistrySource = readFileSync(path.join(launcherWidgetDir, 'widgetRegistry.tsx'), 'utf8');
 const appearanceSource = readFileSync(path.resolve(__dirname, '../apps/Appearance.tsx'), 'utf8');
 const osContextSource = readFileSync(path.resolve(__dirname, '../context/OSContext.tsx'), 'utf8');
 
@@ -24,7 +31,7 @@ describe('桌面小组件图的 blobref 读写路径', () => {
 
   it('压缩口径没变：各槽位的 maxWidth 原样保留，也没顺手加 skipCompression', () => {
     expect(appearanceSource).toContain(
-      "const maxW = activeWidgetSlot === 'wide' ? 800 : activeWidgetSlot === 'dsq' ? 600 : 500;",
+      "const maxW = activeWidgetSlot === 'wide' ? 800 : 500;",
     );
     const upload = appearanceSource.slice(
       appearanceSource.indexOf('const handleWidgetUpload'),
@@ -34,18 +41,26 @@ describe('桌面小组件图的 blobref 读写路径', () => {
   });
 
   it('桌面（Launcher）的三个槽位都走 TokenImg，不是裸 <img>', () => {
-    // 首页方图（DesktopSquareImage）
-    expect(launcherSource).toContain('<TokenImg value={image} alt="" className="w-full h-full object-cover" loading="lazy" />');
-    expect(launcherSource).not.toContain('<img src={image} alt="" className="w-full h-full object-cover" loading="lazy" />');
-    // 第三页的 tl / tr 与 wide
-    expect(launcherSource).toContain('<TokenImg value={w[key]}');
-    expect(launcherSource).toContain("<TokenImg value={w['wide']}");
-    expect(launcherSource).not.toContain('<img src={w[key]}');
-    expect(launcherSource).not.toContain("<img src={w['wide']}");
+    // 方图（dsq 槽位）已并入照片组件，桌面上不再读 dsq
+    expect(imageWidgetsSource).not.toContain("'dsq'");
+    // 左上 / 右上 / 宽图三个装饰图组件共用 decorImageWidget，各自读自己的槽位
+    expect(imageWidgetsSource).toContain('const image = theme.launcherWidgets?.[slot];');
+    expect(imageWidgetsSource).toContain('<TokenImg value={image} className="w-full h-full object-cover" alt="" loading="lazy" />');
+    expect(widgetRegistrySource).toContain("imageTL: decorImageWidget('tl', true),");
+    expect(widgetRegistrySource).toContain("imageTR: decorImageWidget('tr', true),");
+    expect(widgetRegistrySource).toContain("imageWide: decorImageWidget('wide', false),");
+    expect(widgetRegistrySource).not.toContain('SquareImageWidget');
+    // 照片组件（每个实例一张图，config.image）也在下面的裸 <img> 计数范围里
+    expect(widgetRegistrySource).toContain('photo: PhotoWidget,');
+    // 桌面上唯一的裸 <img> 是自由贴纸（内容是 data: / http，不是令牌）：Launcher.tsx 和 components/launcher/ 下所有组件合起来只有这一处
+    expect(launcherWidgetSources.length).toBeGreaterThan(0);
+    const bareImgCount = [launcherSource, ...launcherWidgetSources].reduce((count, source) => count + (source.match(/<img\b/g) || []).length, 0);
+    expect(bareImgCount).toBe(1);
+    expect(launcherSource).toContain('src={deco.content}');
   });
 
   it('外观设置页的槽位缩略图与 DIY 预览都走 TokenImg', () => {
-    // dsq / tl / tr / wide 四个槽位共用同一段缩略图 JSX
+    // tl / tr / wide 三个槽位共用同一段缩略图 JSX
     expect(appearanceSource).toContain('<TokenImg value={img} className="w-full h-full object-cover" />');
     expect(appearanceSource).not.toContain('<img src={img} className="w-full h-full object-cover" />');
     // 桌面装饰 DIY 的实时预览

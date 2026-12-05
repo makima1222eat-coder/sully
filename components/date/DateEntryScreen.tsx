@@ -39,7 +39,7 @@ export default function DateEntryScreen({ char, experience, onExperienceChange, 
         if (panel !== 'experience') return;
         const dialog = root.current?.querySelector<HTMLElement>('[role="dialog"]');
         const focusable = () => Array.from(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled), select, summary, textarea, input, [tabindex="0"]') || []).filter(el => el.getClientRects().length > 0);
-        dialog?.setAttribute('tabindex', '-1'); dialog?.focus();
+        dialog?.setAttribute('tabindex', '-1'); dialog?.focus({ preventScroll: true });
         const onKey = (e: KeyboardEvent) => {
             // Portaled pickers handle their own keyboard / back navigation.
             if (!(e.target instanceof Node) || !dialog?.contains(e.target)) return;
@@ -52,7 +52,7 @@ export default function DateEntryScreen({ char, experience, onExperienceChange, 
             else if (!e.shiftKey && (document.activeElement === last || document.activeElement === dialog)) { e.preventDefault(); first.focus(); }
         };
         document.addEventListener('keydown', onKey, true);
-        return () => { document.removeEventListener('keydown', onKey, true); trigger.current?.focus(); };
+        return () => { document.removeEventListener('keydown', onKey, true); trigger.current?.focus({ preventScroll: true }); };
     }, [panel]);
     const confirm = async () => {
         if (enteringRef.current) return;
@@ -71,7 +71,8 @@ export default function DateEntryScreen({ char, experience, onExperienceChange, 
         </div>
         <div className="date-entry__scroll">
             <main className={`date-entry__canvas${entering ? ' is-entering' : ''}`}>
-                <header className="date-entry__header">
+                {/* 入口页整体是压暗的照片配浅色字，状态栏跟着换白字 */}
+                <header className="date-entry__header" data-statusbar-tone="light">
                     <button type="button" aria-label="返回" onClick={onBack} disabled={entering}><CaretLeft size={25} weight="thin" /></button>
                     <div className="date-entry__masthead"><span aria-hidden="true" /><h1>见面</h1><span aria-hidden="true" /></div>
                     <button type="button" aria-label="打开见面设置" disabled={entering} onClick={() => { setPanel('settings'); trackEvent('打开见面设置面板', { from: 'entry' }); }}><GearSix size={25} weight="thin" /></button>
@@ -109,7 +110,7 @@ export default function DateEntryScreen({ char, experience, onExperienceChange, 
                 </footer>
             </main>
         </div>
-        <Modal isOpen={panel === 'experience'} title="本次体验 · 场景与微调" onClose={() => setPanel(null)} className="date-entry__dialog">
+        <Modal isOpen={panel === 'experience'} title="本次体验 · 场景与微调" onClose={() => setPanel(null)} className="date-entry__dialog" scrollFade={false}>
             <DateExperiencePicker char={char} value={experience} presets={char.dateExtraPresets} onChange={onExperienceChange}
                 hidePreset onSaveDefault={onSaveDefault} onReset={onReset} />
         </Modal>

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { cleanErrorStack, errorDetails, formatUnknownError, matchErrorRoute, requestErrorAdvice, textErrorAdvice, type ErrorRoutes } from './errorSelfCheck';
+import { cleanErrorStack, errorDetails, formatUnknownError, matchErrorRoute, requestErrorAdvice, selfCheck, textErrorAdvice, type ErrorRoutes } from './errorSelfCheck';
 
 const c = (name: string, baseUrl: string, model='m') => ({name,config:{baseUrl,model}});
 it('matches paths, changed domain suffixes and redirected hosts without trusting generic prefixes', () => {
@@ -29,6 +29,20 @@ it('scopes SiliconFlow guidance to palace operations and recognizes known balanc
     expect(requestErrorAdvice(routes,cfg.baseUrl+'/embeddings','',402)?.action).toContain('硅基流动账号的余额');
     expect(requestErrorAdvice(routes,cfg.baseUrl+'/chat/completions','',401)?.title).toContain('主 API');
     expect(textErrorAdvice('[记忆宫殿·硅基流动]', 'Embedding API error 401')?.action).toContain('Key');
+});
+// 识图、情绪、心象翻译这些副 API 常和主对话同一家中转、同一把 Key；它们报错时不能被认成主对话那套预设。
+it('副 API 报错时按模型认出副 API，不算到同服务商的主对话预设头上',()=>{
+    const main={baseUrl:'https://api.fuka.win/v1',apiKey:'k',model:'[故人情]gemini-3.8-flash'};
+    const routes={
+        apiConfig:{...main,visionApi:{enabled:true,baseUrl:main.baseUrl,apiKey:'k',model:'[Agy量]gemini-3.8-flash'}},
+        characters:[],
+        apiPresets:[{id:'p',name:'芙卡',config:main}],
+        memoryPalaceConfig:{embedding:main,rerank:main,lightLLM:{...main,baseUrl:''}},
+    } as unknown as ErrorRoutes;
+    const title=requestErrorAdvice(routes,main.baseUrl+'/chat/completions','',503,'','[Agy量]gemini-3.8-flash',undefined,{Authorization:'Bearer k'})?.title;
+    expect(title).toContain('识图 API');
+    expect(title).not.toContain('芙卡');
+    expect(requestErrorAdvice(routes,main.baseUrl+'/chat/completions','',503,'',main.model,undefined,{Authorization:'Bearer k'})?.title).toContain('芙卡');
 });
 it('keeps the error message in front of a Safari-style stack and names a corrupt backup in plain words',()=>{
     const safari=Object.assign(new Error('损坏的备份包：stores/messages.003.json'),{stack:'@https://x/main.js:2683:14064\nasync h@https://x/a.js:1:2193'});
@@ -95,4 +109,14 @@ it('formats non-Error objects, DOM events, MediaError, FastAPI arrays and Error.
     // 自定义 toString 返回 'undefined' 时仍优先提取结构化 message；loc 含对象段不产出 [object Object]
     expect(formatUnknownError({ message: '真实错误原因', toString: () => 'undefined' })).toBe('真实错误原因');
     expect(formatUnknownError([{ loc: ['body', { nested: true }, 'input'], msg: 'Invalid field' }])).toBe('body.input: Invalid field');
+});
+
+// iOS 安装包里没有浏览器，打不开本地数据时不能叫人去「保留浏览器数据」。
+it('iOS 安装包里的本地数据报错不提浏览器', () => {
+    const ios = textErrorAdvice('Internal error opening backing store for indexedDB.open.', '', true);
+    expect(ios?.title).toBe('系统暂时打不开本地数据');
+    expect(`${ios?.title}${ios?.action}`).not.toMatch(/浏览器|扩展|无痕/);
+    const viaSelfCheck = selfCheck({ id: 'x', timestamp: 0, type: 'error', source: 'App', message: 'indexedDB.open failed', detail: '' } as any, true);
+    expect(`${viaSelfCheck.title}${viaSelfCheck.action}`).not.toMatch(/浏览器/);
+    expect(textErrorAdvice('Internal error opening backing store for indexedDB.open.')?.action).toBe('请先保留浏览器数据，重启设备后再打开糯米机。');
 });

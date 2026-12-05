@@ -121,7 +121,8 @@ export const STORAGE_CATEGORY_LABELS = {
     date: '见面',
     room: '小小窝',
     roomPacks: '小屋资源包',
-    bank: '存钱罐与生活记录',
+    bank: '存钱罐',
+    lifeRecord: '生活记录',
     social: 'Spark',
     friendFeed: '哔哔',
     xhs: '小红书',
@@ -132,6 +133,7 @@ export const STORAGE_CATEGORY_LABELS = {
     help: '使用帮助',
     favorites: '收藏',
     ttsCache: '角色语音缓存',
+    fonts: '导入的字体',
     appearance: '外观与系统素材',
     apiLog: 'API 调用记录',
     collaboration: '协同工作',
@@ -201,9 +203,10 @@ const STORE_CATEGORY: Record<string, StorageCategoryKey> = {
     hotnews_snapshots: 'hotNews',
     bank_transactions: 'bank',
     bank_data: 'bank',
-    life_records: 'bank',
-    med_plans: 'bank',
-    life_record_settings: 'bank',
+    life_records: 'lifeRecord',
+    med_plans: 'lifeRecord',
+    life_record_settings: 'lifeRecord',
+    workout_routines: 'lifeRecord',
     room_todos: 'room',
     room_notes: 'room',
     pixel_home_assets: 'room',
@@ -253,6 +256,8 @@ const ASSET_KEY_CATEGORY: [prefix: string, category: StorageCategoryKey][] = [
     ['room_custom_assets', 'room'],
     ['home_visits', 'room'],
     ['home_secrets', 'room'],
+    // 外观上传和字幕导入共用的字体库，一个文件常有十几 MB，单列一行，面板上带去外观管理的入口。
+    ['font_library_', 'fonts'],
 ];
 
 export function categoryOfAssetKey(key: unknown): StorageCategoryKey {

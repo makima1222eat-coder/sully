@@ -1,3 +1,4 @@
+import ContractCardMessage from './ContractCardMessage';
 import { renderContent } from './renderChatText';
 import { ChatLocationPin } from './ChatLocationPin';
 import { SullyHelpCard } from './SullyHelpCard';
@@ -613,10 +614,14 @@ const SullyPayMark: React.FC<{ className?: string }> = ({ className }) => (
 
 // ─── 生活记录代记卡（角色 [[LIFE:...]] 落库后插入；用户可确认 / 否决）───
 const LIFE_CARD_STYLE: Record<string, { icon: string; ring: string; bg: string; label: string }> = {
+    diet: { icon: '🥗', ring: '#86efac', bg: 'linear-gradient(135deg,#f0fdf4 0%,#dcfce7 100%)', label: '饮食' },
+    water: { icon: '💧', ring: '#7dd3fc', bg: 'linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 100%)', label: '饮水' },
+    sleep: { icon: '💤', ring: '#a5b4fc', bg: 'linear-gradient(135deg,#eef2ff 0%,#e0e7ff 100%)', label: '睡眠' },
     period: { icon: '🌙', ring: '#fda4af', bg: 'linear-gradient(135deg,#fff1f2 0%,#ffe4e6 100%)', label: '生理期' },
-    med: { icon: '💊', ring: '#7dd3fc', bg: 'linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 100%)', label: '药盒' },
+    med: { icon: '💊', ring: '#5eead4', bg: 'linear-gradient(135deg,#f0fdfa 0%,#ccfbf1 100%)', label: '药盒' },
     expense: { icon: '🧾', ring: '#fcd34d', bg: 'linear-gradient(135deg,#fffbeb 0%,#fef3c7 100%)', label: '记账' },
     exercise: { icon: '🏃', ring: '#6ee7b7', bg: 'linear-gradient(135deg,#ecfdf5 0%,#d1fae5 100%)', label: '锻炼' },
+    custom: { icon: '✦', ring: '#d8b4fe', bg: 'linear-gradient(135deg,#faf5ff 0%,#f3e8ff 100%)', label: '日常' },
 };
 
 const LifeRecordCard: React.FC<{
@@ -734,7 +739,7 @@ const TransferCard: React.FC<{
                         {actor}{accepted ? '已收款' : '退回了转账'}
                     </div>
                     {amount !== undefined && (
-                        <div className="sully-chat-transfer-amount text-[10px] text-slate-400">₩ {amount}</div>
+                        <div className="sully-chat-transfer-amount text-[10px] text-slate-400">¥ {amount}</div>
                     )}
                 </div>
             </div>
@@ -768,7 +773,7 @@ const TransferCard: React.FC<{
                         <div className="sully-chat-transfer-icon p-2 bg-white/20 rounded-full"><SullyPayMark className="w-5 h-5" /></div>
                         <span className="sully-chat-transfer-brand font-medium text-white/90">Sully Pay</span>
                     </div>
-                    <div className="sully-chat-transfer-amount text-2xl font-bold tracking-tight mb-1">₩ {amount}</div>
+                    <div className="sully-chat-transfer-amount text-2xl font-bold tracking-tight mb-1">¥ {amount}</div>
                     {note ? (
                         <div className="sully-chat-transfer-note text-[11px] text-white/80 truncate mb-0.5">{note}</div>
                     ) : null}
@@ -782,7 +787,7 @@ const TransferCard: React.FC<{
             )}
 
             {open && (
-                <div className="sully-chat-transfer-overlay fixed inset-0 z-[100] bg-black/40 backdrop-blur-sm flex items-center justify-center p-6 animate-fade-in" onClick={(e) => { e.stopPropagation(); setOpen(false); }}>
+                <div className="sully-chat-transfer-overlay fixed inset-0 z-[100] bg-black/40 flex items-center justify-center p-6 animate-fade-in" onClick={(e) => { e.stopPropagation(); setOpen(false); }}>
                     <div
                         className="sully-chat-transfer-dialog w-full max-w-[320px] bg-white text-slate-800 rounded-3xl overflow-hidden shadow-2xl"
                         role="dialog" aria-modal="true" aria-label="转账详情"
@@ -796,7 +801,7 @@ const TransferCard: React.FC<{
                                 <span className="text-sm font-medium text-white/90">Sully Pay 转账</span>
                             </div>
                             <div className="text-[11px] text-white/70 mb-1">{isUser ? `你向${charName}转账` : `${charName}向你转账`}</div>
-                            <div className="sully-chat-transfer-detail-amount text-4xl font-bold tracking-tight">₩ {amount}</div>
+                            <div className="sully-chat-transfer-detail-amount text-4xl font-bold tracking-tight">¥ {amount}</div>
                         </div>
 
                         {/* 详情区 */}
@@ -1218,9 +1223,13 @@ interface MessageItemProps {
     timestampPosition?: OSTheme['chatTimestampPosition'];
     avatarPlacement?: OSTheme['chatAvatarPlacement'];
     startsTimeSegment?: boolean;
+    /** 当天（设备本地日期）第一条对话：气泡下方 / 头像下方两种时间位置在它上面画一条日期分隔，和群聊一致。 */
+    startsDay?: boolean;
     timestampNow?: Date;
     /** Only the user turn being handed to the Worker receives this prop. */
     sendPhase?: ChatSendPhase;
+    /** 云端即时对话这一轮跑过的工具（已译成人话），只挂在该轮最后一条气泡上；空则不画。 */
+    toolTrace?: string;
     /** HTML / 心象 / 音乐卡片的出现位置（聊天细节微调 chatModuleAlign 合并后的生效值）。缺省 = 居中 */
     moduleAlign?: 'anchor' | 'center';
     /** 流式预览无缝接棒时，正式消息首帧已经可见，不应再次从透明态淡入。 */
@@ -1286,8 +1295,10 @@ const MessageItem = React.memo(({
     timestampPosition = 'below',
     avatarPlacement = 'beside',
     startsTimeSegment = false,
+    startsDay = false,
     timestampNow,
     sendPhase,
+    toolTrace,
     moduleAlign = 'center',
     suppressEntranceAnimation = false,
     onMcdSendCart,
@@ -1456,7 +1467,7 @@ const MessageItem = React.memo(({
                 {formatChatTimeDivider(m.timestamp, timestampNow)}
             </span>
         </div>
-    ) : showAvatarTime && startsTimeSegment ? <ChatDayDivider timestamp={m.timestamp} now={timestampNow} /> : null;
+    ) : startsDay && timestampPosition !== 'top_center' && showTimestamp !== 'never' ? <ChatDayDivider timestamp={m.timestamp} now={timestampNow} visibleByDefault hover={showTimestamp === 'hover'} /> : null;
 
     // Render Avatar with potential decoration/frame
     // Removed mb-5 from here, handled via absolute positioning in parent
@@ -1875,6 +1886,15 @@ const MessageItem = React.memo(({
                     <div className={selectionMode ? 'pointer-events-none' : ''}>
                         {<ChatCardSurface message={m}>{content}</ChatCardSurface>}
                     </div>
+                    {/* 工具胶囊放在气泡列的正常文档流里，气泡下方的时间（absolute top-full）会自动排到它下面，两者不会叠在一起。 */}
+                    {toolTrace && (
+                        <div className="sully-chat-tool-trace mt-1 inline-flex max-w-full items-start gap-1 rounded-xl border border-slate-200/70 bg-white/80 px-2 py-0.5 text-[10.5px] font-medium leading-snug text-slate-500 shadow-sm select-none">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="mt-px h-3 w-3 shrink-0" aria-hidden="true">
+                                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+                            </svg>
+                            <span className="min-w-0 break-words">调用了工具：{toolTrace}</span>
+                        </div>
+                    )}
                     {(showSendProgress || showBelowTimestamp) && (
                         <div className={`sully-chat-timestamp-slot absolute top-full ${isUser ? 'right-0' : 'left-0'} mt-0.5 px-1 flex items-center gap-1 text-[9px] text-slate-400/80 font-medium whitespace-nowrap pointer-events-none`}>
                             {showSendProgress && <ChatSendProgress phase={sendPhase!} />}
@@ -3191,6 +3211,8 @@ const MessageItem = React.memo(({
         return <TransferCard m={m} isUser={isUser} charName={charName} commonLayout={commonLayout} selectionMode={selectionMode} onResolveTransfer={onResolveTransfer} initiallyOpen={previewTransferOpen} />;
     }
 
+    if (m.type === 'contract_card') return commonLayout(<ContractCardMessage message={m} selecting={selectionMode} />);
+
     if (m.type === 'life_card') {
         return <LifeRecordCard m={m} charName={charName} commonLayout={commonLayout} selectionMode={selectionMode} onResolveLifeRecord={onResolveLifeRecord} />;
     }
@@ -3378,14 +3400,15 @@ const MessageItem = React.memo(({
         : '';
 
     // Parse %%BILINGUAL%% for bilingual display (langA = "选" language, langB = "译" language)
-    const bilingualIdx = rawContent.toLowerCase().indexOf('%%bilingual%%');
+    const userVoice = isUser && m.type === 'text' && (m.metadata?.userVoice === 'recorded' || m.metadata?.userVoice === 'typed');
+    const bilingualIdx = userVoice ? -1 : rawContent.toLowerCase().indexOf('%%bilingual%%');
     const hasBilingual = bilingualIdx !== -1;
     const langAContent = hasBilingual ? stripJunk(rawContent.substring(0, bilingualIdx)) : stripJunk(rawContent);
     const langBContent = hasBilingual ? stripJunk(rawContent.substring(bilingualIdx + '%%BILINGUAL%%'.length)) : '';
 
     // Display: 默认点击切换；可选“直接展开”时，上方原文 + 下方译文同时显示。
     const showExpandedTranslation = Boolean(translationEnabled && translationExpanded && hasBilingual && langBContent);
-    const displayContent = showExpandedTranslation
+    const displayContent = userVoice ? '' : showExpandedTranslation
         ? langAContent
         : (isShowingTarget && langBContent) ? langBContent : langAContent;
     const showTranslateButton = translationEnabled && !showExpandedTranslation && hasBilingual && langBContent;
@@ -3396,12 +3419,12 @@ const MessageItem = React.memo(({
     const voiceMarkupContent = hasSarSurface && !showSarTruth && /<[语語]音[^>]*>/.test(sarSurfaceText)
         ? sarSurfaceText
         : m.content;
-    const hasVoiceTag = !isUser && /<[语語]音[^>]*>/.test(voiceMarkupContent);
+    const hasVoiceTag = userVoice || (!isUser && /<[语語]音[^>]*>/.test(voiceMarkupContent));
     // Spoken text inside the <语音> tag — lets the placeholder bar offer a 转文字 toggle
     // even when no audio was synthesized (e.g. character has no MiniMax voice configured),
     // so fake voice messages stay readable just like real ones.
     // 配对优先; 配不上 (未闭合) 就取开标签之后的全部内容。
-    const voiceTagText = hasVoiceTag ? cleanVoiceText((
+    const voiceTagText = userVoice ? m.content : hasVoiceTag ? cleanVoiceText((
         voiceMarkupContent.match(/<[语語]音[^>]*>([\s\S]*?)<\/\s*[语語]音\s*>/)?.[1]
         ?? voiceMarkupContent.match(/<[语語]音[^>]*>([\s\S]*)$/)?.[1]
         ?? ''
@@ -3420,7 +3443,7 @@ const MessageItem = React.memo(({
     if (!displayContent && !hasVoiceContent) return null;
 
     // Voice-only messages (no display text, only voice bar): skip bubble styling
-    const isVoiceOnlyMsg = !displayContent && hasVoiceContent && !isUser && m.type === 'text';
+    const isVoiceOnlyMsg = !displayContent && hasVoiceContent && (!isUser || userVoice) && m.type === 'text';
 
     // 外语语音消息：语音条展开区（转文字）本身就完整呈现「口播原文 + 中文翻译」两行，
     // 顶部气泡再渲染一遍 displayContent 就成了重复——翻译模式下顶部是中文、语音条翻译行
@@ -3517,12 +3540,12 @@ const MessageItem = React.memo(({
             )}
 
             {/* Layer 6: Voice Bar */}
-            {(voiceData?.url || voiceLoading || hasVoiceTag) && !isUser && m.type === 'text' && (() => {
-                const vbBg = styleConfig.voiceBarBg;
-                const vbActiveBg = styleConfig.voiceBarActiveBg;
-                const vbBtn = styleConfig.voiceBarBtnColor;
-                const vbWave = styleConfig.voiceBarWaveColor;
-                const vbText = styleConfig.voiceBarTextColor;
+            {hasVoiceContent && (!isUser || userVoice) && m.type === 'text' && (() => {
+                const vbBg = activeTheme.ai.voiceBarBg;
+                const vbActiveBg = activeTheme.ai.voiceBarActiveBg;
+                const vbBtn = activeTheme.ai.voiceBarBtnColor;
+                const vbWave = activeTheme.ai.voiceBarWaveColor;
+                const vbText = activeTheme.ai.voiceBarTextColor;
                 // Voice-only mode: no visible text, voice bar is primary content.
                 // 外语语音消息顶部正文已隐藏（交给语音条渲染），同样按纯语音处理，去掉多余上间距。
                 const isVoiceOnly = !!voiceData?.url && (!displayContent || isForeignVoiceMsg);
@@ -3600,7 +3623,9 @@ const MessageItem = React.memo(({
                                         }}
                                     >
                                         {/* When foreign lang voice: show spoken text first, then Chinese translation */}
-                                        {voiceData.lang && voiceData.spokenText ? (
+                                        {userVoice ? (
+                                            <div className="whitespace-pre-wrap">{m.content}</div>
+                                        ) : voiceData.lang && voiceData.spokenText ? (
                                             <>
                                                 <div className="whitespace-pre-wrap">{generatedVoiceText}</div>
                                                 {(generatedVoiceSubtitle || displayContent) && (
@@ -3655,7 +3680,8 @@ const MessageItem = React.memo(({
                                 style={{ background: vbBg || 'linear-gradient(135deg, rgba(0,0,0,0.03) 0%, rgba(0,0,0,0.06) 100%)', border: '1px solid rgba(0,0,0,0.05)' }}
                             >
                                 <button
-                                    onClick={(e) => { e.stopPropagation(); e.preventDefault(); onPlayVoice?.(m.id); }}
+                                    aria-label={userVoice ? '查看语音条文字' : '播放语音条'}
+                                    onClick={(e) => { e.stopPropagation(); e.preventDefault(); if (userVoice) setShowVoiceText(v => !v); else onPlayVoice?.(m.id); }}
                                     className="sully-voice-bar-button shrink-0 w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.92] transition-transform"
                                     style={{ backgroundColor: vbBg ? 'rgba(255,255,255,0.25)' : 'rgba(148,163,184,0.2)' }}
                                 >
@@ -3741,13 +3767,19 @@ const MessageItem = React.memo(({
            prev.avatarPlacement === next.avatarPlacement &&
            prev.timestampPosition === next.timestampPosition &&
            prev.startsTimeSegment === next.startsTimeSegment &&
+           prev.startsDay === next.startsDay &&
            prev.timestampNow?.getTime() === next.timestampNow?.getTime() &&
            prev.sendPhase === next.sendPhase &&
+           prev.toolTrace === next.toolTrace &&
            prev.moduleAlign === next.moduleAlign &&
            prev.previewExpanded === next.previewExpanded &&
            prev.previewTransferOpen === next.previewTransferOpen &&
            prev.suppressEntranceAnimation === next.suppressEntranceAnimation &&
            prev.voiceData?.url === next.voiceData?.url &&
+           prev.voiceData?.lang === next.voiceData?.lang &&
+           prev.voiceData?.spokenText === next.voiceData?.spokenText &&
+           prev.voiceData?.originalText === next.voiceData?.originalText &&
+           prev.msg.metadata?.userVoice === next.msg.metadata?.userVoice &&
            prev.voiceLoading === next.voiceLoading &&
            prev.isVoicePlaying === next.isVoicePlaying;
 });

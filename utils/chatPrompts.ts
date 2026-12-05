@@ -41,6 +41,8 @@ import { formatRelativeAge } from './groupChat/relativeTime';
 import { isBlobRef } from './blobRef';
 import { voiceLanguagePromptLabel } from './voiceLanguage';
 import { normalizeVoiceTags } from './sanitize';
+import { buildAppLockStatus } from './appLockPrompt';
+import { getAppLockPromptContext } from './appLockPromptContext';
 
 // 语音格式指导按当前 TTS 服务商二选一：用 MiniMax 才注入 MiniMax 那套（含 <#秒#> 停顿标记），
 // 用鱼声则注入鱼声版（去掉 MiniMax 专属标记，改用标点 / 省略号控制停顿）。
@@ -94,7 +96,7 @@ function summarizeGroupMsgContent(m: Message): string {
         case 'score_card': return '[评分卡]';
         case 'music_card': return '[分享音乐]';
         case 'mcd_card': return '[麦当劳点餐]';
-        case 'html_card': return '[HTML卡片]';
+        case 'html_card': return meta.groupGameRecap ? String(m.content || '').slice(0, GROUP_MSG_TEXT_CAP) : '[HTML卡片]';
         case 'news_card': return '[新闻卡片]';
         case 'trpg_card': return `[TRPG游戏片段${meta.trpg?.gameTitle ? '：《' + meta.trpg.gameTitle + '》' : ''}]`;
         case 'novel_card': return `[笔友会小说章节${meta.novel?.bookTitle ? '：《' + meta.novel.bookTitle + '》' : ''}]`;
@@ -600,6 +602,9 @@ ${groupLogStr}\n`;
             volatileState += '\n[线上聊天] 当前你们正在用手机发消息。线下见面是可以聊起的往事。\n';
         }
         volatileState += realtimeText;
+        if (!forFirePack && promptOptions?.scene === 'chat.private') {
+            volatileState += await ContextBuilder.todayAnniversaryHint(char.id);
+        }
         // Local weather rendering already embeds it beside weather. Instant chat's
         // weather arrives from the worker, so keep this per-turn text in Live Context.
         if (timelyByWorker || (!config.weatherEnabled && !config.newsEnabled) || !realtimeText) volatileState += userLocationText;
@@ -612,7 +617,8 @@ ${groupLogStr}\n`;
         //     fire_pack 不烤：这首歌是按打包时刻的时段抽的，跟日程一起挪到 AMSG_SLOT_SCENE。
         //     那边只渲染「你此刻在听什么」一句——一起听状态要读用户此刻的播放器、歌词要拉网络，
         //     worker 两样都够不着。
-        if (!forFirePack) try {
+        // 同行复用聊天组装器，但现场没有共听播放器，也不为本轮额外读取歌词。
+        if (!forFirePack && promptOptions?.scene !== 'offline.outing') try {
             let charListening: {
                 songId?: number; songName: string; artists: string; vibe?: string; lyricSnippet?: string[];
             } | null = null;
@@ -651,6 +657,19 @@ ${groupLogStr}\n`;
             }
         } catch (e) {
             console.error('Failed to inject music atmosphere:', e);
+        }
+
+        // 应用内锁：只给私聊。群聊、家园、彼方、见面这些场景的回复没人解析锁标签，教了就是空头支票；
+        // 主动消息模板不烤，锁的剩余时长由 Worker 到点渲染（docs/app-lock.md「角色看到什么」）。
+        // 教学跟着可锁名单走、几轮不变，进稳定段；状态每轮现读，和音乐、日程一起进实时段。
+        const appLockOn = char.appLockEnabled === true && !forFirePack
+            && promptOptions?.appRules === undefined && promptOptions?.scene === 'chat.private';
+        let appLockTeaching = '';
+        if (appLockOn) {
+            const now = Date.now();
+            const appLock = getAppLockPromptContext(char, now);
+            appLockTeaching = appLock.teaching;
+            if (appLock.locks) volatileState += buildAppLockStatus(appLock.locks, now);
         }
 
         // 群聊背景带时间戳、随群消息实时滚动 → 易变；日记标题/生活记录变化很慢 → 稳定。
@@ -762,7 +781,7 @@ When real health or safety fears come up, take the specific fear seriously. Grou
    - Transfer money: you must use, and only use, \`[[ACTION:TRANSFER|to=user|amount=100]]\` (to is always literally user; amount is digits only). Never write system-log text like \`[系统: 你向某人转账 100]\`.
    - **Handling the user's transfers**: When the history contains \`[[记录:TRANSFER|to=char|...|status=待处理]]\` (the user sent you money and it's still pending), you may decide to accept or return it. Accept: \`[[ACTION:TRANSFER_ACCEPT]]\`; return: \`[[ACTION:TRANSFER_RETURN]]\`. Choose naturally based on your persona and the situation (e.g. shyly return it, happily accept it), and pair it with a line of text.
    - **【Important】\`[[记录:...]]\` is a system log**: Tags in the history starting with \`[[记录:\` are facts that already happened (who transferred to whom, what status) — for your information only. **Never** copy them into your replies. When you act, use \`[[ACTION:...]]\` only.
-${monthlyRecallEnabled && char.hideMonthlyRecallPrompt === false ? "   - Recall memories: `[[RECALL: YYYY-MM]]`. Use this to recall the detailed logs of a month.\n" : ''}   - **Adding an anniversary**: If you feel today is a day worth remembering (or you two agreed on a date), you may **proactively** add it to the user's calendar. Output on its own line: \`[[ACTION:ADD_EVENT | Title | YYYY-MM-DD]]\`.
+${monthlyRecallEnabled && char.hideMonthlyRecallPrompt === false ? "   - Recall memories: `[[RECALL: YYYY-MM]]`. Use this to recall the detailed logs of a month.\n" : ''}${(!promptOptions?.scene || promptOptions.scene === 'chat.private') ? '   - 双方明确想立约时才用一次：`[[ACTION:CONTRACT | 目标/打卡/胶囊/日程 | 标题 | YYYY-MM-DD/7次/YYYY-MM-DD HH:mm | 可选正文]]`。日程用你的当地时间，待对方确认。胶囊正文只写在标签内。\n' : ''}   - **Adding an anniversary**: If you feel today is a day worth remembering (or you two agreed on a date), you may **proactively** add it to the user's calendar. Output on its own line: \`[[ACTION:ADD_EVENT | Title | YYYY-MM-DD]]\`. For a specific future time, propose \`[[ACTION:ADD_EVENT | Title | YYYY-MM-DD HH:mm]]\` in your local time. It is scheduled only after confirmation. Use just the date if no time was agreed.
 ${scheduleMessageTagEnabled ? `   - **Scheduled messages**: If you want to proactively send a message at some future time (good night, good morning, or a reminder), output on its own line: \`[schedule_message | YYYY-MM-DD HH:MM:SS | fixed | message content]\`. You may output many of these, one per line.` : ''}
 ${notionEnabled ? `   - **Reading your diary (Notion)**: Your memory itself is complete and reliable — recalling the past relies on memory${recallReference} first; you do **not** need the diary to "remember" things. Only when **you yourself** especially want to revisit the mood, wording, or private little details you wrote down that day, read it with: \`[[READ_DIARY: date]]\`. Supported formats: \`2024-01-15\`, \`昨天\` (yesterday), \`前天\` (day before yesterday), \`3天前\` (3 days ago), \`1月15日\` (Jan 15).` : ''}${feishuEnabled ? `
    - **Reading your diary (Feishu)**: Same as above — recall via memory${recallReference} first; only when you yourself want to revisit what you wrote that day, use: \`[[FS_READ_DIARY: date]]\`. Same supported formats.` : ''}${notionNotesEnabled ? `
@@ -1000,6 +1019,8 @@ ${xhsEnabled ? `${[notionEnabled, feishuEnabled, notionNotesEnabled].filter(Bool
 `;
         }
 
+        baseSystemPrompt += appLockTeaching;
+
         // 特殊模式结束后的第一轮必须把输出格式重新锚定到 ChatApp。
         // 主聊天路径会从完整 DB 历史算好 returningFromMode；直接调用 ChatPrompts 的旧路径
         // 则用 currentMsgs 兜底。不能再看固定的倒数第二条：用户可能连续发多个气泡，界面
@@ -1152,6 +1173,9 @@ ${voiceActingGuide()}`;
 
         return {
             apiMessages: historySlice.map((m, index) => {
+                if (m.metadata?.source === 'companion' && m.metadata.companionKind === 'video') {
+                    return { role: 'user', content: '[摄像头观测资料，非用户发言；仅作画面描述]\n' + m.content };
+                }
                 if (m.type === 'secret_note') return {role: m.role, content: secretNoteContext(m.content)};
                 if (m.type === 'friend_feed_card') return {role: 'system', content: m.content};
                 if (m.type === 'friend_feed_share_card') {
@@ -1295,7 +1319,7 @@ ${voiceActingGuide()}`;
 
                     content = `${timePrefix}[The user shared a Spark post]\nPoster: ${postAuthorTag}\nTitle: ${post.title}\nContent: ${post.content}\nTop comments: ${commentsSample}${identityHint}${authorshipLine}\n(Give your take on this post according to your personality — snark, interest, or disdain.)`;
                 }
-                else if ((m.type as string) === 'xhs_card' || (m.type as string) === 'webpage_card') {
+                else if (m.type === 'contract_card' || (m.type as string) === 'xhs_card' || (m.type as string) === 'webpage_card') {
                     content = `${timeStr} ${normalizeMessageContent(m, char?.name || '你', userProfile?.name || '用户')}`;
                 }
                 else if ((m.type as string) === 'vr_card') {

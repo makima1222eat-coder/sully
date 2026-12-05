@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import { DB } from '../../utils/db';
 import type { BeautyShare } from '../../utils/beautyShareContract';
 import {useWardrobeDetailDialog} from '../chat/ChatDecorationTrial';
+import {useModalOpenMarker} from '../../utils/modalOpenMarker';
 import {validateDecoration} from '../../utils/chatDecoration';
 import BeautyPresetPreview from '../share/BeautyPresetPreview';
 import type { BeautySource } from '../share/BeautySharePanel';
@@ -60,13 +61,15 @@ function CardActions({entry,origin,onEdit,onShare,onDelete,onUpdate,updateHints}
  const hasUpdate=Boolean(published && revision && published!==revision);
  // Removal only needs the local identity, never a readable preview or author metadata.
  // Unknown permissions must not unlock editing or sharing.
- if(!origin)return onDelete?<div className="wardrobe-card-actions" aria-label={`${entry.name}的操作`}><button className="is-danger" onClick={()=>onDelete(entry)}>删除</button></div>:null;
+ // 二次确认由上层的 BeautyConfirmDialog 负责
+ const remove = onDelete && <button className="is-danger" onClick={()=>onDelete(entry)}>删除</button>;
+ if(!origin)return onDelete?<div className="wardrobe-card-actions" aria-label={`${entry.name}的操作`}>{remove}</div>:null;
  if(origin.kind==='builtin')return null;
  return <div className="wardrobe-card-actions" aria-label={`${entry.name}的操作`}>
   {origin.kind==='imported'&&origin.share&&onUpdate&&<button disabled={checking} aria-label={hasUpdate?'检查更新，有新版本':undefined} onClick={async()=>{setChecking(true);try{await onUpdate(entry);}finally{setChecking(false);}}}>{checking?'检查中…':'检查更新'}{hasUpdate&&<span className="wardrobe-update-dot" aria-hidden="true"/>}</button>}
   {onEdit&&<button disabled={!canEditDecoration(origin)} title={!canEditDecoration(origin)?'作者禁止二改':undefined} onClick={()=>onEdit(entry)}>编辑</button>}
   {origin.kind==='self'&&onShare&&<button onClick={()=>onShare(entry)}>分享</button>}
-  {onDelete&&<button className="is-danger" onClick={()=>onDelete(entry)}>删除</button>}
+  {remove}
  </div>;
 }
 
@@ -83,6 +86,8 @@ async function loadEntry(entry: WardrobeEntry): Promise<Loaded> {
 
 function WardrobeDetail({ entry, initial, onClose, onApply,onEdit,onExport,onShare,onDelete,onUpdate,updateHints }: WardrobeActions & { entry: WardrobeEntry; initial?: Loaded; onClose: () => void; onApply: (entry: WardrobeEntry) => void;onEdit?:(entry:WardrobeEntry)=>void;onExport?:(entry:WardrobeEntry)=>void }) {
   const {dialog,trial} = useWardrobeDetailDialog();
+  // 试用聊天装扮时预览收起，只在预览开着时压住悬浮球
+  useModalOpenMarker(!trial?.active);
   const [starting,setStarting] = useState(false);
   const [loaded, setLoaded] = useState(initial);
   const [error, setError] = useState('');
@@ -96,7 +101,7 @@ function WardrobeDetail({ entry, initial, onClose, onApply,onEdit,onExport,onSha
   }, [entry, initial, attempt]);
   const metadata = loaded?.share?.metadata;
   return createPortal(<dialog ref={dialog} className="wardrobe-detail" aria-labelledby="wardrobe-detail-title" onCancel={e=>{e.preventDefault();if(!starting)onClose();}}>
-    <header><button type="button" disabled={starting} onClick={onClose} aria-label="返回我的装扮">‹</button><span>装扮预览</span>{loaded?.share ? <BeautyRepoBadge share={loaded.share}/> : <span className="wardrobe-detail-label">本机</span>}</header>
+    <header><button type="button" disabled={starting} onClick={onClose} aria-label="返回我的装扮">‹</button><span>装扮预览</span>{loaded?.share ? <BeautyRepoBadge share={loaded.share}/> : <span className="wardrobe-detail-label" aria-hidden="true"/>}</header>
     <div className="wardrobe-detail-scroll">
       <div className="wardrobe-detail-stage">{loaded ? <BeautyPresetPreview data={loaded.pack}/> : error ? <div role="alert"><p>{error}</p><button onClick={() => setAttempt(v => v + 1)}>重新载入</button></div> : <p role="status">正在载入预览…</p>}</div>
       <div className="wardrobe-detail-info"><h2 id="wardrobe-detail-title">{entry.name}</h2><p>{metadata ? `作者 · ${metadata.credit}` : '保存在这台设备上的装扮'}</p>
@@ -113,7 +118,7 @@ function WardrobeDetail({ entry, initial, onClose, onApply,onEdit,onExport,onSha
     </div>
     {loaded&&error&&<p role="alert">{error}</p>}
     <footer>{trial && entry.kind==='chat-decoration' && !entry.categories?.some(c=>['date','story','collaboration','journal','schedule'].includes(c)) ?
-      <button type="button" disabled={!loaded||starting} onClick={async()=>{
+      <button type="button" className="is-secondary" disabled={!loaded||starting} onClick={async()=>{
         if(!loaded)return;
         setStarting(true);setError('');
         try{await trial.start(validateDecoration(loaded.pack),loaded.origin);}

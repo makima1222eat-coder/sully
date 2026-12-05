@@ -129,7 +129,7 @@ it.each([
     ['怎么把微博关注流刷到更早的帖子', '哔哔', '加载更多'],
     ['我临时走开了，怎么回到约会现场', '见面', '见面中'],
     ['只想在一个角色面前换头像和身份', '档案', '在 TA 面前的我'],
-    ['去年的流水也能一起导出 CSV 吗', '存钱罐', '「全部」'],
+    ['去年的流水也能一起导出 CSV 吗', '存钱罐', '「导出全部 CSV」'],
     ['保存了自己的日记，TA 怎么还没写另一页', '交换日记', '写好后点交换'],
     ['马甲发的推荐帖可以分享到群里吗', 'Spark', '目标聊天收到社交卡片'],
     ['教材 PDF 扫描件里面只有图片怎么上课', '自习室', 'OCR'],
@@ -138,7 +138,9 @@ it.each([
     ['共写的小说要怎么把几个章节发给另一个人', '笔友会', '历史章节多选'],
     ['歌词已经写完了，怎么变成音频放到音乐专辑', '写歌', '成功后自动加入音乐 App'],
     ['移除书籍分类会把书和批注一起删了吗', '彼方', '书移回未分类、批注保留'],
-    ['已经完成的待办没看到监督人的评价', '时光契约', '完成履历'],
+    ['已经完成的待办没看到监督人的评价', '时光契约', '点角色气泡才会请求见证'],
+    ['生理期开始日期记错了怎么更正', '生活记录', '更正生理期记录'],
+    ['在生活记录选明天为什么不能打卡', '生活记录', '到当天才能填写'],
     ['调插入深度，为什么关键词还是没触发', '世界书', '不会增加关键词扫描范围'],
     ['热榜能看新闻原文吗', '热点', '带原文链接'],
     ['怎么找客服查另一个角色的设置', '使用帮助', '「指定角色」→ 从名单里选一个角色'],
@@ -167,6 +169,10 @@ it.each([
     ['哪里可以手动安排明天的主动消息', '主动消息 2.0', '新建定时任务'],
     ['从其他网址迁入能单独放一个用户吗', '设置', '从其他网址 / App 迁入独立用户'],
     ['怎么把悬浮球找回来', '桌面', '悬浮球复位抢救'],
+    ['桌面上怎么加小组件', '桌面', '点左上角的加号打开组件库'],
+    ['照片组件怎么换一张图', '桌面', '「移除图片」'],
+    ['自己写的组件模板 JSON 在哪导入', '桌面', '管理自制模板'],
+    ['桌面组件的样式 CSS 怎么改', '桌面', '.sully-widget'],
     ['我怎么把小说上传给彼方里的角色读', '彼方', '书库 → 上架'],
     ['群聊手动整理话题盒要点哪个按钮', '群聊', '立即整理当前可归档内容'],
     ['怎么把世界书挂到角色身上', '世界书', '扩展设定 (Worldbooks)'],
@@ -180,7 +186,8 @@ it.each([
     ['本地导入的歌为什么不能收进角色歌单', '音乐', '本地导入的歌不能加入角色歌单'],
     ['每两小时弹的连续使用提醒怎么关', '设置', '「使用提醒」→「连续使用提醒」'],
     ['隐私政策和用户协议在哪里看', '设置', '设置页最底部、版本信息上方的「关于」'],
-    ['iOS 版收不到推送，Bark 怎么配', '主动消息 2.0', '「Bark（推荐）」'],
+    ['iOS 版收不到推送，怎么开通知', '主动消息 2.0', '「系统推送」（通过苹果推送接收通知）'],
+    ['iOS 版想用 Bark 收推送怎么配', '主动消息 2.0', '「第三方推送 App」→ Bark 等'],
     ['私聊里突然弹出心理援助热线卡片是怎么回事', 'Message', '判断只在本机进行'],
     ['iOS 版彼方的邮局在哪，想写漂流信', '彼方', 'iOS 安装包里没有邮局和漂流瓶'],
     ['iOS 版怎么投稿美化拿分享码', '外观', 'iOS 安装包里没有美化投稿'],
@@ -458,4 +465,23 @@ it('offers a usable referral if the model repeats a lookup after its last turn',
     expect(answer).toContain('「Bug反馈与疑问咨询」');
     expect(answer).toContain('糯糯糯糯五');
     expect(answer).not.toContain('[[查手册');
+});
+
+it('tells the model how to use the current platform only when the settings summary is attached', async () => {
+    const transport = vi.mocked(safeFetchJson);
+    transport.mockClear();
+    transport.mockResolvedValue({ choices: [{ message: { content: '这个安装包里没有邮局。' } }] });
+    const ask = (settings: any, scope = automaticScope) => askSullyHelpDesk(
+        { baseUrl: 'https://example.test/v1', model: 'test-model', apiKey: '' },
+        buildHelpDeskKnowledge([], []), [{ role: 'user', content: '邮局在哪？' }],
+        settings, new AbortController().signal, scope,
+    );
+    const sent = (call: number) => JSON.parse(transport.mock.calls[call][1]!.body as string).messages[0].content as string;
+    await ask({ 当前平台: 'iOS 安装包' });
+    expect(sent(0)).toContain('用户在 iOS 安装包时，手册写着「iOS 安装包里没有」的功能，直接说明这个安装包里没有');
+    expect(sent(0)).toContain('在网页版或安卓安装包时照常回答，不提 iOS 的差异');
+    expect(sent(0)).toContain('"当前平台":"iOS 安装包"');
+    await ask(null);
+    expect(sent(1)).not.toContain('「当前平台」');
+    transport.mockReset();
 });

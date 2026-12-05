@@ -18,6 +18,8 @@ import { formatUnknownError } from '../utils/errorSelfCheck';
 import Modal from '../components/os/Modal';
 import TokenImg from '../components/os/TokenImg';
 import { useConfirmDialog } from '../hooks/useConfirmDialog';
+import AppLockScreen from '../components/os/AppLockScreen';
+import { findAppLock, readAppLockSettings, useAppLocks } from '../utils/appLock';
 import DateSession from '../components/date/DateSession';
 import DateSettings from '../components/date/DateSettings';
 import DateEntryScreen from '../components/date/DateEntryScreen';
@@ -75,6 +77,13 @@ const encounterSignature = (rows: Message[]) => {
 const DateApp: React.FC = () => {
     const { closeApp, openApp, characters, activeCharacterId, setActiveCharacterId, apiConfig, addToast, updateCharacter, updateUserProfile, virtualTime, userProfile, memoryPalaceConfig, dateAutoStartCharId, consumeDateAutoStart, characterGroups, groups, realtimeConfig, suspendedDate, suspendDate, takeSuspendedDate } = useOS();
     const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
+    // 联系人被锁、设置里勾了「同时拦见面」时只拦新开的见面：挂起恢复的那一场直接进 session，不经过 entry。
+    const appLocks = useAppLocks();
+    const dateLockFor = (charId: string) => readAppLockSettings().chatAlsoDate ? findAppLock(appLocks, 'chat', charId, Date.now()) : null;
+    // 遮罩页盖在选人页上，不切角色、不进 entry：到期或返回后回到选人页，要重新点一次，走完整的开场初始化。
+    const [blockedDateCharId, setBlockedDateCharId] = useState<string | null>(null);
+    const blockedDateLock = blockedDateCharId ? findAppLock(appLocks, 'chat', blockedDateCharId, Date.now()) : null;
+    useEffect(() => { if (blockedDateCharId && !blockedDateLock) setBlockedDateCharId(null); }, [blockedDateCharId, blockedDateLock]);
 
     // 从挂起恢复：对话中途走开时见面留在了内存里，打开见面就回到原来的画面（见 docs/date-leave-reminder.md）。
     // 打开见面的入口会把当前角色一起切回去，所以角色对不上的只能是别处另开了一场见面，那就不恢复。
@@ -353,6 +362,8 @@ const DateApp: React.FC = () => {
 
     // 每次进入独立记次；模型上下文仍由共享管线决定。
     const handleCharClick = (c: CharacterProfile) => {
+        // 被锁时不清 savedDateState、不开新的一场。
+        if (dateLockFor(c.id)) { setBlockedDateCharId(c.id); return; }
         setExperience(dateSessionOptions(c.dateStyleConfig));
         clearDateResumeAttempt();
         setActiveCharacterId(c.id);
@@ -956,6 +967,8 @@ const DateApp: React.FC = () => {
 
     // --- Render ---
 
+    if (blockedDateLock) return <AppLockScreen lock={blockedDateLock} onBack={() => setBlockedDateCharId(null)} />;
+
     if (meetSurface === 'story' && mode === 'select' && !cameFromChat) {
         return <StoryTheater onSwitchCompanion={() => setMeetSurface('companion')} onClose={closeApp} />;
     }
@@ -991,7 +1004,7 @@ const DateApp: React.FC = () => {
                 <div className="absolute inset-0 pointer-events-none opacity-70" style={{ backgroundImage: th.stars }} />
 
                 {/* 顶栏 + 标题 */}
-                <div className="relative z-10 shrink-0" style={{ paddingTop: 'max(1.25rem, var(--safe-top))' }}>
+                <div className="relative z-10 shrink-0" style={{ paddingTop: 'max(1.25rem, var(--chrome-top))' }}>
                     <div className="relative flex items-center justify-center px-5 pt-2">
                         <button onClick={() => { if (cameFromChat) { returnToChat(); } else { closeApp(); } }}
                                 className="absolute left-4 w-9 h-9 rounded-full flex items-center justify-center active:scale-90 transition-all"
@@ -1106,7 +1119,7 @@ const DateApp: React.FC = () => {
         const visibleGroups = visibleHistoryGroups;
         return (
             <div className="h-full w-full bg-slate-50 flex flex-col font-light" onClick={() => historyMenuMsg && setHistoryMenuMsg(null)}>
-                <div className="border-b border-slate-200 bg-white sticky top-0 z-10" style={{ paddingTop: 'var(--safe-top)' }}>
+                <div className="border-b border-slate-200 bg-white sticky top-0 z-10" style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="h-16 flex items-center justify-between px-4">
                         <button onClick={handleBack} className="p-2 -ml-2 rounded-full hover:bg-slate-100"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg></button>
                         <div className="text-center min-w-0">
@@ -1294,7 +1307,7 @@ const DateApp: React.FC = () => {
         const opening = extractObservation(peekStatus, { lenient: char.dateObserve?.enabled === true, custom: char.dateObserve?.custom });
         const openingBody = stripDateVoiceTranslations(opening.rest);
         return (
-            <div className="h-full w-full bg-black relative flex flex-col font-sans overflow-hidden">
+            <div className="h-full w-full bg-black relative flex flex-col font-sans overflow-hidden" data-statusbar-tone="light">
                 <button onClick={handleBack} className="absolute top-12 left-5 z-20 p-3 text-neutral-400" aria-label="返回"><CaretLeft size={22} /></button>
                 <div className="pt-24 flex flex-col items-center z-10 shrink-0">
                      <div className="text-xs font-mono text-neutral-500 mb-2 tracking-[0.2em] font-medium">{virtualTime.day.toUpperCase()} {formatTime()}</div>

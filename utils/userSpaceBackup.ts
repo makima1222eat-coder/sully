@@ -15,6 +15,7 @@ import { LOCAL_GEN_INFLIGHT_KEY } from './localGenInterruption';
 import { RESTORE_DAMAGED_ASSETS_KEY, buildBackupChannelMeta, enforceCanaryBackupGate, isBackupImportCancelled } from './backupImportPolicy';
 import { AMSG_RESCUE_ALERT_LS_KEY } from './amsgRescueAlert';
 import { LEGAL_CONSENT_KEY } from './legalConsent';
+import { APP_LOCKS_KEY } from './appLock';
 import { isCanaryDeviceStorageKey, type ReleaseChannel } from './releaseChannel';
 import type { Emoji } from '../types';
 import { collectBlobRefs } from './backupBlobs';
@@ -23,7 +24,8 @@ import { listUserSpaces, SESSION_SPACE_ID, readSpaceLocal, writeSpaceLocal, rawS
 import { exportAmsg2GlobalConfig, importAmsg2GlobalConfig } from './activeMsgStore';
 import { openCollaborationSpace, deleteCollaborationSpace } from '../features/collaboration/store';
 import { commitSpaceRows, persistSpaceCatalog, assertUniqueSpaceCharacters, clearSpaceTable, retryAfterSuspend } from './userSpaceData';
-import { collectFriendFeedMedia, applyFriendFeedMedia, isTextOnlyActivityAsset } from './activityBackup';
+import { collectFriendFeedMedia, applyFriendFeedMedia, isActivityTextAsset } from './activityBackup';
+import { isFontLibraryAsset } from './fontLibrary';
 import { HELP_HISTORY_KEY, helpMediaHistory, helpTextHistory, restoreHelpMedia } from './sullyHelpBackup';
 import { legacyStickerLinks, portableEmojiRow, patchEmojiOriginal } from './emojiBackup';
 import { parseFriendFeed } from './friendFeed';
@@ -50,8 +52,8 @@ interface SpaceArchive {
     blobs: Array<{ id: string; path: string; type: string; size: number }>;
     missingAssets?: BackupMissingAsset[];
 }
-const mediaStores = new Set(['characters', 'user_profile', 'themes', 'emojis', 'emoji_categories', 'journal_stickers', 'gallery', 'cc_custom_parts', 'pixel_home_assets', 'pixel_home_layouts', 'messages', 'assets', 'collab_assets', 'daily_schedule', 'bank_data']);
-const mediaAsset = (id: string) => !id.startsWith(calibratedDeliveryPrefix) && (id === 'friend_feed_v1' || !isTextOnlyActivityAsset(id));
+const mediaStores = new Set(['characters', 'user_profile', 'themes', 'emojis', 'emoji_categories', 'journal_stickers', 'gallery', 'cc_custom_parts', 'pixel_home_assets', 'pixel_home_layouts', 'messages', 'assets', 'collab_assets', 'daily_schedule', 'anniversaries', 'life_records', 'workout_routines', 'bank_data']);
+const mediaAsset = (id: string) => !id.startsWith(calibratedDeliveryPrefix) && (id === 'friend_feed_v1' || !isActivityTextAsset(id));
 // 导入中标记（(im|ex)port.*progress）、各项长任务的中断留痕（taskTrace.ts 的 isTaskTraceKey）、
 // 云端生成的在飞登记（cloudGen/types.ts 的 isCloudGenStorageKey）和本机生成的在飞标记（localGenInterruption.ts）都是本机进度，不进备份。
 // 恢复时跳过的坏图清单描述的是这台设备上一次恢复，重启提示一次就清掉，也不进备份。
@@ -62,7 +64,10 @@ const mediaAsset = (id: string) => !id.startsWith(calibratedDeliveryPrefix) && (
 // 记忆向量「已扫过」记录（utils/memoryPalace/db.ts）描述的是这台设备上的库，恢复到别处要重新扫。
 // 使用统计的告知弹窗状态（utils/analytics.ts）记的是这台设备弹没弹过；带到另一台设备会让那边不告知就开始上报。
 // 首次启动确认记录（utils/legalConsent.ts）是这台设备上的确认；新设备上的使用者要自己确认一次。
-export const privateLocalExcluded = (key: string) => isTaskTraceKey(key) || isCloudGenStorageKey(key) || isCanaryDeviceStorageKey(key) || key === LOCAL_GEN_INFLIGHT_KEY || key === RESTORE_DAMAGED_ASSETS_KEY || key === AMSG_RESCUE_ALERT_LS_KEY || key === 'sullyos_dev_fake_llm_v1' || key === 'sullyos_reduced_blur_v1' || key === 'mp_vector_compact_scan_v1' || key === 'sullyos_notice_analytics_v1' || key === LEGAL_CONSENT_KEY || /location|geolocation|latitude|longitude|privacy|user_spaces_catalog|(?:im|ex)port.*progress/i.test(key);
+// 应用内锁当前的锁（utils/appLock.ts）是最长 24 小时的设备状态；可锁名单是用户设置，照常随备份走。
+// iOS 系统推送的设备令牌和登记记录（utils/iosNativePush.ts 的 amsg2_native_apns_ 前缀）只属于这台手机，带到别的设备会登记一个推不到的地址。
+// 按前缀判断而不引那个模块：它带着原生插件，备份模块不该为一个键名牵进来。
+export const privateLocalExcluded = (key: string) => isTaskTraceKey(key) || isCloudGenStorageKey(key) || isCanaryDeviceStorageKey(key) || key.startsWith('amsg2_native_apns_') || key === APP_LOCKS_KEY || key === LOCAL_GEN_INFLIGHT_KEY || key === RESTORE_DAMAGED_ASSETS_KEY || key === AMSG_RESCUE_ALERT_LS_KEY || key === 'sullyos_dev_fake_llm_v1' || key === 'sullyos_reduced_blur_v1' || key === 'sullyos_weather_widget_cache_v1' || key === 'mp_vector_compact_scan_v1' || key === 'sullyos_notice_analytics_v1' || key === LEGAL_CONSENT_KEY || /location|geolocation|latitude|longitude|privacy|user_spaces_catalog|(?:im|ex)port.*progress/i.test(key);
 export function spaceMediaRow(store: string, row: any) {
     if (store === 'assets' && row.id === HELP_HISTORY_KEY) return { id: row.id, data: helpMediaHistory(row.data) };
     if (store === 'characters') {
@@ -77,7 +82,9 @@ export function spaceMediaRow(store: string, row: any) {
             : row.metadata?.cameraSnapshotRef || row.metadata?.cameraSnapshotExpired ? { cameraSnapshotRef: row.metadata.cameraSnapshotRef, cameraSnapshotExpired: row.metadata.cameraSnapshotExpired } : undefined,
     };
     if (store === 'user_profile') return { id: row.id, avatar: row.avatar, perCharAvatars: row.perCharAvatars, chibiStudio: row.chibiStudio };
-    if (store === 'daily_schedule') return { id: row.id, coverImage: row.coverImage };
+    if (store === 'daily_schedule' || store === 'anniversaries') return { id: row.id, coverImage: row.coverImage };
+    if (store === 'life_records') return { id: row.id, photoRef: row.photoRef };
+    if (store === 'workout_routines') return { id: row.id, moves: Array.isArray(row.moves) ? row.moves.map((m: any) => ({ id: m.id, thumbRef: m.thumbRef, thumbRefs: m.thumbRefs })) : [] };
     if (store === 'assets' && row.id === 'friend_feed_v1') return { id: row.id, data: JSON.stringify(collectFriendFeedMedia(parseFriendFeed(row.data))) };
     return row;
 }
@@ -320,8 +327,12 @@ async function writeUserSpaces(zip: BackupArchiveWriter, mode: Mode, scope: 'cur
                     .filter(r => !(store === 'assets' && (r.id === 'ls_mirror_v1' || r.id === 'user_spaces_catalog_v1')))
                     .filter(r => store !== 'assets' || shouldIncludeVoiceRelatedAssetInBackup(r, mode !== 'text_only') && (!isCompanionVoiceAssetId(r.id) || voiceIds.has(r.id)))
                     .filter(r => mode !== 'media_only' || store !== 'assets' || mediaAsset(r.id))
+                    // 字体库是媒体（见 docs/font-library.md），纯文字包不带。
+                    .filter(r => mode !== 'text_only' || store !== 'assets' || !isFontLibraryAsset(r.id))
                     .filter(r => mode !== 'media_only' || store !== 'bank_data' || r.id === 'dollhouse_state')
-                    .filter(r => mode !== 'media_only' || store !== 'daily_schedule' || r.coverImage)
+                    .filter(r => mode !== 'media_only' || (store !== 'daily_schedule' && store !== 'anniversaries') || r.coverImage)
+                    .filter(r => mode !== 'media_only' || store !== 'life_records' || r.photoRef)
+                    .filter(r => mode !== 'media_only' || store !== 'workout_routines' || (Array.isArray(r.moves) && r.moves.some((m: any) => m?.thumbRef || m?.thumbRefs?.length)))
                     .filter(r => mode !== 'media_only' || store !== 'messages' || r.type === 'image' || r.type === 'emoji' || r.metadata?.cameraSnapshotRef || r.metadata?.cameraSnapshotExpired);
                 const path = `spaces/${space.id}/${store}.${index}.json`;
                 // Extensions may contain Dates, nested media or binary fields; the regular
@@ -504,7 +515,7 @@ const SHARED_PATH = /^shared\/[a-zA-Z0-9_-]+\.bin$/;
 /** 本机专属、导出时被滤掉的 assets 行，替换模式清表时补回（与导出的过滤条件对应）。 */
 const LOCAL_ONLY_ASSETS = ['ls_mirror_v1', 'user_spaces_catalog_v1'];
 /** 仅媒体包里要和本机已有行合并的表；其余媒体表按行覆盖写入。 */
-const MEDIA_MERGE_STORES = new Set(['emojis', 'characters', 'user_profile', 'assets', 'daily_schedule']);
+const MEDIA_MERGE_STORES = new Set(['emojis', 'characters', 'user_profile', 'assets', 'daily_schedule', 'anniversaries', 'life_records', 'workout_routines']);
 const ARRAY_TYPES = { Float32Array, Float64Array, Uint8Array, Uint16Array, Uint32Array, Int8Array, Int16Array, Int32Array };
 type SpaceTable = { store: string; table: string; collab: boolean; paths: string[]; plainOrderedGraph: boolean; orderedMessages: boolean };
 
@@ -754,6 +765,16 @@ async function importUserSpacesUnderLease(zip: any, allowBackendConnection: bool
             if (row.id === HELP_HISTORY_KEY) return existing ? { id: row.id, data: restoreHelpMedia(existing.data, row.data) } : null;
             if (row.id === 'friend_feed_v1') return { id: row.id, data: JSON.stringify(applyFriendFeedMedia(parseFriendFeed(existing?.data ?? null), JSON.parse(row.data))) };
             return mediaAsset(row.id) ? row : null;
+        }
+        if (store === 'workout_routines') {
+            if (!existing || !Array.isArray(existing.moves) || !Array.isArray(row.moves)) return null;
+            const images = new Map<string, any>(row.moves.map((m: any) => [m.id, m]));
+            return { ...existing, moves: existing.moves.map((move: any) => {
+                const saved = images.get(move.id);
+                if (saved?.thumbRefs?.length) return { ...move, thumbRefs: saved.thumbRefs, thumbRef: saved.thumbRefs[0] };
+                if (saved?.thumbRef && !move.thumbRefs?.some(Boolean)) return { ...move, thumbRef: saved.thumbRef };
+                return move;
+            }) };
         }
         return existing ? { ...existing, ...spaceMediaRow(store, row), ...(store === 'characters' && row.vrState ? { vrState: { ...existing.vrState, chibi: row.vrState.chibi } } : {}), ...(store === 'characters' && row.home3D ? { home3D: { ...existing.home3D, ...row.home3D } } : {}) } : null;
     };

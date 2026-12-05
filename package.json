@@ -23,6 +23,7 @@
     "@capacitor/android": "^6.0.0",
     "@capacitor/app": "^6.0.0",
     "@capacitor/core": "^6.0.0",
+    "@capacitor/device": "^6.0.3",
     "@capacitor/filesystem": "^6.0.0",
     "@capacitor/geolocation": "^6.1.1",
     "@capacitor/ios": "^6.2.4",
@@ -40,7 +41,7 @@
     "@pixiv/three-vrm": "3.5.3",
     "@rei-standard/amsg-client": "2.10.0",
     "@rei-standard/amsg-instant": "0.12.0-next.1",
-    "@rei-standard/amsg-shared": "0.5.0-next.1",
+    "@rei-standard/amsg-shared": "0.5.0-next.2",
     "@rei-standard/amsg-sw": "2.4.0",
     "@rei-standard/blob-store": "0.1.0",
     "@zip.js/zip.js": "^2.8.43",
@@ -66,11 +67,12 @@
   },
   "devDependencies": {
     "@capacitor/cli": "^6.0.0",
-    "@rei-standard/amsg-server": "4.0.0-next.6",
+    "@rei-standard/amsg-server": "4.0.0-next.9",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^18.2.43",
     "@types/react-dom": "^18.2.17",
     "@types/three": "^0.185.1",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^4.2.1",
     "esbuild": "^0.21.5",
     "fake-indexeddb": "^6.2.5",
@@ -79,6 +81,7 @@
     "tailwindcss": "3.4.17",
     "typescript": "^5.3.3",
     "vite": "^5.0.10",
-    "vitest": "^2.1.9"
+    "vitest": "^2.1.9",
+    "ws": "^8.23.0"
   }
 }

@@ -30,6 +30,7 @@ it('陪伴快照只报固定选项，场景正文与私人预设名称不会外�
 import type { APIConfig, CharacterProfile, CloudBackupConfig, OSTheme, RealtimeConfig } from '../types';
 import {
     amsg2Stage,
+    collectContractAppearance,
     collectAppearance,
     collectCharSettings,
     collectFeatureFlags,
@@ -43,6 +44,7 @@ import { createFishingMarketState, FISHING_MARKET_STORAGE_KEY } from './vrWorld/
 import { freshFamiliarity } from './vrWorld/sarFamiliarity/storageTypes';
 import { USER_LOCATION_STORAGE_KEY } from './userLocationPrivacy';
 import { REDUCED_BLUR_PREF_KEY } from './blurPolicy';
+import { APP_LOCK_SETTINGS_KEY } from './appLock';
 
 /**
  * 毒药串：每一条都放进某个用户可填字段里。它们只要出现在上报里就是泄漏。
@@ -232,6 +234,32 @@ describe('当前功能启用 · 不泄漏配置内容', () => {
         const flags = collectFeatureFlags(poisonedSources());
         expect(flags.真实定位).toBe('读取失败'); expectNoLeak(flags);
     });
+    it('应用锁报配置漏斗走到哪一步，不带名单里的 App 和角色', () => {
+        const stage = (characters: CharacterProfile[]) => collectFeatureFlags(poisonedSources({ characters })).应用锁;
+        const enabledChar = { ...untouchedChar('lock-a'), appLockEnabled: true } as CharacterProfile;
+        // 主动开关单独开着、总开关关着时不起作用，不算开了角色
+        const proactiveOnly = { ...untouchedChar('lock-b'), appLockProactive: true } as CharacterProfile;
+        expect(stage([proactiveOnly])).toBe('没配');
+        expect(stage([enabledChar])).toBe('开了角色名单空');
+        localStorage.setItem(APP_LOCK_SETTINGS_KEY, JSON.stringify({ apps: [POISON.myName], chat: false }));
+        expect(stage([proactiveOnly])).toBe('有名单没开角色');
+        expect(stage([enabledChar, proactiveOnly])).toBe('仅应要求');
+        localStorage.setItem(APP_LOCK_SETTINGS_KEY, JSON.stringify({ apps: [], chat: true }));
+        expect(stage([{ ...enabledChar, appLockProactive: true } as CharacterProfile])).toBe('可主动上锁');
+        localStorage.setItem(APP_LOCK_SETTINGS_KEY, JSON.stringify({ apps: [POISON.url, POISON.token], chat: true }));
+        expectNoLeak(collectFeatureFlags(poisonedSources({ characters: [enabledChar] })));
+    });
+    it('Spark 帖子保留只报写死的档位，存档里的怪值不原样带出去', () => {
+        expect(collectFeatureFlags(poisonedSources()).Spark帖子保留).toBe('未设定');
+        localStorage.setItem('spark_post_retention_v1', JSON.stringify({ maxPosts: 300, keepDays: 0 }));
+        expect(collectFeatureFlags(poisonedSources()).Spark帖子保留).toBe('300条 一直留');
+        localStorage.setItem('spark_post_retention_v1', JSON.stringify({ maxPosts: 0, keepDays: 30 }));
+        expect(collectFeatureFlags(poisonedSources()).Spark帖子保留).toBe('不限 30天');
+        localStorage.setItem('spark_post_retention_v1', JSON.stringify({ maxPosts: POISON.key, keepDays: POISON.url }));
+        expect(collectFeatureFlags(poisonedSources()).Spark帖子保留).toBe('未设定');
+        expectNoLeak(collectFeatureFlags(poisonedSources()));
+    });
+
     it('所有配置塞满密钥地址名字，上报里一个片段都不出现', () => {
         localStorage.setItem('aetheros.mcp.servers', JSON.stringify([
             { id: 'a', name: POISON.myName, url: POISON.url, enabled: true, tools: [{ name: 'x' }] },
@@ -259,6 +287,11 @@ describe('当前功能启用 · 不泄漏配置内容', () => {
         }));
         expect(flags.云端备份服务商).toBe('custom');
         expect(flags.语音合成).toBe('custom');
+        expect(flags.同行短接话).toBe('关');
+        expect(flags.同行保持亮屏).toBe('开');
+        expect(flags.同行暂离继续).toBe('开');
+        expect(flags.同行独立接话线路).toBe('关');
+        expect(flags.同行插话打断).toBe('开');
     });
 
     it('ElevenLabs 是受支持的语音服务商枚举', () => {
@@ -268,10 +301,22 @@ describe('当前功能启用 · 不泄漏配置内容', () => {
                 apiKey: '',
                 model: '',
                 ttsProvider: 'elevenlabs',
+                companionQuickReply: true, companionKeepAwake: false, companionContinueAway: false,
+                companionQuickApi: { baseUrl: 'https://invalid.test', model: 'quick-model', apiKey: POISON.key },
+                companionBargeIn: false,
+                sttProvider: 'doubao',
+                companionStt: { provider: 'doubao', apiKey: POISON.key, resourceId: 'volc.seedasr.sauc.duration' },
                 elevenLabsApiKey: POISON.key,
             } as APIConfig,
         }));
         expect(flags.语音合成).toBe('elevenlabs');
+        expect(flags.同行短接话).toBe('开');
+        expect(flags.同行保持亮屏).toBe('关'); expect(flags.同行暂离继续).toBe('关');
+        expect(flags.同行独立接话线路).toBe('开'); expectNoLeak(flags);
+        expect(flags.同行插话打断).toBe('关');
+        const input = collectSARFeatureFlags({ sttProvider: 'doubao', companionStt: { provider: 'doubao', apiKey: POISON.key, resourceId: 'volc.seedasr.sauc.duration' } });
+        expect(input.豆包连续听).toBe('开'); expect(input.豆包电话听写).toBe('开');
+        expectNoLeak(input);
     });
 });
 
@@ -356,15 +401,6 @@ describe('当前功能启用 · 开关值的判定', () => {
         expect(flags.协同窗口数).toBe('2-3');
         expect(flags.协同消息数).toBe('4+');
         expect(flags.协同文件数).toBe('1');
-    });
-
-    it("QQ 桥的 enabled 存 '0' 时算关着，不能当成「有值就是开」", () => {
-        localStorage.setItem('qqBridge:wsUrl', POISON.url);
-        localStorage.setItem('qqBridge:enabled', '0');
-        expect(collectFeatureFlags(poisonedSources()).QQ桥接).toBe('配了没开');
-
-        localStorage.setItem('qqBridge:enabled', '1');
-        expect(collectFeatureFlags(poisonedSources()).QQ桥接).toBe('开');
     });
 
     it('MCP 分开数「配了几个 / 启用几个 / 连通几个」', () => {
@@ -459,6 +495,34 @@ describe('当前外观 · 不泄漏用户自己捏的东西', () => {
         expectNoLeak(flags);
     });
 
+    it('桌面组件库只报个数档位和有没有，模板、CSS、角色 id、图片令牌、实例 id 都不出去', () => {
+        const theme = {
+            launcherWidgetInstances: {
+                [`widget:photo#${POISON.dbId}`]: { config: { image: `blobref:${POISON.token}` } },
+                [`widget:custom:${POISON.key}#a1`]: { config: { charId: POISON.myName } },
+                'widget:character': { config: { charId: POISON.myName } },
+            },
+            launcherCustomWidgets: [{ id: POISON.key, name: POISON.myName, sizes: ['2x2'], html: `<div>${POISON.token}</div>`, css: POISON.css }],
+            launcherWidgetCss: POISON.css,
+            launcherRemovedWidgets: [POISON.url],
+        } as unknown as OSTheme;
+        const flags = collectAppearance(theme, undefined);
+        expectNoLeak(flags);
+        // 默认实例的设置（不带 #）不算加出来的组件
+        expect(flags.桌面加的组件).toBe('2-3');
+        expect(flags.桌面自制模板).toBe('1');
+        expect(flags.桌面组件样式).toBe('用了');
+        expect(flags.移除过默认组件).toBe('是');
+
+        const untouched = collectAppearance({} as OSTheme, undefined);
+        expect(untouched).toMatchObject({ 桌面加的组件: '0', 桌面自制模板: '0', 桌面组件样式: '没用', 移除过默认组件: '否' });
+        expect(collectAppearance({ launcherMusicVisible: false } as OSTheme, undefined).移除过默认组件).toBe('是');
+        // 形状不对的值不抛错，也不原样带出去
+        const dirty = collectAppearance({ launcherWidgetInstances: POISON.url, launcherCustomWidgets: POISON.url, launcherWidgetCss: 42 } as unknown as OSTheme, undefined);
+        expectNoLeak(dirty);
+        expect(dirty).toMatchObject({ 桌面加的组件: '0', 桌面自制模板: '0', 桌面组件样式: '没用' });
+    });
+
     it('没设过的项报默认值，不缺席也不报 undefined', () => {
         const flags = collectAppearance({} as OSTheme, undefined);
         expect(flags.桌面皮肤).toBe('default');
@@ -498,6 +562,11 @@ describe('当前角色设置 · 不泄漏角色内容', () => {
             'c1',
         );
         expect(flags.离开后消息).toBe('有人开');
+        const quiet = collectCharSettings(
+            [poisonedChar({ awayMessage: { enabled: true, delayMinutes: 90, quietHours: { start: 1380, end: 420 } } })],
+            'c1',
+        );
+        expect(quiet.离开后消息).toBe('有人开·带勿扰');
     });
 
     it('世界书限定场景只报有没有，不带条目标题、正文或场景令牌', () => {
@@ -546,10 +615,11 @@ describe('当前角色设置 · 不泄漏角色内容', () => {
     it('日常聊天协同和粤语只报有没有角色使用，不报是哪个角色', () => {
         const flags = collectCharSettings([
             poisonedChar(),
-            poisonedChar({ chatCollaborationEnabled: true, chatVoiceLang: 'yue' }),
+            poisonedChar({ chatCollaborationEnabled: true, chatVoiceEnabled: true, chatVoiceLang: 'yue' }),
         ], 'c1');
         expect(flags.日常聊天协同).toBe('有人开');
-        expect(flags.粤语语音).toBe('有人选');
+        expect(flags.粤语语音).toBe('有人选·主动语音开');
+        expect(collectCharSettings([poisonedChar({ chatVoiceEnabled: true })], 'c1').粤语语音).toBe('没人选·主动语音开');
         expectNoLeak(flags);
     });
 });
@@ -572,6 +642,15 @@ describe('当前角色设置 · 桌面陪伴与通话形象', () => {
     } as unknown as CharacterProfile);
 
     const plainChar = (id: string) => ({ id, name: POISON.myName } as unknown as CharacterProfile);
+
+    it('通话构图只报是否改过，不发送角度、坐标或角色信息', () => {
+        const char = plainChar('a');
+        expect(collectAppearance({} as OSTheme, char).通话角色构图).toBe('默认');
+        char.companionAvatar = { version: 1, source: 'date', callPlacements: { companion: { scale: 1, x: 43.789, y: 0, angle: 22.456 } } };
+        const snapshot = collectAppearance({} as OSTheme, char);
+        expect(snapshot.通话角色构图).toBe('调过');
+        expect(JSON.stringify(snapshot)).not.toMatch(/43\.789|22\.456/);
+    });
 
     it('内置 Sully 不算「自己导入」——它是开箱就绑着的，数进去人人至少 1', () => {
         const flags = collectCharSettings([builtinSullyChar(), plainChar('b')], 'sully');
@@ -704,7 +783,8 @@ describe('快照事件的属性宽度', () => {
     const plainChar = (id: string) => ({ id, name: '小明' } as unknown as CharacterProfile);
 
     it('当前外观', () => {
-        expect(Object.keys(collectAppearance({} as OSTheme, undefined)).length).toBeLessThanOrEqual(40);
+        // 46：桌面组件库的四项（加的组件、自制模板、组件样式、移除过默认组件），加上「通话角色构图」和聊天的「隐藏工具调用」。这一组没有留余量，再加先腾格子，没用的项该删就删。
+        expect(Object.keys(collectAppearance({} as OSTheme, undefined)).length).toBeLessThanOrEqual(46);
     });
 
     it('当前角色设置', () => {
@@ -715,11 +795,12 @@ describe('快照事件的属性宽度', () => {
     });
 
     it('SAR 发布功能保持小快照', () => {
-        expect(Object.keys(collectSARFeatureFlags()).length).toBeLessThanOrEqual(10);
+        expect(Object.keys(collectSARFeatureFlags()).length).toBeLessThanOrEqual(12);
     });
 
     it('当前功能启用', () => {
-        expect(Object.keys(collectFeatureFlags(poisonedSources())).length).toBeLessThanOrEqual(38);
+        // 加 Spark 帖子保留（两个设置压成一格）时腾掉了 QQ 桥接（App 已从桌面隐藏，快照里全是「没配」），总数不变。
+        expect(Object.keys(collectFeatureFlags(poisonedSources())).length).toBeLessThanOrEqual(43);
     });
 });
 
@@ -764,6 +845,13 @@ it('original-photo notice preference reports only a fixed enum', () => {
     localStorage.setItem('chat_original_photo_notice_dismissed', '1');
     expect(collectFeatureFlags(poisonedSources()).原图提醒关闭).toBe('是');
     localStorage.removeItem('chat_original_photo_notice_dismissed');
+});
+
+it('时光契约设置只报固定开关，隐藏角色、纪念日与图片编号', () => {
+    const flags = collectContractAppearance({ hue:210,saturation:20,lightness:90,wallpaper:'',darkMode:false,timeContractPinnedCovers:{[POISON.myName]:POISON.url},
+        launcherWidgetInstances:{'widget:calendar':{config:{scope:POISON.myName}},'widget:anniversary':{config:{image:POISON.url,style:'classic'}}} });
+    expect(collectContractAppearance({} as OSTheme,[{name:POISON.myName,lifeRecordEnabled:true} as CharacterProfile]).待办注入).toBe('开');
+    expect(flags).toEqual({待办注入:'关',置顶封面:'开',经典小卡:'开',独立配图:'开',跟随角色月历:'关',固定角色月历:'开'});
 });
 
 it('时光契约主题快照仅接受固定枚举，不上传非法主题值', () => {

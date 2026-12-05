@@ -6,8 +6,6 @@ import { useDeploymentNotice } from '../hooks/useDeploymentNotice';
 import FeedbackInvitation from './FeedbackInvitation';
 import BeautyRepoInvitation from './share/BeautyRepoInvitation';
 import { useFirstUseGuideStep } from '../utils/firstUseGuide';
-import AnniversaryGiftPopup from './os/AnniversaryGiftPopup';
-import { shouldShowAnniversaryGift, markAnniversaryGiftSeen } from '../utils/anniversaryGifts';
 
 
 
@@ -18,6 +16,7 @@ import { RestoreDamagedAssetsStartupNotice } from './BackupMissingAssetsNotice';
 import StatusBar from './os/StatusBar';
 import { SARModuleMonitor } from './sar/SARModuleMonitor';
 import Launcher from '../apps/Launcher';
+import { CompanionSessionSlot } from './companion/CompanionSessionSlot';
 import CompanionLockChrome from './os/CompanionLockChrome';
 import { loadCompanionFrameStyle } from './os/companionFrameStyles';
 import { createPreloadableLazy, type PreloadableLazy } from './os/preloadableLazy';
@@ -43,6 +42,7 @@ const Appearance = lazyApp(() => import('../apps/Appearance'));
 const Gallery = lazyApp(() => import('../apps/Gallery'));
 const DateApp = lazyApp(() => import('../apps/DateApp'));
 const UserApp = lazyApp(() => import('../apps/UserApp'));
+const LifeRecordApp = lazyApp(() => import('../apps/LifeRecordApp'));
 const JournalApp = lazyApp(() => import('../apps/JournalApp'));
 const ScheduleApp = lazyApp(() => import('../apps/ScheduleApp'));
 const RoomApp = lazyApp(() => import('../apps/RoomApp'));
@@ -62,6 +62,7 @@ const BrowserApp = lazyApp(() => import('../apps/BrowserApp'));
 const SongwritingApp = lazyApp(() => import('../apps/SongwritingApp'));
 const MusicApp = lazyApp(() => import('../apps/MusicApp'));
 const CallApp = lazyApp(() => import('../apps/CallApp'));
+const CompanionApp = lazyApp(() => import('../apps/CompanionApp'));
 const VoiceDesignerApp = lazyApp(() => import('../apps/VoiceDesignerApp'));
 const GuidebookApp = lazyApp(() => import('../apps/GuidebookApp'));
 const LifeSimApp = lazyApp(() => import('../apps/LifeSimApp'));
@@ -78,7 +79,7 @@ const SpecialMomentsApp = lazyApp(() => import('./ValentineEvent').then(m => ({ 
 // 高频 App 在前；低端设备/省流量/2G 由 shouldUseIdleAppPreload 整体跳过。
 const APP_IDLE_PRELOAD_ORDER: PreloadableLazy[] = [
   Chat, Character, Settings, Appearance, GroupChat, RoomApp, CheckPhone,
-  JournalApp, ScheduleApp, SocialApp, MusicApp, CallApp, Gallery, DateApp, UserApp,
+  JournalApp, ScheduleApp, SocialApp, MusicApp, CallApp, Gallery, DateApp, UserApp, LifeRecordApp,
   StudyApp, GameApp, NovelApp, BankApp, WorldbookApp, MemoryPalaceApp, HandbookApp,
   VRWorldApp, WorldHomeApp, LifeSimApp, SongwritingApp, GuidebookApp, FAQApp, HotNewsApp,
   XhsStockApp, XhsFreeRoamApp, BrowserApp, VoiceDesignerApp, ThemeMaker, QQBridge,
@@ -92,9 +93,10 @@ let idlePreloadCursor = 0;
 // AppID → 懒加载组件，供「按下即预取」复用同一个模块 Promise。
 // AppID 由下方 import 引入，ES 模块提升后全模块可用。
 const APP_BY_ID: Partial<Record<AppID, PreloadableLazy>> = {
+  [AppID.Companion]: CompanionApp,
   [AppID.Settings]: Settings, [AppID.Character]: Character, [AppID.Chat]: Chat,
   [AppID.GroupChat]: GroupChat, [AppID.ThemeMaker]: ThemeMaker, [AppID.Appearance]: Appearance,
-  [AppID.Gallery]: Gallery, [AppID.Date]: DateApp, [AppID.User]: UserApp,
+  [AppID.Gallery]: Gallery, [AppID.Date]: DateApp, [AppID.User]: UserApp, [AppID.LifeRecord]: LifeRecordApp,
   [AppID.Journal]: JournalApp, [AppID.Schedule]: ScheduleApp, [AppID.Room]: RoomApp,
   [AppID.CheckPhone]: CheckPhone, [AppID.Social]: SocialApp, [AppID.Study]: StudyApp,
   [AppID.FriendFeed]: FriendFeedApp,
@@ -110,10 +112,7 @@ const APP_BY_ID: Partial<Record<AppID, PreloadableLazy>> = {
 // AppIcon 的 pointerdown 只预取用户正在点的 App；失败时由 preloadableLazy 清缓存，点击可正常重试。
 setAppPayloadWarmer((id: AppID) => APP_BY_ID[id]?.preload());
 
-import { Like520Controller, shouldShowLike520Popup } from './Like520Event';
-import { QixiLaunchPopup } from './QixiLaunchPopup';
-import { shouldShowQixiLaunchPopup } from '../utils/qixiLaunchPopup';
-import { UpdateNotificationController, shouldShowUpdateNotification } from './UpdateNotificationEvent';
+import { UpdateNotificationController, shouldShowUpdateNotification, markUpdateNotificationsSeen } from './UpdateNotificationEvent';
 import CanaryChangelog, { CANARY_CHANGELOG_ON_BOOT } from './CanaryChangelog';
 import { BackupReminderController } from './BackupReminderEvent';
 import { shouldShowBackupReminder, markBackupReminderShown, daysSinceLastBackup } from '../utils/backupReminder';
@@ -130,6 +129,8 @@ import { IS_IOS_PACKAGE } from '../utils/iosPackage';
 import { isIOSStandaloneWebApp, resolveStatusBarMode } from '../utils/iosStandalone';
 import { canHideShellBackdropWhenSettled, useReducedBlur } from '../utils/blurPolicy';
 import AppErrorBoundary from './os/AppErrorBoundary';
+import AppLockScreen from './os/AppLockScreen';
+import { findAppLock, useAppLocks } from '../utils/appLock';
 import GlobalMiniPlayer from './os/GlobalMiniPlayer';
 import NavigationBall from './os/NavigationBall';
 import PersonaSimIndicator from './os/PersonaSimIndicator';
@@ -268,13 +269,12 @@ const getImportPhaseLabel = importPhaseLabel;
 
 const DisclaimerPopup: React.FC<{ onAccept: () => void }> = ({ onAccept }) => (
   <div className="fixed inset-0 z-[9999] flex items-center justify-center p-5 animate-fade-in">
-    <div className="absolute inset-0 bg-black/60 backdrop-blur-md" />
-    <div className="relative w-full max-w-sm bg-white/95 backdrop-blur-xl rounded-[2.5rem] shadow-2xl border border-white/30 overflow-hidden animate-slide-up">
+    <div className="absolute inset-0 bg-black/40" />
+    <div className="relative w-full max-w-sm bg-white text-slate-800 rounded-[2.5rem] shadow-2xl overflow-hidden animate-slide-up">
       {/* Header */}
       <div className="pt-7 pb-3 px-6 text-center">
-        <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4e2.png" alt="announcement" className="w-8 h-8 mb-2" />
         <h2 className="text-lg font-extrabold text-slate-800">使用与授权说明</h2>
-        <p className="text-[11px] text-slate-400 mt-1">Usage & License · SullyOS·糯米机</p>
+        <p className="text-[11px] text-slate-400 mt-1">SullyOS · 糯米机</p>
       </div>
 
       {/* Content */}
@@ -306,7 +306,7 @@ const DisclaimerPopup: React.FC<{ onAccept: () => void }> = ({ onAccept }) => (
       <div className="px-6 pb-7 pt-2">
         <button
           onClick={onAccept}
-          className="w-full py-3.5 bg-gradient-to-r from-indigo-500 to-purple-500 text-white font-bold rounded-2xl shadow-lg shadow-indigo-200 active:scale-95 transition-transform text-sm"
+          className="w-full py-3 bg-primary text-white font-bold rounded-2xl active:scale-95 transition-transform text-sm"
         >
           我已知悉，继续使用
         </button>
@@ -409,7 +409,7 @@ const AppLoadingFallback: React.FC<{ onReturn?: () => void; animationEnabled?: b
   }, 15_000), []);
   if (stalled) {
     return (
-      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900/95 text-white p-6 text-center space-y-4" style={{ animation: 'appLoadIn 320ms ease-out both' }}>
+      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900/95 text-white p-6 text-center space-y-4" data-statusbar-tone="light" style={{ animation: 'appLoadIn 320ms ease-out both' }}>
         <style>{`@keyframes appLoadIn{from{opacity:0}to{opacity:1}}`}</style>
         <h2 className="text-base font-bold">加载有点慢…</h2>
         <p className="text-xs text-slate-300 max-w-xs leading-relaxed">
@@ -484,12 +484,18 @@ const AppEnterStage: React.FC<{
   );
 };
 
+// 通话中／见面中横条的高度（h-7），也是每条横条在 --chrome-top 里占的预留
+const TOP_BANNER_REM = 1.75;
+
 const PhoneShell: React.FC = () => {
   const { theme, isLocked, unlock, activeApp, closeApp, openApp, virtualTime, isDataLoaded, toasts, unreadMessages, characters, groups, handleBack, suspendedCall, resumeCall, suspendedDate, resumeDate, activeCharacterId, errorDialog, dismissError, sysOperation } = useOS();
   const useIOSStandaloneLayout = isIOSStandaloneWebApp();
   const reducedBlur = useReducedBlur();
   const deploymentNotice = useDeploymentNotice();
   const [settledApp, setSettledApp] = useState<AppID>(activeApp);
+  const appLocks = useAppLocks();
+  // 通话 App 卸载时不会挂起正在打的电话。进来时没锁的那一次就不再中途换成遮罩页，否则通话直接丢；下次进来再拦。
+  const callOpenedUnlockedRef = useRef(false);
 
   useEffect(() => {
     if (activeApp === AppID.Launcher) {
@@ -504,6 +510,17 @@ const PhoneShell: React.FC = () => {
     document.documentElement.classList.toggle('sully-statusbar-hidden', statusBarMode === 'hidden');
     document.documentElement.classList.toggle('sully-statusbar-compact', statusBarMode === 'compact');
   }, [statusBarMode]);
+
+  // 通话中／见面中横条的高度并进 --chrome-top：按 --chrome-top 让位的顶栏整体下移，横条画在多出来的那段里，
+  // 盖不到 App 的返回键和右上按钮。外壳兜底的 App 见下方 paddingTop。layout effect 免得横条先压在顶栏上闪一帧。
+  const showCallBanner = !!suspendedCall && activeApp !== AppID.Call;
+  const showDateBanner = !!suspendedDate && activeApp !== AppID.Date;
+  const topBannerCount = Number(showCallBanner) + Number(showDateBanner);
+  useLayoutEffect(() => {
+    const rootStyle = document.documentElement.style;
+    if (topBannerCount) rootStyle.setProperty('--sully-top-banners', `${topBannerCount * TOP_BANNER_REM}rem`);
+    else rootStyle.removeProperty('--sully-top-banners');
+  }, [topBannerCount]);
 
   // 冷启动「世界入场」是否已结束。结束前由 BootSequence 接管整屏（同时取代旧的黑屏 spinner）。
   const [spaceArrival] = useState(isUserSpaceArrival);
@@ -524,11 +541,120 @@ const PhoneShell: React.FC = () => {
     if (!bootAnimationEnabled) setBootDone(true);
   }, [bootAnimationEnabled]);
 
+  // Disclaimer popup for first-time users
+  const [showDisclaimer, setShowDisclaimer] = useState(() => {
+    try {
+      return !localStorage.getItem(DISCLAIMER_KEY);
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    if (!isDataLoaded) return;
+    try {
+      if (localStorage.getItem(DISCLAIMER_KEY)) {
+        setShowDisclaimer(false);
+      }
+    } catch { /* ignore */ }
+  }, [isDataLoaded]);
+
+  // 使用统计的首次告知：排在免责弹窗之后，点掉之前其余启动弹窗都等着。
+  const [showAnalyticsNotice, setShowAnalyticsNotice] = useState(shouldShowAnalyticsNotice);
+  // 原生安装包要等来源识别完才知道弹不弹，识别完再问一次；网页版问到的和上面那次一样。
+  useEffect(() => {
+    void whenAnalyticsNoticeResolved().then(() => setShowAnalyticsNotice(shouldShowAnalyticsNotice()));
+  }, []);
+
+  const startupNoticesBlocked = deploymentNotice.blocked || showDisclaimer || showAnalyticsNotice;
+
+  /**
+   * 这次开机已经问过一轮了。
+   *
+   * 更新提醒可能不止一条（见 UpdateNotificationController 的队列），用户点「立刻体验」
+   * 跳去别的 App 时，剩下那几条是故意不标已读、留到下次启动的。少了这道闸，弹窗一关
+   * 后面版本公告的 effect 就会立刻再问一次「还有没有没看的」，然后把下一条糊在刚打开的页面上。
+   */
+  const updateNoticeAsked = useRef(false);
+
+  const handleAcceptDisclaimer = () => {
+    try {
+      localStorage.setItem(DISCLAIMER_KEY, Date.now().toString());
+    } catch { /* ignore */ }
+    // 这台设备第一次用：版本公告写的是「这次更新了什么」，新用户直接记为已读；
+    // 月度信留着，等新手引导完成或跳过后照弹窗链接着弹。
+    markUpdateNotificationsSeen();
+    setShowDisclaimer(false);
+  };
+
+  const [importRecoveryMarker, setImportRecoveryMarker] = useState<ImportRecoveryMarker | null>(() => {
+    try {
+      if (!localStorage.getItem(DISCLAIMER_KEY)) return null;
+      return getPendingImportMarker();
+    } catch {
+      return null;
+    }
+  });
+  const [importRecoveryDismissed, setImportRecoveryDismissed] = useState(false);
+  const showImportRecoveryPrompt = !!importRecoveryMarker;
+
+  useEffect(() => {
+    if (startupNoticesBlocked || importRecoveryDismissed || importRecoveryMarker) return;
+    const marker = getPendingImportMarker();
+    if (marker) setImportRecoveryMarker(marker);
+  }, [startupNoticesBlocked, importRecoveryDismissed, importRecoveryMarker]);
+
+  // 使用统计：导入中断提醒弹出来时报一次。只带「失败/中断」和阶段这两个固定枚举，
+  // marker 里的报错正文、备份文件名、当前文件名、各种进度数字一概不带。
+  useEffect(() => {
+    if (startupNoticesBlocked || !showImportRecoveryPrompt) return;
+    const phase = importRecoveryMarker?.phase;
+    // phase 是 marker 里的字符串，只认这五个已知值，其余一律归 other，避免把未知原文发出去。
+    const stage = phase === 'parsing' || phase === 'assets' || phase === 'database' || phase === 'settings' || phase === 'error'
+      ? phase
+      : 'other';
+    const hasError = !!importRecoveryMarker?.error;
+    trackEvent('弹出上次导入未完成提醒', { kind: hasError ? '失败' : '中断', stage });
+    trackEvent('弹出导入中断恢复提醒', {
+      中断类型: hasError ? '导入失败' : '导入被中断',
+      中断阶段: getImportPhaseLabel(phase),
+    });
+  }, [startupNoticesBlocked, showImportRecoveryPrompt, importRecoveryMarker]);
+
+  const handleReimportFromRecovery = () => {
+    setImportRecoveryDismissed(true);
+    setImportRecoveryMarker(null);
+    openApp(AppID.Settings);
+    trackEvent('点去重新导入', { kind: importRecoveryMarker?.error ? '失败' : '中断' });
+  };
+
+  // 启动弹窗链按下面的顺序一次只出一个：首启确认 → 来源提醒 → 使用与授权说明 → 统计告知 → 导入恢复
+  // → 新手引导 → 版本公告 → 该备份啦 → canary 更新日志 → 反馈/美化库邀请。
+  // 每一级只看「前面还有没有没处理完的」，新加弹窗插进对应位置即可，不要再往每个条件里堆一串 show*。
+  const firstUseGuideActive = useFirstUseGuideStep() !== null;
+  const beforeUpdateBlocked = startupNoticesBlocked || showImportRecoveryPrompt || firstUseGuideActive;
+
+  // 本次版本首映：数据就绪且解锁后出现一次，避免按钮打开的 App 被锁屏挡在背后。
+  const [showUpdateNotification, setShowUpdateNotification] = useState(false);
+
+  useEffect(() => {
+    if (updateNoticeAsked.current) return;
+    if (beforeUpdateBlocked || showUpdateNotification) return;
+    if (!isDataLoaded || isLocked) return;
+    if (shouldShowUpdateNotification()) {
+      updateNoticeAsked.current = true;
+      setShowUpdateNotification(true);
+    }
+  }, [beforeUpdateBlocked, showUpdateNotification, isDataLoaded, isLocked]);
+  // 还有没看的公告就整轮让位：既防同一轮 effects 里抢先弹出，也防用户点「立刻体验」跳进 App 后被后面的提醒盖住。
+  const beforeBackupBlocked = beforeUpdateBlocked || showUpdateNotification || shouldShowUpdateNotification();
+
   // 折中预热策略：首屏/开机完全让路；桌面稳定约 600ms 后，能力足够的设备就逐个预热。
   // 每次严格等待当前 chunk 下载 + 解析完成，再空一拍取下一个。用户一按屏幕或进入 App，
   // 立刻取消所有尚未开始的任务；已经在飞的一个 import 无法中止，但最多只会与目标 App 并行一个。
   useEffect(() => {
-    if (deploymentNotice.blocked || !bootDone || !isDataLoaded || activeApp !== AppID.Launcher) return;
+    if (beforeUpdateBlocked || showUpdateNotification || isLocked || !bootDone || !isDataLoaded || activeApp !== AppID.Launcher) return;
+    if (!updateNoticeAsked.current && shouldShowUpdateNotification()) return;
     if (!shouldUseIdleAppPreload() || idlePreloadCursor >= APP_IDLE_PRELOAD_ORDER.length) return;
 
     let stoppedByInteraction = false;
@@ -599,169 +725,32 @@ const PhoneShell: React.FC = () => {
       window.removeEventListener('pointerdown', stopForInteraction, { capture: true });
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [activeApp, bootDone, isDataLoaded, deploymentNotice.blocked]);
-
-  // Disclaimer popup for first-time users
-  const [showDisclaimer, setShowDisclaimer] = useState(() => {
-    try {
-      return !localStorage.getItem(DISCLAIMER_KEY);
-    } catch {
-      return true;
-    }
-  });
-
-  useEffect(() => {
-    if (!isDataLoaded) return;
-    try {
-      if (localStorage.getItem(DISCLAIMER_KEY)) {
-        setShowDisclaimer(false);
-      }
-    } catch { /* ignore */ }
-  }, [isDataLoaded]);
-
-  // 使用统计的首次告知：排在免责弹窗之后，点掉之前其余启动弹窗都等着。
-  const [showAnalyticsNotice, setShowAnalyticsNotice] = useState(shouldShowAnalyticsNotice);
-  // 原生安装包要等来源识别完才知道弹不弹，识别完再问一次；网页版问到的和上面那次一样。
-  useEffect(() => {
-    void whenAnalyticsNoticeResolved().then(() => setShowAnalyticsNotice(shouldShowAnalyticsNotice()));
-  }, []);
-
-  const startupNoticesBlocked = deploymentNotice.blocked || showDisclaimer || showAnalyticsNotice;
-
-  const handleAcceptDisclaimer = () => {
-    try {
-      localStorage.setItem(DISCLAIMER_KEY, Date.now().toString());
-    } catch { /* ignore */ }
-    setShowDisclaimer(false);
-  };
-
-  const [importRecoveryMarker, setImportRecoveryMarker] = useState<ImportRecoveryMarker | null>(() => {
-    try {
-      if (!localStorage.getItem(DISCLAIMER_KEY)) return null;
-      return getPendingImportMarker();
-    } catch {
-      return null;
-    }
-  });
-  const [importRecoveryDismissed, setImportRecoveryDismissed] = useState(false);
-  const showImportRecoveryPrompt = !!importRecoveryMarker;
-
-  useEffect(() => {
-    if (startupNoticesBlocked || importRecoveryDismissed || importRecoveryMarker) return;
-    const marker = getPendingImportMarker();
-    if (marker) setImportRecoveryMarker(marker);
-  }, [startupNoticesBlocked, importRecoveryDismissed, importRecoveryMarker]);
-
-  // 使用统计：导入中断提醒弹出来时报一次。只带「失败/中断」和阶段这两个固定枚举，
-  // marker 里的报错正文、备份文件名、当前文件名、各种进度数字一概不带。
-  useEffect(() => {
-    if (startupNoticesBlocked || !showImportRecoveryPrompt) return;
-    const phase = importRecoveryMarker?.phase;
-    // phase 是 marker 里的字符串，只认这五个已知值，其余一律归 other，避免把未知原文发出去。
-    const stage = phase === 'parsing' || phase === 'assets' || phase === 'database' || phase === 'settings' || phase === 'error'
-      ? phase
-      : 'other';
-    const hasError = !!importRecoveryMarker?.error;
-    trackEvent('弹出上次导入未完成提醒', { kind: hasError ? '失败' : '中断', stage });
-    trackEvent('弹出导入中断恢复提醒', {
-      中断类型: hasError ? '导入失败' : '导入被中断',
-      中断阶段: getImportPhaseLabel(phase),
-    });
-  }, [startupNoticesBlocked, showImportRecoveryPrompt, importRecoveryMarker]);
-
-  const handleReimportFromRecovery = () => {
-    setImportRecoveryDismissed(true);
-    setImportRecoveryMarker(null);
-    openApp(AppID.Settings);
-    trackEvent('点去重新导入', { kind: importRecoveryMarker?.error ? '失败' : '中断' });
-  };
-
-  // 「致用户的一封信」已下线：常量置 false，保留变量让下面弹窗链的条件继续成立（恒真/恒不显示）。
-  const showAuthorLetter = false;
-
-  // Ta-da 周年赠礼先于更新公告，等基础启动提示、开机动画与解锁完成。
-  const [showAnniversaryGift, setShowAnniversaryGift] = useState(false);
-  const anniversaryAsked = useRef(false);
-  const firstUseGuideActive = useFirstUseGuideStep() !== null;
-  const anniversaryBlocked = firstUseGuideActive || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter;
-  // 待展示也占住顺序，避免同一轮 effects 同时开启赠礼和更新公告。
-  // Complete setup before promotional/release popups; disclaimer/recovery still have priority.
-  const anniversaryHasPriority = firstUseGuideActive || showAnniversaryGift || (!anniversaryAsked.current && shouldShowAnniversaryGift());
-  useEffect(() => {
-    if (anniversaryAsked.current || anniversaryBlocked || !isDataLoaded || isLocked || (!bootDone && bootAnimationEnabled)) return;
-    if (shouldShowAnniversaryGift()) {
-      anniversaryAsked.current = true;
-      setShowAnniversaryGift(true);
-    }
-  }, [anniversaryBlocked, isDataLoaded, isLocked, bootDone, bootAnimationEnabled]);
-
-  // 本次版本首映：数据就绪且解锁后出现一次，避免按钮打开的 App 被锁屏挡在背后。
-  const [showUpdateNotification, setShowUpdateNotification] = useState(false);
-  /**
-   * 这次开机已经问过一轮了。
-   *
-   * 更新提醒可能不止一条（见 UpdateNotificationController 的队列），用户点「立刻体验」
-   * 跳去别的 App 时，剩下那几条是故意不标已读、留到下次启动的。少了这道闸，弹窗一关
-   * 下面的 effect 就会立刻再问一次「还有没有没看的」，然后把下一条糊在刚打开的页面上。
-   */
-  const updateNoticeAsked = useRef(false);
-
-  useEffect(() => {
-    if (updateNoticeAsked.current) return;
-    if (anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification) return;
-    if (!isDataLoaded || isLocked) return;
-    if (shouldShowUpdateNotification()) {
-      updateNoticeAsked.current = true;
-      setShowUpdateNotification(true);
-    }
-  }, [anniversaryHasPriority, startupNoticesBlocked, showImportRecoveryPrompt, showAuthorLetter, showUpdateNotification, isDataLoaded, isLocked]);
-
-  // 七夕特别活动推送：严格按北京时间 2026-08-19 判断，用户处理后永久不再弹。
-  // 排在版本更新之后、日常维护提醒之前；按钮只带到「特别时光」，不替用户选择角色。
-  const [showQixiLaunchPopup, setShowQixiLaunchPopup] = useState(false);
-  const qixiLaunchAsked = useRef(false);
-  useEffect(() => {
-    if (qixiLaunchAsked.current) return;
-    if (anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification) return;
-    if (!isDataLoaded || isLocked) return;
-    if (shouldShowQixiLaunchPopup()) {
-      qixiLaunchAsked.current = true;
-      setShowQixiLaunchPopup(true);
-    }
-  }, [anniversaryHasPriority, startupNoticesBlocked, showImportRecoveryPrompt, showAuthorLetter, showUpdateNotification, isDataLoaded, isLocked]);
-
-  // 520 特别活动弹窗（2026-05-20 当天，且没被 dismiss / completed）
-  // 一次性：用户点过任何按钮就标记 dismissed，下次刷新不再出现；
-  // API 配置改成弹窗内嵌，配完直接进活动，不再需要把弹窗暂存让位给 Settings。
-  const [showLike520Popup, setShowLike520Popup] = useState(false);
-  useEffect(() => {
-    if (anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification || showQixiLaunchPopup) return;
-    if (!isDataLoaded) return;
-    if (shouldShowLike520Popup()) setShowLike520Popup(true);
-  }, [anniversaryHasPriority, startupNoticesBlocked, showImportRecoveryPrompt, showAuthorLetter, showUpdateNotification, showQixiLaunchPopup, isDataLoaded]);
+  }, [activeApp, bootDone, isDataLoaded, isLocked, beforeUpdateBlocked, showUpdateNotification]);
 
   // 「该备份啦」提醒 — local-first 数据只在本机，隔 N 天（默认 7，可在设置里改）没导出就弹一次
   const [showBackupReminder, setShowBackupReminder] = useState(false);
   useEffect(() => {
-    if (anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification || showQixiLaunchPopup || showLike520Popup) return;
+    if (beforeBackupBlocked) return;
     if (!isDataLoaded || isLocked) return;
     if (shouldShowBackupReminder()) {
       setShowBackupReminder(true);
       // 只报「从未备份 / 已过期」这一个二选一，不报具体天数、也不报用户设的提醒间隔。
       trackEvent('弹出该备份啦提醒', { state: daysSinceLastBackup() == null ? '从未备份' : '已过期' });
     }
-  }, [anniversaryHasPriority, startupNoticesBlocked, showImportRecoveryPrompt, showAuthorLetter, showUpdateNotification, showQixiLaunchPopup, showLike520Popup, isDataLoaded, isLocked]);
+  }, [beforeBackupBlocked, isDataLoaded, isLocked]);
+  const beforeChangelogBlocked = beforeBackupBlocked || showBackupReminder;
 
   // canary 更新日志：排在启动提醒的最后，正式版里永远是空的（docs/canary-channel.md「更新日志」）。
   const [showCanaryChangelog, setShowCanaryChangelog] = useState(false);
   const canaryChangelogAsked = useRef(false);
   useEffect(() => {
     if (canaryChangelogAsked.current || CANARY_CHANGELOG_ON_BOOT.length === 0) return;
-    if (anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification || shouldShowUpdateNotification() || showQixiLaunchPopup || showLike520Popup || showBackupReminder) return;
+    if (beforeChangelogBlocked) return;
     if (!isDataLoaded || isLocked) return;
     canaryChangelogAsked.current = true;
     setShowCanaryChangelog(true);
-  }, [anniversaryHasPriority, startupNoticesBlocked, showImportRecoveryPrompt, showAuthorLetter, showUpdateNotification, showQixiLaunchPopup, showLike520Popup, showBackupReminder, isDataLoaded, isLocked]);
+  }, [beforeChangelogBlocked, isDataLoaded, isLocked]);
+  const invitationBlocked = beforeChangelogBlocked || showCanaryChangelog;
 
   const dismissBackupReminder = () => {
     markBackupReminderShown();
@@ -812,12 +801,14 @@ const PhoneShell: React.FC = () => {
     const initNative = async () => {
         if (!deploymentNotice.blocked && Capacitor.isNativePlatform()) {
             try {
-                await CapStatusBar.setOverlaysWebView({ overlay: true });
-                await CapStatusBar.hide();
-                await CapStatusBar.setStyle({ style: StatusBarStyle.Dark });
-
-                // iOS 包启动时不申请通知权限，用到时再问（角色约好稍后发消息时，见 utils/chatParser.ts）。
+                // 以下只在安卓包里做。iOS 包保留系统状态栏、由系统按底色切换字色，应用自带的那条默认隐藏
+                // （setOverlaysWebView 在 iOS 上未实现，调了会抛错）；通知权限用到时再问（见 utils/chatParser.ts）。
+                // 两处取舍见 docs/ios-package.md。
                 if (!IS_IOS_PACKAGE) {
+                    await CapStatusBar.setOverlaysWebView({ overlay: true });
+                    await CapStatusBar.hide();
+                    await CapStatusBar.setStyle({ style: StatusBarStyle.Dark });
+
                     const permStatus = await LocalNotifications.checkPermissions();
                     if (permStatus.display !== 'granted') {
                         await LocalNotifications.requestPermissions();
@@ -998,17 +989,29 @@ const PhoneShell: React.FC = () => {
     );
   }
 
+  // 拦在渲染处而不是 openApp：通知点击、推送打开、见面返回、恢复通话都不经过 openApp（docs/app-lock.md）。
   const renderApp = () => {
+    const now = Date.now();
+    const appLock = findAppLock(appLocks, 'app', activeApp, now);
+    if (activeApp !== AppID.Call) callOpenedUnlockedRef.current = false;
+    else if (!appLock) callOpenedUnlockedRef.current = true;
+    if (appLock && !callOpenedUnlockedRef.current) return <AppLockScreen lock={appLock} />;
     switch (activeApp) {
       case AppID.Settings: return <Settings />;
       case AppID.Character: return <Character />;
-      case AppID.Chat: return <Chat />;
+      case AppID.Chat: {
+        // 和 Chat 内部同一条规则算出会显示的角色；被锁时 Chat 不能挂载，它一挂载就清未读、跑自动回复。
+        const chatCharId = (characters.find(c => c.id === activeCharacterId) || characters[0])?.id;
+        const chatLock = chatCharId ? findAppLock(appLocks, 'chat', chatCharId, now) : null;
+        return chatLock ? <AppLockScreen lock={chatLock} /> : <Chat />;
+      }
       case AppID.GroupChat: return <GroupChat />; 
       case AppID.ThemeMaker: return <ThemeMaker />;
       case AppID.Appearance: return <Appearance />;
       case AppID.Gallery: return <Gallery />;
       case AppID.Date: return <DateApp />; 
       case AppID.User: return <UserApp />;
+      case AppID.LifeRecord: return <LifeRecordApp />;
       case AppID.Journal: return <JournalApp />; 
       case AppID.Schedule: return <ScheduleApp />;
       case AppID.Room: return <RoomApp />; 
@@ -1027,6 +1030,7 @@ const PhoneShell: React.FC = () => {
       case AppID.Songwriting: return <SongwritingApp />;
       case AppID.Music: return <MusicApp />;
       case AppID.Call: return <CallApp />;
+      case AppID.Companion: return null; // Mounted by CompanionSessionSlot below.
       case AppID.VoiceDesigner: return <VoiceDesignerApp />;
       case AppID.Guidebook: return <GuidebookApp />;
       case AppID.LifeSim: return <LifeSimApp />;
@@ -1100,13 +1104,17 @@ const PhoneShell: React.FC = () => {
         className="sully-shell-content absolute top-0 left-0 right-0 z-10 overflow-hidden bg-transparent overscroll-none flex flex-col"
         style={
           shellPadsSafeArea
-            ? { bottom: 0, paddingTop: 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }
+            // 有横条时让到 --chrome-top 底下：横条在状态栏下面那段，只让出安全区的话会被它盖住
+            ? { bottom: 0, paddingTop: topBannerCount ? 'var(--chrome-top)' : 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }
             : { bottom: 'var(--standalone-safe-area-bottom, 0px)' }
         }
       >
-          <FirstUseGuide />
+          <FirstUseGuide blocked={startupNoticesBlocked || showImportRecoveryPrompt} />
           {/* App Container */}
-          <div className="flex-1 relative overflow-hidden" style={{ contain: useIOSStandaloneLayout ? undefined : 'layout style paint' }}>
+          {/* data-sully-foreground-app：前台 App 只挂在这一个容器里（AppEnterStage 按 activeApp 换 key），
+              index.html 的状态栏字色规则只认这里面的 data-statusbar-tone，别处残留的声明不生效；
+              值是当前 App 的 id，桌面（launcher）之外状态栏默认深字 */}
+          <div data-sully-foreground-app={activeApp} className="flex-1 relative overflow-hidden" style={{ contain: useIOSStandaloneLayout ? undefined : 'layout style paint' }}>
             <AppErrorBoundary onCloseApp={closeApp} resetKey={`${activeApp}:${activeCharacterId || 'none'}`}>
               <Suspense fallback={<AppLoadingFallback key={activeApp} onReturn={closeApp} animationEnabled={theme.appLoadingAnimationEnabled !== false} />}>
                 {/* 统一「淡入」过渡：每次切换 App 时 key 变化 → 重新挂载并淡入，
@@ -1119,32 +1127,39 @@ const PhoneShell: React.FC = () => {
                 </AppEnterStage>
               </Suspense>
             </AppErrorBoundary>
+            <CompanionSessionSlot foreground={activeApp === AppID.Companion} resume={() => openApp(AppID.Companion)}
+              otherCallBars={Number(Boolean(suspendedCall && activeApp !== AppID.Call)) + Number(Boolean(suspendedDate && activeApp !== AppID.Date))}>
+              {retain => <AppErrorBoundary resetKey={AppID.Companion} onCloseApp={() => { retain(false); closeApp(); }}>
+                <Suspense fallback={<AppLoadingFallback onReturn={closeApp} animationEnabled={theme.appLoadingAnimationEnabled !== false}/>}>
+                  <CompanionApp foreground={activeApp === AppID.Companion} onRetentionChange={retain}/>
+                </Suspense>
+              </AppErrorBoundary>}
+            </CompanionSessionSlot>
           </div>
 
           {/* Overlays: Status Bar (Top) —— 常驻渲染：时钟/电量条由开关+平台默认决定显隐（StatusBar 内部 isStatusBarHidden），
               错误指示器、系统调试终端与开关无关、始终在。 */}
           <StatusBar />
           
-          {/* 通话条跟随安全区和状态栏高度，避免被灵动岛遮挡；无安全区时保留原来的顶部间距。 */}
-          {suspendedCall && activeApp !== AppID.Call && (
+          {/* 两条横条画在 --chrome-top 末尾多出来的那段里（预留见上方 --sully-top-banners），通话条在上、见面条在下。 */}
+          {showCallBanner && (
             <button
               onClick={resumeCall}
-              className="absolute left-0 w-full z-[55] flex items-center justify-center gap-2 bg-emerald-500 text-white text-xs font-bold py-1.5 animate-pulse cursor-pointer active:bg-emerald-600 transition-colors"
-              style={{ top: 'max(1.75rem, calc(var(--chrome-top, 1.5rem) + 0.25rem))' }}
+              className="absolute left-0 w-full h-7 z-[55] flex items-center justify-center gap-2 bg-emerald-500 text-white text-xs font-bold animate-pulse cursor-pointer active:bg-emerald-600 transition-colors"
+              style={{ top: 'calc(var(--chrome-top) - var(--sully-top-banners, 0px))' }}
             >
               <span className="w-2 h-2 rounded-full bg-white animate-ping" />
-              <span>通话中 · {suspendedCall.charName}</span>
+              <span>通话中 · {suspendedCall!.charName}</span>
               <span className="opacity-70">点击返回</span>
             </button>
           )}
-          {/* 挂起的见面：和通话条同一个位置，两条都在时排在通话条下面。 */}
-          {suspendedDate && activeApp !== AppID.Date && (
+          {showDateBanner && (
             <button
               onClick={resumeDate}
-              className="absolute left-0 w-full z-[55] flex items-center justify-center gap-2 bg-rose-400 text-white text-xs font-bold py-1.5 cursor-pointer active:bg-rose-500 transition-colors"
-              style={{ top: `calc(max(1.75rem, calc(var(--chrome-top, 1.5rem) + 0.25rem))${suspendedCall && activeApp !== AppID.Call ? ' + 1.75rem' : ''})` }}
+              className="absolute left-0 w-full h-7 z-[55] flex items-center justify-center gap-2 bg-rose-400 text-white text-xs font-bold cursor-pointer active:bg-rose-500 transition-colors"
+              style={{ top: `calc(var(--chrome-top) - var(--sully-top-banners, 0px)${showCallBanner ? ` + ${TOP_BANNER_REM}rem` : ''})` }}
             >
-              <span>见面中 · {suspendedDate.charName}</span>
+              <span>见面中 · {suspendedDate!.charName}</span>
               <span className="opacity-70">点击返回</span>
             </button>
           )}
@@ -1166,7 +1181,7 @@ const PhoneShell: React.FC = () => {
           <CloudGenSheet />
 
           {/* Overlays: Toasts (Top) */}
-          <div className="absolute top-12 left-0 w-full flex flex-col items-center gap-2 pointer-events-none z-[60]">
+          <div data-sully-top-notice={toasts.length > 0 || undefined} className="absolute top-12 left-0 w-full flex flex-col items-center gap-2 pointer-events-none z-[60]">
               {toasts.map(toast => (
                  <div key={toast.id} className="animate-fade-in bg-white/95 backdrop-blur-xl px-4 py-3 rounded-2xl shadow-xl border border-black/5 flex items-start gap-3 max-w-[85%] ring-1 ring-white/20">
                      {toast.type === 'success' && <div className="w-2.5 h-2.5 rounded-full bg-green-500 shrink-0"></div>}
@@ -1190,12 +1205,6 @@ const PhoneShell: React.FC = () => {
        />
 
        {/* First-time disclaimer popup */}
-       {!anniversaryBlocked && !isLocked && showAnniversaryGift && (
-         <AnniversaryGiftPopup onClose={() => {
-           markAnniversaryGiftSeen();
-           setShowAnniversaryGift(false);
-         }} />
-       )}
        {showDisclaimer && <DisclaimerPopup onAccept={handleAcceptDisclaimer} />}
        {!showDisclaimer && showAnalyticsNotice && (
          <AnalyticsNoticePopup onAnswer={participate => {
@@ -1221,34 +1230,22 @@ const PhoneShell: React.FC = () => {
        {/* 上次恢复跳过了备份包里已损坏的素材：重启后在这里提示一次 */}
        <RestoreDamagedAssetsStartupNotice blocked={startupNoticesBlocked || showImportRecoveryPrompt} />
 
-       {/* 见面 · 剧情首映：解锁后一次性出现 */}
-       {!anniversaryHasPriority && !showDisclaimer && !showImportRecoveryPrompt && !showAuthorLetter && showUpdateNotification && (
+       {/* 版本公告队列：解锁后一次性出现 */}
+       {!beforeUpdateBlocked && showUpdateNotification && (
          <UpdateNotificationController onClose={() => setShowUpdateNotification(false)} />
-       )}
-
-       {/* 七夕特别活动推送（北京时间 2026-08-19，当天至多出现一次） */}
-       {!anniversaryHasPriority && !showDisclaimer && !showImportRecoveryPrompt && !showAuthorLetter && !showUpdateNotification && showQixiLaunchPopup && (
-         <QixiLaunchPopup onClose={() => setShowQixiLaunchPopup(false)} />
-       )}
-
-       {/* 520 特别活动弹窗（2026-05-20 当天，一次性） */}
-       {!anniversaryHasPriority && !showDisclaimer && !showImportRecoveryPrompt && !showAuthorLetter && !showUpdateNotification && !showQixiLaunchPopup && showLike520Popup && (
-         <Like520Controller
-           onClose={() => setShowLike520Popup(false)}
-         />
        )}
 
        <FeedbackInvitation
          ready={isDataLoaded && !isLocked && (bootDone || !bootAnimationEnabled)}
-         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || sysOperation.status !== 'idle' || anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification || shouldShowUpdateNotification() || showQixiLaunchPopup || showLike520Popup || showBackupReminder || showCanaryChangelog}
+         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || sysOperation.status !== 'idle' || invitationBlocked}
        />
 
        <BeautyRepoInvitation
          ready={isDataLoaded && !isLocked && (bootDone || !bootAnimationEnabled)}
-         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || sysOperation.status !== 'idle' || anniversaryHasPriority || startupNoticesBlocked || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification || shouldShowUpdateNotification() || showQixiLaunchPopup || showLike520Popup || showBackupReminder || showCanaryChangelog}
+         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || sysOperation.status !== 'idle' || invitationBlocked}
        />
        {/* 「该备份啦」提醒（local-first 数据只在本机，隔 N 天没导出弹一次） */}
-       {!anniversaryHasPriority && !showDisclaimer && !showImportRecoveryPrompt && !showAuthorLetter && !showUpdateNotification && !showQixiLaunchPopup && !showLike520Popup && showBackupReminder && (
+       {!beforeBackupBlocked && showBackupReminder && (
          <BackupReminderController
            onDismiss={dismissBackupReminder}
            onGoBackup={goBackupFromReminder}

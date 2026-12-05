@@ -1,3 +1,4 @@
+import { hasCustomPlacement } from './callRolePlacement';
 import { resolveTimeContractTheme } from './timeContract';
 import { getThinkingChainSettings } from './thinkingChainPrompt';
 import { loadChatInputPreferences } from './chatInputPreferences';
@@ -35,7 +36,7 @@ import { readFishingMarketState } from './vrWorld/fishingMarket';
 
 import type { ActiveMsg2GlobalConfig, APIConfig, CloudBackupConfig, CharacterProfile, UserProfile, OSTheme, RealtimeConfig } from '../types';
 import { PRESET_THEMES } from '../components/chat/ChatConstants';
-import { anyCharToggle, bucketFewCount, presetOrCustom, tweakedOrDefault } from './analytics';
+import { anyCharToggle, bucketFewCount, presetOrCustom, tweakedOrDefault, type YearReviewCounts } from './analytics';
 import { readStorageOverview } from './storageStats';
 import { BUILTIN_SOUNDS } from './whiteboxSound';
 import { DB } from './db';
@@ -54,6 +55,8 @@ import { loadUserLocationConfig } from './userLocationPrivacy';
 import { reducedBlurSetting } from './blurPolicy';
 import { isUsageReminderEnabled } from './usageReminder';
 import { IS_IOS_PACKAGE } from './iosPackage';
+import { readAppLockSettings } from './appLock';
+import { sparkRetentionSnapshotValue } from './sparkRetention';
 
 /** 布尔开关转「开 / 关」，带默认值。 */
 const onOff = (v: boolean | undefined, dflt = false) => ((v ?? dflt) ? '开' : '关');
@@ -74,6 +77,7 @@ export async function collectDataScale(characters: CharacterProfile[]): Promise<
     memoryCount: number;
     maxMemoryCount: number;
     maxMessageCount: number;
+    yearReview: YearReviewCounts;
     storageBytes: number | null;
     storageQuotaBytes: number | null;
     persistedStorage: boolean | null;
@@ -82,6 +86,26 @@ export async function collectDataScale(characters: CharacterProfile[]): Promise<
     const messageCounts = await Promise.all(
         characters.map(c => DB.countMessagesByCharId(c.id).catch(() => 0)),
     );
+    // 年终报告排名要的行数：整表或索引各数一次 count()，不读任何一行。数不出来记 null。
+    const orNull = (counting: Promise<number>) => counting.catch(() => null);
+    // 见面和通话按消息来源数，索引是 [角色, 来源]，所以逐个角色数完再加起来。
+    const bySource = (source: string) => orNull(
+        Promise.all(characters.map(c => DB.countMessagesByIndex('charId_source', [c.id, source])))
+            .then(counts => counts.reduce((sum, n) => sum + n, 0)),
+    );
+    const [totalMessages, groupMessages, dateMessages, calls, palaceMemories, diaries, galleryImages, emojis, bankTransactions, songs] = await Promise.all([
+        orNull(DB.countStoreRows('messages')),
+        orNull(DB.countMessagesByIndex('groupId')),
+        bySource('date'),
+        // 每通打完的电话留一条结束标记，数它就是通话次数。
+        bySource('call-end-popup'),
+        orNull(DB.countStoreRows('memory_nodes')),
+        orNull(DB.countStoreRows('diaries')),
+        orNull(DB.countStoreRows('gallery')),
+        orNull(DB.countStoreRows('emojis')),
+        orNull(DB.countStoreRows('bank_transactions')),
+        orNull(DB.countStoreRows('songs')),
+    ]);
     const memoryCounts = characters.map(c => c.memories?.length ?? 0);
     // 用量和持久化许可一次取回：两者都出自同一个 StorageManager，分两次问纯属浪费。
     const storage = await readStorageOverview();
@@ -90,6 +114,7 @@ export async function collectDataScale(characters: CharacterProfile[]): Promise<
         memoryCount: memoryCounts.reduce((a, b) => a + b, 0),
         maxMemoryCount: Math.max(0, ...memoryCounts),
         maxMessageCount: Math.max(0, ...messageCounts),
+        yearReview: { totalMessages, groupMessages, dateMessages, calls, palaceMemories, diaries, galleryImages, emojis, bankTransactions, songs },
         storageBytes: storage.usageBytes,
         storageQuotaBytes: storage.quotaBytes,
         persistedStorage: storage.persisted,
@@ -99,13 +124,35 @@ export async function collectDataScale(characters: CharacterProfile[]): Promise<
     };
 }
 
+/** 用户从组件库加出来的实例数：实例表里带 `#` 的键（不带 `#` 的是默认实例的设置，不算）。 */
+function addedWidgetCount(instances: unknown): number {
+    return instances && typeof instances === 'object' ? Object.keys(instances).filter(id => id.includes('#')).length : 0;
+}
+
 /**
- * 收集「当前在用的是哪套外观」。
- *
- * 报的是**现在用的是哪个**，不是**点过哪个**——后者只有折腾的人会出现，
- * 拿来决定砍哪个预设会砍反。所有取值都必须是内置预设的 id，
- * 用户自己捏的一律 'custom'，绝不能带他起的名字。
+ * 桌面上有没有被移除的默认组件：音乐看显隐开关，其余看 launcherRemovedWidgets。
+ * 方图的开关不算：方图已并入照片组件，迁移后人人都是 false。
  */
+function removedDefaultWidget(theme: OSTheme): boolean {
+    return theme.launcherMusicVisible === false
+        || (Array.isArray(theme.launcherRemovedWidgets) && theme.launcherRemovedWidgets.length > 0);
+}
+
+/** 只投影配置是否启用，编号与照片始终留在本机。 */
+export function collectContractAppearance(theme: OSTheme, characters: CharacterProfile[] = []): Record<string,string> {
+    const cards = Object.entries(theme.launcherWidgetInstances || {});
+    const calendars = cards.filter(([id])=>id.split('#')[0] === 'widget:calendar');
+    return {
+        待办注入: onOff(characters.some(char=>char.lifeRecordEnabled && char.lifeRecordTodoEnabled !== false)),
+        置顶封面: onOff(Object.values(theme.timeContractPinnedCovers || {}).some(Boolean)),
+        经典小卡: onOff(cards.some(([id,instance])=>id.split('#')[0] === 'widget:anniversary' && instance?.config?.style === 'classic')),
+        独立配图: onOff(cards.some(([id,instance])=>id.split('#')[0] === 'widget:anniversary' && !!instance?.config?.image)),
+        跟随角色月历: onOff(calendars.some(([,instance])=>instance?.config?.scope === '__active__')),
+        固定角色月历: onOff(calendars.some(([,instance])=>!!instance?.config?.scope && instance.config.scope !== '__active__')),
+    };
+}
+
+/** 收集当前实际使用的外观。自定义项只报是否启用或 custom。 */
 export function collectAppearance(
     theme: OSTheme,
     activeChar: CharacterProfile | undefined,
@@ -128,6 +175,11 @@ export function collectAppearance(
         减弱模糊: reducedBlurSetting(),
         // 自定义字体是用户上传的文件或自填 URL，只报用没用，绝不报是什么
         自定义字体: theme.customFont ? '用了' : '没用',
+        // 桌面组件库（docs/launcher-widgets.md）：只数个数、报有没有，实例 id、模板名字和内容、CSS、角色 id、图片一概不碰
+        桌面加的组件: bucketFewCount(addedWidgetCount(theme.launcherWidgetInstances)),
+        桌面自制模板: bucketFewCount(Array.isArray(theme.launcherCustomWidgets) ? theme.launcherCustomWidgets.length : 0),
+        桌面组件样式: typeof theme.launcherWidgetCss === 'string' && theme.launcherWidgetCss.trim() ? '用了' : '没用',
+        移除过默认组件: removedDefaultWidget(theme) ? '是' : '否',
         // ── 聊天外观 ──
         气泡主题: presetOrCustom(activeChar?.bubbleStyle, Object.keys(PRESET_THEMES)),
         气泡样式: theme.chatBubbleStyle ?? 'modern',
@@ -144,6 +196,8 @@ export function collectAppearance(
         发送键样式: theme.chatSendButtonStyle ?? 'circle',
         卡片对齐: theme.chatModuleAlign ?? 'center',
         // ── 头像与表情 ──
+        通话角色构图: hasCustomPlacement(activeChar?.companionAvatar?.callPlacements?.video)
+            || hasCustomPlacement(activeChar?.companionAvatar?.callPlacements?.companion) ? '调过' : '默认',
         头像形状: theme.chatAvatarShape ?? 'circle',
         头像尺寸: theme.chatAvatarSize ?? 'medium',
         头像显示: theme.chatAvatarVisibility ?? 'both',
@@ -153,6 +207,7 @@ export function collectAppearance(
         隐藏侧贴边: onOff(theme.chatSnapToEdge),
         // ── 开关 ──
         隐藏情绪栏: onOff(theme.chatHideHeaderBuffs),
+        隐藏工具调用: onOff(theme.chatHideToolTrace),
         // 白框自定义 CSS 是用户写的代码，只报用没用
         自定义白框CSS: theme.chatChromeCustomCss ? '用了' : '没用',
         // ── 提示音：内置音效报 key，用户填的直链或上传的音频一律 custom ──
@@ -244,7 +299,10 @@ export function collectCharSettings(
         观测协议: anyOn(x => x.dateObserve?.enabled),
         见面离开提醒: anyOn(x => x.dateLeaveReminder?.enabled === true),
         彼方自主登入: anyOn(x => x.vrState?.enabled),
-        离开后消息: anyOn(x => x.awayMessage?.enabled),
+        // 有人开且设了勿扰时报「有人开·带勿扰」；只报有没有，不带时段。
+        离开后消息: characters.some(x => x.awayMessage?.enabled && x.awayMessage.quietHours)
+            ? '有人开·带勿扰'
+            : anyOn(x => x.awayMessage?.enabled),
         // 有没有角色挂着限定了启用场景的世界书（[] 也算限定）。看挂载缓存：没挂的条目不影响任何生成。
         世界书限定场景: anyOn(x => x.mountedWorldbooks?.some(book => book.scenes != null)),
         // ── 开关：默认开的，问有没有人特意关掉 ──
@@ -307,6 +365,9 @@ export function collectCharSettings(
             characters.filter(x => x.companionAvatar?.source && x.companionAvatar.source !== 'model').length,
         ),
     };
+    if (characters.some(x => x.chatVoiceEnabled === true)) {
+        fields.粤语语音 = fields.粤语语音 === '有人选' ? '有人选·主动语音开' : '没人选·主动语音开';
+    }
     const thinking = getThinkingChainSettings(c, user);
     if (thinking.mode === 'replace') fields.心象提示词模式 = '替换';
     if (thinking.scope === 'character') fields.心象提示词范围 = '仅当前角色';
@@ -443,11 +504,13 @@ function collectSARDialogueCounts(): Record<string, string> {
 }
 
 /** SAR 发布功能单独参与冷启动轮转，不加宽原有功能快照。 */
-export function collectSARFeatureFlags(): Record<string, string> {
+export function collectSARFeatureFlags(api?: Partial<APIConfig>): Record<string, string> {
     const input = loadChatInputPreferences();
     const sar = readSARClubState();
     return {
         // ── SAR / 输入习惯 / 周年赠礼：只上报固定状态 ──
+        豆包连续听: onOff((api?.companionSttProvider === 'settings' ? api.sttProvider : api?.companionSttProvider ?? api?.companionStt?.provider ?? api?.sttProvider) === 'doubao'),
+        豆包电话听写: onOff(api?.sttProvider === 'doubao'),
         发送键生成: onOff(input.sendButtonGenerates),
         回车发送: onOff(input.enterToSend),
         自动回复: onOff(input.autoReply),
@@ -507,6 +570,19 @@ export function cloudGenSnapshotValue(global: FeatureSources['amsg2Global']): st
  * 纯函数 + 直接读 localStorage 两种来源都有：能同步读到的（MCP、点单、QQ 桥、
  * 自习室）在这里自己读，OSContext 只需要传它 state 里那几份。
  */
+/**
+ * 应用锁的配置漏斗。可锁名单和角色开关两边都有才锁得了东西，卡在哪一边要修的引导不同，所以不压成开 / 关。
+ * 「可主动上锁」只算两个开关都开着的角色：主动开关在总开关关着时不起作用。
+ */
+function appLockStage(characters: CharacterProfile[]): string {
+    const settings = readAppLockSettings();
+    const listed = settings.apps.length > 0 || settings.chat;
+    const enabled = characters.filter(c => c.appLockEnabled === true);
+    if (!enabled.length) return listed ? '有名单没开角色' : '没配';
+    if (!listed) return '开了角色名单空';
+    return enabled.some(c => c.appLockProactive === true) ? '可主动上锁' : '仅应要求';
+}
+
 export function collectFeatureFlags(src: FeatureSources): Record<string, string> {
     const rt = src.realtimeConfig;
     const mcpServers = loadMcpServers();
@@ -559,7 +635,6 @@ export function collectFeatureFlags(src: FeatureSources): Record<string, string>
         MCP原生工具调用: getMcpUseNativeTools() ? '开' : '关',
         // 用户有没有放开「云端不经确认执行破坏性工具」。
         MCP云端破坏性工具: onOff(getMcpAllowCloudDestructive()),
-        QQ桥接: triState(hasLocalValue('qqBridge:wsUrl'), isLocalFlagOn('qqBridge:enabled', '1')),
 
         // ── 数据与备份 ──
         云端备份: triState(
@@ -590,6 +665,11 @@ export function collectFeatureFlags(src: FeatureSources): Record<string, string>
         语音合成: src.apiConfig.apiKey || src.apiConfig.minimaxApiKey || src.apiConfig.fishAudioApiKey || src.apiConfig.elevenLabsApiKey
             ? enumOrCustom(src.apiConfig.ttsProvider, TTS_PROVIDERS, 'minimax')
             : '没配',
+        同行保持亮屏: onOff(src.apiConfig.companionKeepAwake !== false),
+        同行暂离继续: onOff(src.apiConfig.companionContinueAway !== false),
+        同行独立接话线路: onOff(!!src.apiConfig.companionQuickApi),
+        同行短接话: onOff(src.apiConfig.companionQuickReply === true),
+        同行插话打断: onOff(src.apiConfig.companionBargeIn !== false),
         API线路预设数: bucketFewCount(src.apiPresetCount),
         自习室独立线路: hasLocalJsonConfig('study_api_config') ? '配了' : '没配',
         彼方独立线路: src.vrIndependentApi ? '配了' : '没配',
@@ -616,6 +696,13 @@ export function collectFeatureFlags(src: FeatureSources): Record<string, string>
         单独关了即时对话的角色数: bucketFewCount(
             amsg2ActiveChars.filter((ch) => ch.activeMsg2Config?.instantChatEnabled === false).length,
         ),
+
+        // ── 应用锁 ──
+        应用锁: appLockStage(src.characters),
+
+        // ── Spark ──
+        // 「最多留」和「保存多久」压成一格（如「300条 一直留」），省一格属性宽度；没定过默认值报「未设定」。
+        Spark帖子保留: sparkRetentionSnapshotValue(),
     };
 }
 

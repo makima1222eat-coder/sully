@@ -52,6 +52,24 @@ afterEach(() => {
 });
 
 describe('private chat input controls', () => {
+    it('keeps voice and text together while preserving the old emoji last-child hook', () => {
+        const onToggleVoice = vi.fn();
+        renderInput({ onToggleVoice });
+        const wrap = container.querySelector('.sully-chat-input-wrap')!;
+        const voice = container.querySelector<HTMLButtonElement>('.sully-chat-voice-button')!;
+        const emoji = container.querySelector<HTMLButtonElement>('.sully-chat-emoji-button')!;
+        expect(voice.parentElement).toBe(textarea().parentElement);
+        expect(textarea().parentElement).toBe(wrap);
+        expect(wrap.querySelector(':scope > button:last-child')).toBe(emoji);
+        act(() => voice.click());
+        expect(onToggleVoice).toHaveBeenCalledOnce();
+        act(() => emoji.click());
+        expect(props.setShowPanel).toHaveBeenLastCalledWith('emojis');
+        renderInput({ compactHome: true });
+        expect(container.querySelector('.sully-chat-voice-button')).toBeNull();
+        expect(textarea().parentElement).toBe(wrap);
+    });
+
     it.each([false, true])('closes the toolbar on an outside touch regardless of auto reply (%s) and keyboard focus', autoReplyEnabled => {
         renderInput({ showPanel: 'actions', autoReplyEnabled });
         pointerdown(container);
@@ -193,11 +211,11 @@ describe('private chat input controls', () => {
         }
     });
 
-    it('uses the requested checkbox defaults and opens help without toggling a setting', () => {
+    it('uses the requested switch defaults and opens help without toggling a setting', () => {
         const onChange = vi.fn();
         act(() => root.render(React.createElement(ChatInputSettings, { value: loadChatInputPreferences(), onChange })));
-        const boxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
-        expect(Array.from(boxes, box => box.checked)).toEqual([false, true, false, false, true, true]);
+        const boxes = container.querySelectorAll<HTMLButtonElement>('button[role="switch"]');
+        expect(Array.from(boxes, box => box.getAttribute('aria-checked') === 'true')).toEqual([false, true, false, false, true, true]);
         const help = container.querySelector<HTMLButtonElement>('button[aria-label="发送按钮代替生成按钮说明"]')!;
         act(() => help.click());
         expect(help.getAttribute('aria-expanded')).toBe('true');
@@ -293,13 +311,13 @@ describe('private chat input controls', () => {
         expect(header.getAttribute('aria-expanded')).toBe('false');
         expect(body.hidden).toBe(true);
         act(() => header.click());
-        const box = Array.from(container.querySelectorAll('label')).find(label => label.textContent?.includes('表情包智能匹配'))!.querySelector('input')!;
-        expect(box.checked).toBe(false);
+        const box = container.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="表情包智能匹配"]')!;
+        expect(box.getAttribute('aria-checked')).toBe('false');
         act(() => box.click());
         act(() => header.click());
         expect(body.hidden).toBe(true);
         act(() => header.click());
-        expect(box.checked).toBe(true);
+        expect(box.getAttribute('aria-checked')).toBe('true');
     });
 
     it('opens the native photo file input when tapping gallery in the portal chooser despite outside pointerdown', () => {

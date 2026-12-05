@@ -9,7 +9,7 @@ import { useMusic, Song } from '../../context/MusicContext';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { trackEvent } from '../../utils/analytics';
 import { C, Sparkle, MizuHeader, BokehBg, MiniPlayer } from './MusicUI';
-import { LocalTrack, deleteLocalTrack, importLocalTracks, listLocalTracks, localTrackToSong } from '../../utils/localMusic';
+import { AUDIO_FILE_ACCEPT, LocalTrack, deleteLocalTrack, importLocalTracks, listLocalTracks, localTrackToSong } from '../../utils/localMusic';
 
 interface Props {
   onBack: () => void;
@@ -103,12 +103,18 @@ const LocalLibraryPage: React.FC<Props> = ({ onBack, onOpenPlayer }) => {
       style={{ background: `linear-gradient(180deg, #ffffff 0%, ${C.bg} 50%, ${C.bgDeep} 100%)` }}>
       <BokehBg />
       <MizuHeader title="本地音乐" onBack={onBack} right={pickButton} />
-      <input ref={inputRef} type="file" accept="audio/*" multiple hidden onChange={onPick} />
+      <input ref={inputRef} type="file" accept={AUDIO_FILE_ACCEPT} multiple hidden onChange={onPick} />
 
       <div className="relative z-10 flex-1 overflow-y-auto pb-24 px-3 pt-3 shizuku-scrollbar">
         {tracks?.length === 0 && (
           <div className="text-center mt-16 space-y-4">
             <Sparkle size={24} className="mx-auto" color={C.glow} delay={0} />
+            <div className="space-y-1.5">
+              <div className="text-sm" style={{ color: C.text }}>还没有导入的音乐</div>
+              <div className="text-[11px] leading-relaxed" style={{ color: C.muted }}>
+                文件只存在这台设备上，不进备份
+              </div>
+            </div>
             <button
               onClick={() => inputRef.current?.click()}
               disabled={importing}
