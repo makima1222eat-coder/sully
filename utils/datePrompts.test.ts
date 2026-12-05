@@ -208,7 +208,7 @@ describe('跨场景角色原则', () => {
             char, userProfile: user, allMsgs, emojis: [], userText: allMsgs[0].content, variant: 'reroll',
         });
         const peek = (await DatePrompts.buildPeekPayload({ char, userProfile: user, allMsgs, emojis: [] }));
-        expect(chat.fullMessages.at(-1)?.content).toContain("Finally, Return to Yourself");
+        expect(chat.fullMessages.at(-1)?.content).toContain("Read their latest messages together");
         expect(chat.fullMessages.map(m => m.content).join("\n")).not.toContain(shared);
         for (const messages of [send.messages, reroll.messages, peek.messages]) {
             const text = messages.map(m => m.content).join('\n');

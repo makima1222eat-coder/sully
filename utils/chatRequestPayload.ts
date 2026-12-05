@@ -231,7 +231,7 @@ export function deriveRecentTrackSwitchForChar(
  *   4. ChatPrompts.buildMessageHistory → apiMessages → 剥离旧双语标签 → cleanedApiMessages
  *   5. volatileTail = volatileState + 麦当劳/瑞幸/瑞一杯实时快照块
  *   6. stable += 通用 MCP 工具块（工具清单持久化，变化慢）
- *   7. volatileTail += recencyTail（总纲+「回到你自己」钢印，永远最后）
+ *   7. volatileTail += recencyTail（角色提醒）
  *   8. fullMessages = [stable system, ...cleanedApiMessages, volatileTail system]
  *   9. fullMessages.push（末尾双语 reminder / MCP reminder）
  *
@@ -365,8 +365,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     // ── 3. buildSystemPromptParts 核心（三段式） ──────────
     // stable → 消息数组第一条 system（前缀稳定，吃 prompt cache）；
     // volatileTail → 历史消息之后的 system（时间/召回/buff/日程/音乐等实时状态 + 点单类模式块）；
-    // recencyTail（总纲+「回到你自己」钢印）最后拼进 volatileTail 末尾，保证它是模型
-    // 开口前读到的最后内容 —— 双语/HTML/思考链等格式块都只能拼在 stable 里、排它前面。
+    // 角色提醒放在历史后的动态段，格式提醒可继续追加。
     // UI 为了不把通话/见面/剧情正文画进 ChatApp，会把这些 source 从 React state 过滤掉；
     // 但主 API 的 historyMsgsForPrompt 来自完整 DB，仍然会看到它们。模式切换必须以 API
     // 真正要发送的历史为准，否则模型会收到特殊模式正文，却收不到「切回聊天格式」的提示。
@@ -481,8 +480,6 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         }
     }
 
-    // 「关于对方的表达」+「回到你自己」必须是易变尾段的最后内容：修复旧版把双语/HTML/
-    // 思考链/点单块拼在钢印之后、模型开口前最后读到的是格式说明书的问题。
     if (input.appPrompt) volatileTail += input.appPrompt.scene;
     volatileTail += parts.recencyTail;
     if (sarModuleBlock) volatileTail += sarModuleBlock;

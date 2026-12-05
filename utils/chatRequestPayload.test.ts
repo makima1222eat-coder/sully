@@ -5,6 +5,7 @@ import type { BuildChatPayloadInput } from './chatRequestPayload';
 import { RealtimeContextManager } from './realtimeContext';
 import { installSARModuleOnCharacter, installSARModuleOnUser } from './vrWorld/sarModuleRuntime';
 import { SAR_MODULE_CATALOG } from './vrWorld/sarModuleShop';
+import { toAnthropicRequest } from './anthropicApi';
 import { ChatPrompts } from './chatPrompts';
 import { readFileSync } from 'node:fs';
 import { buildMcpOpenAITools, buildMcpRejectedToolsFallbackBody, MCP_TAIL_REMINDER } from './mcpToolBridge';
@@ -166,13 +167,13 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
         }
     });
 
-    it('ChatApp 格式以简短 TOP 1 规则置于行为规范最前', async () => {
+    it('ChatApp 格式以简短 规则置于行为规范最前', async () => {
         const payload = await buildChatRequestPayload({ ...baseInput() });
         const systemPrompt = String(payload.fullMessages[0]?.content || '');
-        const topRule = '**TOP 1 | You are texting**';
+        const topRule = 'You are texting as';
         expect(systemPrompt).toContain(topRule);
-        expect(systemPrompt.indexOf(topRule)).toBeLessThan(systemPrompt.indexOf('### Stay in your own life'));
-        expect(systemPrompt).toContain('Write only the message or messages you would actually send next.');
+        expect(systemPrompt.indexOf(topRule)).toBeLessThan(systemPrompt.indexOf('3. **Formatting**'));
+        expect(systemPrompt).toContain('Treat the user\'s latest bubbles as one turn.');
         expect(systemPrompt).toContain('Each line renders as one bubble; spaces and punctuation do not split bubbles');
     });
 
@@ -391,6 +392,20 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
         expect(joined).toContain('最外层必须是 <SAR_MODULE_OUTPUT>');
         expect(joined).toContain('CHAR_TRUE 和 CHAR_SURFACE 内的每个气泡');
         expect(joined).toContain('原文/译文语义一致');
+
+        const tail = payload.fullMessages.slice(payload.volatileTailIndex);
+        expect(tail.map(message => message.content)).toEqual([
+            expect.stringContaining("You're 测试角色. Read their latest messages together"),
+            expect.stringContaining('[Reminder:'),
+            MCP_TAIL_REMINDER,
+            expect.stringContaining('[SAR MODULE REMINDER:'),
+        ]);
+        expect(tail.every(message => message.role === 'system')).toBe(true);
+        const native = toAnthropicRequest({ messages: payload.fullMessages });
+        const last = native.messages.at(-1);
+        expect(last.role).toBe('user');
+        expect(last.content.slice(-tail.length).map((block: { text: string }) => block.text))
+            .toEqual(tail.map(message => `<system-reminder>\n${message.content}\n</system-reminder>`));
     });
 });
 
@@ -402,7 +417,7 @@ describe('volatileTailIndex —— 想插在钢印之前的块按它定位', () 
         expect(payload.volatileTailIndex).toBeGreaterThan(0);
         const tail = payload.fullMessages[payload.volatileTailIndex];
         expect(tail?.role).toBe('system');
-        expect(String(tail?.content)).toContain('Finally, Return to Yourself');
+        expect(String(tail?.content)).toContain('Read their latest messages together');
         // 它前面一条是本轮用户消息（前缀缓存的断点在那儿，插入不影响命中）
         expect(payload.fullMessages[payload.volatileTailIndex - 1]?.role).toBe('user');
     });

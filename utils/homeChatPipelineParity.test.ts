@@ -103,7 +103,7 @@ it('home includes the same live task list and receipts as ChatApp, and acknowled
  const expected=await collectAmsg2TaskContext(char,user.name);
  const messages=await buildHomeConversationPayload(args);
  expect(messages.at(-2)?.content).toBe(expected.text);
- expect(messages.at(-1)?.content).toContain('Finally, Return to Yourself');expect(mark).not.toHaveBeenCalled();
+ expect(messages.at(-1)?.content).toContain('Read their latest messages together');expect(mark).not.toHaveBeenCalled();
  const fetcher=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response('{"choices":[{"message":{"content":"{\\\"text\\\":\\\"好呀\\\"}"}}]}'));
  await generateHomeReply(args);expect(mark).toHaveBeenCalledWith(char.id,expected.expiredIds);
  mark.mockClear();fetcher.mockResolvedValue(new Response('',{status:503}));
