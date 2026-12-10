@@ -53,7 +53,7 @@ export function splitExtractionMessages(messages: Message[], charName: string, u
 // 会让 embedding 语义轻微漂移。保持 palace 内置风格稳定，手动归档路径提供
 // 风格化的自由度——职责分离。
 
-function buildRulesBlock(charName: string, userLabel: string, includeEntities: boolean): string {
+function buildRulesBlock(charName: string, userLabel: string, includeEntities: boolean, timeAware: boolean): string {
     const entityRule = includeEntities
         ? `
    **Named entities** (entities): Separately list every person name, nickname, place, organization, project, product, account, or domain that explicitly appears in the conversation. Include proper names only — never generic references like "a friend", "he", or "that project", and never guess aliases. Format: {"name":"Mist","type":"person"} (fictional example).`
@@ -96,10 +96,12 @@ function buildRulesBlock(charName: string, userLabel: string, includeEntities: b
    - Health status: "${userLabel} has a cold" → pinDays: 5.
    Do not pin stable long-term facts, past events, or emotional memories. Most memories do not need pinning.
 
-**Date field (required)**: Every message begins with a \`[YYYY-MM-DD HH:MM]\` timestamp. Set each memory's date to the actual day of that event in \`YYYY-MM-DD\` format, rather than assigning one day to the entire batch. If the batch spans multiple days, date each memory separately.`;
+Preserve who said, shared, witnessed, or performed each action. For news, quotes, and third-party stories, retain the reporting frame and the original actor. A first-person quote belongs to its quoted speaker. If the actor is unclear, keep it unspecified. Existing memories and profiles provide context only; ground new claims in the current messages.
+
+${timeAware ? 'Use the message timestamp for the date field (archive day). Describe event dates or elapsed time only when the conversation establishes them.' : 'The conversation follows its own timeline. Preserve only time and durations explicitly established in the dialogue. Omit the date field.'}`;
 }
 
-function buildConversationText(messages: Message[], charName: string, userLabel: string, linkDates = false): string {
+function buildConversationText(messages: Message[], charName: string, userLabel: string, timeAware: boolean, linkDates = false): string {
     // 每行带 [YYYY-MM-DD HH:MM] 时间戳前缀。
     // 没有这个 LLM 完全看不到日期，多日 batch 提取出来的记忆全部会被压到一个时间点
     // （见 parseMemoryNodesFromBuffer 的 midTime 兜底），跨日时间线就乱了。
@@ -108,7 +110,7 @@ function buildConversationText(messages: Message[], charName: string, userLabel:
         .map((m, index) => {
             const body = (linkDates ? `[M${index}] ` : '') + formatMessageForPrompt(m, charName, userLabel);
             const ts = m.timestamp;
-            if (!ts || ts <= 0) return body;
+            if (!timeAware || !ts || ts <= 0) return body;
             const d = new Date(ts);
             const stamp = `[${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}]`;
             return `${stamp} ${body}`;
@@ -474,6 +476,7 @@ export async function extractMemoriesFromBuffer(
     userName?: string,
     relatedMemories?: RelatedMemoryRef[],
     pinnedMemories?: PinnedMemoryRef[],
+    timeAware = true,
 ): Promise<BufferExtractionResult> {
     if (messages.length === 0) return { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
 
@@ -481,7 +484,7 @@ export async function extractMemoriesFromBuffer(
     if (batches.length > 1) {
         const result: BufferExtractionResult = { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
         for (const batch of batches) {
-            const next = await extractMemoriesFromBuffer(batch, charId, charName, llmConfig, charContext, userName, relatedMemories, pinnedMemories);
+            const next = await extractMemoriesFromBuffer(batch, charId, charName, llmConfig, charContext, userName, relatedMemories, pinnedMemories, timeAware);
             result.memories.push(...next.memories);
             result.crossTimeLinks.push(...next.crossTimeLinks);
             result.eventBoxHints.push(...next.eventBoxHints);
@@ -492,9 +495,9 @@ export async function extractMemoriesFromBuffer(
     }
 
     const includeEntities = readRecallRuntimeSnapshot().featureFlagsSnapshot.recallRouter;
-    const linkDates = relativeTimeEnabled();
+    const linkDates = timeAware && relativeTimeEnabled();
     const userLabel = userName || 'the user';
-    const conversationText = buildConversationText(messages, charName, userLabel, linkDates);
+    const conversationText = buildConversationText(messages, charName, userLabel, timeAware, linkDates);
     const sarMemoryBoundary = buildSARMemoryBoundaryInstruction(conversationText);
 
     const contextBlock = charContext
@@ -523,7 +526,7 @@ export async function extractMemoriesFromBuffer(
 
     const systemPrompt = `You are ${charName}. From the conversation below, extract memories worth retaining from your first-person ("I") perspective. Write every generated natural-language value in English, even when the source conversation is in another language.${contextBlock}${relatedBlock}${pinnedBlock}
 
-${buildRulesBlock(charName, userLabel, includeEntities)}${relatedToRule}${unpinRule}${sarMemoryBoundary ? `\n\n${sarMemoryBoundary}` : ''}${linkDates ? `
+${buildRulesBlock(charName, userLabel, includeEntities, timeAware)}${relatedToRule}${unpinRule}${sarMemoryBoundary ? `\n\n${sarMemoryBoundary}` : ''}${linkDates ? `
 
 ## 相对时间来源
 content 保留原消息的相对时间措辞，不要自行添加日期括号。含“昨天、前天、几天前、上周、上个月、去年”等措辞时，额外输出 relativeTimeSource 字段，值为说出该措辞的原消息编号（例如 "M0"）。系统将以该消息的发送日补注，不使用 date 事件日。不同说话日期的相对时间应拆成不同记忆。没有可靠来源、跨时区语义不明或无法使用同一个参照日时，省略该字段，禁止猜测。` : ''}
@@ -541,12 +544,11 @@ Return a strict JSON array with no Markdown wrapper:
     "arousal": 0,
     "tags": ["tag 1", "tag 2"],${includeEntities ? `
     "entities": [{"name": "an explicitly mentioned proper name", "type": "person"}],` : ''}
-    "date": "YYYY-MM-DD",
+    ${timeAware ? '"date": "YYYY-MM-DD",' : ''}
     "pinDays": 3${relatedToFormat}
   }
 ]
 
-date is required and must match the day the event actually occurred, using the timestamp at the start of the relevant message line.
 Include pinDays only when pinning is necessary; most memories do not need it.
 If the conversation is too trivial to contain a worthwhile memory, return an empty array [].`;
 

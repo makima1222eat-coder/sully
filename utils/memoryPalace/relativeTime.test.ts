@@ -159,11 +159,11 @@ describe('召回同样遵守开关和节点边界', () => {
         const memory = node('昨天开始休假');
         await MemoryNodeDB.save(memory);
         const results = [{ node: memory, finalScore: 1 }] as any;
-        const before = await expandAndFormat(results, memory.charId);
+        const before = await expandAndFormat(results, memory.charId, [], undefined, 15, { currentUserText: '还记得吗' });
         enabled(true);
-        expect(await expandAndFormat(results, memory.charId)).toContain('昨天〔2026年9月15日〕');
+        expect(await expandAndFormat(results, memory.charId, [], undefined, 15, { currentUserText: '还记得吗' })).toContain('昨天〔2026年9月15日〕');
         enabled(false);
-        expect(await expandAndFormat(results, memory.charId)).toBe(before);
+        expect(await expandAndFormat(results, memory.charId, [], undefined, 15, { currentUserText: '还记得吗' })).toBe(before);
         expect((await MemoryNodeDB.getById(memory.id))?.content).toBe(memory.content);
     });
 
@@ -174,7 +174,7 @@ describe('召回同样遵守开关和节点边界', () => {
         await MemoryNodeDB.save(live); await MemoryNodeDB.save(summary);
         await EventBoxDB.save({ id: 'time-box', charId: live.charId, name: '休假', tags: [], liveMemoryIds: [live.id],
             summaryNodeId: summary.id, compressionCount: 1, updatedAt: live.createdAt, createdAt: live.createdAt } as any);
-        const output = await expandAndFormat([{ node: live, finalScore: 1 }] as any, live.charId);
+        const output = await expandAndFormat([{ node: live, finalScore: 1 }] as any, live.charId, [], undefined, 15, { currentUserText: '从头讲讲' });
         expect(output).toContain('昨天〔2026年9月15日〕休假');
         expect(output).toContain('昨天去了公园');
         expect(output).not.toContain('昨天〔2026年9月15日〕去了公园');
