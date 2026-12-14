@@ -170,10 +170,10 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
     it('ChatApp 格式以简短 规则置于行为规范最前', async () => {
         const payload = await buildChatRequestPayload({ ...baseInput() });
         const systemPrompt = String(payload.fullMessages[0]?.content || '');
-        const topRule = 'You are texting as';
+        const topRule = 'You are 阿一, texting <user>.';
         expect(systemPrompt).toContain(topRule);
         expect(systemPrompt.indexOf(topRule)).toBeLessThan(systemPrompt.indexOf('3. **Formatting**'));
-        expect(systemPrompt).toContain('Treat the user\'s latest bubbles as one turn.');
+        expect(systemPrompt).toContain('Read consecutive messages together.');
         expect(systemPrompt).toContain('Each line renders as one bubble; spaces and punctuation do not split bubbles');
     });
 

@@ -15,6 +15,10 @@
 import type { Anticipation, EventBox, MemoryNode, ScoredMemory } from './types';
 import { MemoryNodeDB, EventBoxDB } from './db';
 import { recordRecallReceipt } from './recallReceipts';
+import {
+    effectiveNodeEventTime,
+    resolveNodeDateRange,
+} from './memoryDate';
 import { memoryContentWithDates } from './relativeTime';
 
 const DEFAULT_MAX_OUTPUT_ITEMS = 15;
@@ -39,6 +43,18 @@ function formatPromptMemoryDate(createdAt: number, now: number): string {
     const distance = dayNumber(today) - dayNumber(date);
     const relative = distance === 0 ? 'today' : distance > 0 ? `about ${distance} days ago` : `about ${Math.abs(distance)} days from now`;
     return `${calendarDate} (${relative})`;
+}
+
+function formatNodePromptDate(
+    node: MemoryNode, now: number, box?: EventBox | null,
+    lookup?: (id: string) => MemoryNode | undefined,
+): string | null {
+    const range = resolveNodeDateRange(node, box, lookup);
+    if (range === null) return null;
+    if (range === 'use_created_at') return formatPromptMemoryDate(node.createdAt, now);
+    const start = formatPromptMemoryDate(range.start, now);
+    const end = formatPromptMemoryDate(range.end, now);
+    return start === end ? start : `${start} to ${end}`;
 }
 
 interface RenderItem {
@@ -125,7 +141,7 @@ export async function expandAndFormat(
         const box = await EventBoxDB.getById(boxId);
         if (!box) {
             // box 丢失 → 退化为单条命中
-            renderItems.push(buildStandaloneItem(hit.sample, now, omitDates));
+            renderItems.push(buildStandaloneItem(hit.sample, localNodeMap, now, omitDates));
             continue;
         }
         const item = await buildBoxItem(box, hit.topScore, localNodeMap, now, hit.guaranteed, omitDates);
@@ -133,7 +149,7 @@ export async function expandAndFormat(
     }
 
     for (const r of standaloneItems) {
-        renderItems.push(buildStandaloneItem(r, now, omitDates));
+        renderItems.push(buildStandaloneItem(r, localNodeMap, now, omitDates));
     }
 
     // 3. 排序（finalScore 降序，同分时较新者优先）+ 截断到 MAX_OUTPUT_ITEMS
@@ -234,7 +250,16 @@ export async function expandAndFormat(
                 output += `- ${node.content}\n`;
             } else {
                 const daysLeft = Math.ceil((node.pinnedUntil! - now) / (24 * 60 * 60 * 1000));
-                output += `- [${formatPromptMemoryDate(node.createdAt, now)}] ${memoryContentWithDates(node)}(${daysLeft} days remaining)\n`;
+                const pinnedBox = node.isBoxSummary && node.eventBoxId
+                    ? await EventBoxDB.getById(node.eventBoxId)
+                    : null;
+                const dateLabel = formatNodePromptDate(node, now, pinnedBox, id => localNodeMap.get(id));
+                const content = (node.isBoxSummary || node.summaryDateRange !== undefined)
+                    ? node.content
+                    : memoryContentWithDates(node);
+                output += dateLabel
+                    ? `- [${dateLabel}] ${content} (${daysLeft} days remaining)\n`
+                    : `- ${content} (${daysLeft} days remaining)\n`;
             }
         }
         output += `\n`;
@@ -280,17 +305,25 @@ export async function expandAndFormat(
 
 // ─── 子渲染：单条独立记忆 ──────────────────────────────
 
-function buildStandaloneItem(r: ScoredMemory, now: number, omitDates = false): RenderItem {
-    const node = r.node;
-    const body = omitDates
-        ? `(importance: ${node.importance})\n${node.content}`
-        : `(${formatPromptMemoryDate(node.createdAt, now)}, importance: ${node.importance})\n${memoryContentWithDates(node)}`;
+function buildStandaloneItem(
+    r: ScoredMemory,
+    localNodeMap: Map<string, MemoryNode>,
+    now: number,
+    omitDates = false,
+): RenderItem {
+    const node = localNodeMap.get(r.node.id) || r.node;
+    const isSummaryLike = Boolean(node.isBoxSummary || node.summaryDateRange !== undefined);
+    const dateLabel = omitDates ? null : formatNodePromptDate(node, now);
+    const text = (omitDates || isSummaryLike) ? node.content : memoryContentWithDates(node);
+    const body = dateLabel
+        ? `(${dateLabel}, importance: ${node.importance})\n${text}`
+        : `(importance: ${node.importance})\n${text}`;
     return {
         guaranteed: r.recallGuarantee === 'explicit_entity',
         score: r.finalScore,
         room: node.room,
         body,
-        createdAt: node.createdAt,
+        createdAt: effectiveNodeEventTime(node),
         importance: node.importance,
         debugLabel: `mem ${node.id}`,
         sourceIds: [node.id],
@@ -319,7 +352,7 @@ async function buildBoxItem(
         const n = localNodeMap.get(id) || (await MemoryNodeDB.getById(id));
         if (n && !n.archived) liveNodes.push(n);
     }
-    liveNodes.sort((a, b) => a.createdAt - b.createdAt);
+    liveNodes.sort((a, b) => effectiveNodeEventTime(a) - effectiveNodeEventTime(b));
 
     if (!summary && liveNodes.length === 0) return null; // 空盒，跳过
 
@@ -327,7 +360,12 @@ async function buildBoxItem(
     const repNode = summary || liveNodes.reduce((acc, n) => (n.importance > acc.importance ? n : acc), liveNodes[0]);
     const room = repNode.room;
     const importance = repNode.importance;
-    const createdAt = summary?.createdAt || liveNodes[liveNodes.length - 1]?.createdAt || box.updatedAt;
+    const summaryResolved = summary ? resolveNodeDateRange(summary, box, id => localNodeMap.get(id)) : null;
+    const summaryEventTs = summaryResolved && summaryResolved !== 'use_created_at' ? summaryResolved.end : undefined;
+    const createdAt = summaryEventTs
+        || (liveNodes.length > 0 ? effectiveNodeEventTime(liveNodes[liveNodes.length - 1]) : undefined)
+        || summary?.createdAt
+        || box.updatedAt;
 
     // 渲染：盒子标题 + summary（如有）+ 活节点条目
     const liveToShow = liveNodes.slice(0, MAX_LIVE_NODES_PER_BOX);
@@ -338,10 +376,10 @@ async function buildBoxItem(
     body += '\n';
 
     if (summary) {
-        if (omitDates) {
+        const sDate = omitDates ? null : formatNodePromptDate(summary, now, box, id => localNodeMap.get(id));
+        if (!sDate) {
             body += `_Integrated memory_ (importance ${summary.importance}, compressed ${box.compressionCount} times)\n`;
         } else {
-            const sDate = formatPromptMemoryDate(summary.createdAt, now);
             body += `_Integrated memory_ (${sDate}, importance ${summary.importance}, compressed ${box.compressionCount} times)\n`;
         }
         body += `${summary.content}\n`;
@@ -353,8 +391,9 @@ async function buildBoxItem(
             if (omitDates) {
                 body += `- ${n.content}\n`;
             } else {
-                const d = formatPromptMemoryDate(n.createdAt, now);
-                body += `- [${d}] ${memoryContentWithDates(n)}\n`;
+                const d = formatNodePromptDate(n, now);
+                const content = n.summaryDateRange !== undefined ? n.content : memoryContentWithDates(n);
+                body += d ? `- [${d}] ${content}\n` : `- ${content}\n`;
             }
         }
         if (omitted > 0) body += `(${omitted} additional live nodes from this box are not shown)\n`;
