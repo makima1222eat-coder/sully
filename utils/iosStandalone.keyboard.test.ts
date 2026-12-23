@@ -90,9 +90,16 @@ describe('iOS 全屏 PWA 键盘态', () => {
         document.documentElement.removeAttribute('style');
         document.documentElement.removeAttribute('data-ios-status-bar-contained');
         setupIOSStandalone();
+        // Don't let a previous platform's second scroll frame run inside a later focus test.
+        vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+        vi.spyOn(document, 'addEventListener');
+        vi.spyOn(window, 'addEventListener');
     });
 
     afterEach(() => {
+        // 每条用例都重新安装一次模块，不能让上一个平台的回调处理本次的事件。
+        for (const args of vi.mocked(document.addEventListener).mock.calls) document.removeEventListener(...args);
+        for (const args of vi.mocked(window.addEventListener).mock.calls) window.removeEventListener(...args);
         vi.restoreAllMocks();
     });
 
@@ -206,6 +213,150 @@ describe('iOS 全屏 PWA 键盘态', () => {
         expect(visibleAppHeight()).toBe(`${SCREEN_H}px`);
         // 弹窗按这个变量限高，脏值写进去会把弹窗压成一行。
         expect(document.documentElement.style.getPropertyValue('--visual-viewport-height')).toBe(`${SCREEN_H}px`);
+    });
+
+    it('安卓零安全区可复用，键盘缩放期间只挂一个探针，系统栏和旋转仍重新测量', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Android', configurable: true });
+        const { readSafeAreaInsets } = await install();
+        const computed = vi.mocked(window.getComputedStyle);
+        computed.mockReturnValue({ paddingTop: '0px', paddingBottom: '0px' } as CSSStyleDeclaration);
+        const mutations = new MutationObserver(() => {});
+        mutations.observe(document.body, { childList: true });
+        try {
+            expect(readSafeAreaInsets()).toEqual({ top: 0, bottom: 0 });
+            const probe = document.body.lastElementChild as HTMLElement;
+            expect(probe.getAttribute('aria-hidden')).toBe('true');
+            expect(probe.style.position).toBe('fixed');
+            expect(probe.style.pointerEvents).toBe('none');
+            expect(probe.style.visibility).toBe('hidden');
+            expect(probe.style.width).toBe('0px');
+            expect(probe.style.height).toBe('0px');
+            expect(mutations.takeRecords()).toHaveLength(1);
+            computed.mockClear();
+            expect(readSafeAreaInsets()).toEqual({ top: 0, bottom: 0 });
+            expect(computed).not.toHaveBeenCalled();
+            for (const height of [760, 620, 516, 620, 760, SCREEN_H]) {
+                window.innerHeight = height;
+                emitViewportResize(height);
+                window.dispatchEvent(new Event('resize'));
+                expect(readSafeAreaInsets()).toEqual({ top: 0, bottom: 0 });
+            }
+            computed.mockReturnValue({ paddingTop: '24px', paddingBottom: '14px' } as CSSStyleDeclaration);
+            window.dispatchEvent(new Event('resize'));
+            expect(readSafeAreaInsets()).toEqual({ top: 24, bottom: 14 });
+            computed.mockReturnValue({ paddingTop: '0px', paddingBottom: '16px' } as CSSStyleDeclaration);
+            window.dispatchEvent(new Event('orientationchange'));
+            expect(readSafeAreaInsets()).toEqual({ top: 0, bottom: 16 });
+            expect(document.body.lastElementChild).toBe(probe);
+            expect(mutations.takeRecords()).toHaveLength(0);
+        } finally {
+            mutations.disconnect();
+        }
+    });
+
+    it('安卓安装包同步缩放时沿用动态高度，窗口和可视区不一致时立即回到像素避让', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Android', configurable: true });
+        vi.doMock('@capacitor/core', () => ({ Capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' } }));
+        vi.stubGlobal('CSS', { supports: () => true });
+        try {
+            await install();
+            expect(appHeight()).toBe('100dvh');
+            const write = vi.spyOn(document.documentElement.style, 'setProperty');
+            for (let height = SCREEN_H; height >= SCREEN_H - KEYBOARD_H; height -= 8) {
+                window.innerHeight = height;
+                emitViewportResize(height);
+                window.dispatchEvent(new Event('resize'));
+            }
+            expect(write).not.toHaveBeenCalled();
+            expect(visibleAppHeight()).toBe('100dvh');
+            expect(document.documentElement.style.getPropertyValue('--visual-viewport-height')).toBe('100dvh');
+            window.innerHeight = SCREEN_H;
+            emitViewportResize(SCREEN_H - KEYBOARD_H);
+            expect(inKeyboardMode()).toBe(true);
+            expect(appHeight()).toBe((SCREEN_H - KEYBOARD_H) + 'px');
+            visualViewport.offsetTop = 15;
+            emitViewportResize(SCREEN_H);
+            expect(appHeight()).toBe((SCREEN_H + 15) + 'px');
+            visualViewport.offsetTop = 0;
+            emitViewportResize(SCREEN_H);
+            expect(inKeyboardMode()).toBe(false);
+            expect(appHeight()).toBe('100dvh');
+        } finally {
+            vi.doUnmock('@capacitor/core');
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it('安卓聊天框随外壳避让，聚焦时不再滚动整页，只在键盘遮挡视口时拦截外层滑动', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Android', configurable: true });
+        document.body.innerHTML = '<div class="sully-chat-inputbar"><textarea class="sully-chat-textarea"></textarea></div>';
+        const frame = vi.spyOn(window, 'requestAnimationFrame');
+        const remove = vi.spyOn(document, 'removeEventListener');
+        await install();
+        expect(vi.mocked(document.addEventListener).mock.calls.some(([type]) => type === 'touchmove')).toBe(false);
+        document.querySelector('textarea')!.focus();
+        expect(frame).not.toHaveBeenCalled();
+        emitViewportResize(SCREEN_H - KEYBOARD_H);
+        expect(appHeight()).toBe((SCREEN_H - KEYBOARD_H) + 'px');
+        const listener = vi.mocked(document.addEventListener).mock.calls.find(([type]) => type === 'touchmove');
+        expect(listener).toBeDefined();
+        emitViewportResize(SCREEN_H);
+        expect(remove).toHaveBeenCalledWith('touchmove', listener![1]);
+        focusTextarea();
+        expect(frame).toHaveBeenCalledOnce();
+    });
+
+    it('Android Edge 忽略按钮失焦和瞬时错误高度，聊天和装扮页同步恢复', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Android EdgA', configurable: true });
+        vi.useFakeTimers();
+        try {
+            // 先在视口未稳定时冷启动，不能把悬浮的浏览器偏移算进高度。
+            visualViewport.height = 80;
+            visualViewport.offsetTop = 200;
+            await install();
+            const check = (height: number, keyboard: boolean) => {
+                expect(appHeight()).toBe(height + 'px');
+                expect(visibleAppHeight()).toBe(height + 'px');
+                expect(document.documentElement.style.getPropertyValue('--visual-viewport-height')).toBe(height + 'px');
+                expect(inKeyboardMode()).toBe(keyboard);
+            };
+            check(SCREEN_H, false);
+            visualViewport.offsetTop = 0;
+            emitViewportResize(SCREEN_H - KEYBOARD_H);
+            check(SCREEN_H - KEYBOARD_H, true);
+            emitViewportResize(80);
+            check(SCREEN_H - KEYBOARD_H, true);
+            // 浏览器最后一帧没有派发 resize，延时复测仍可恢复。
+            visualViewport.height = SCREEN_H;
+            vi.advanceTimersByTime(200);
+            check(SCREEN_H, false);
+            emitViewportResize(100);
+            vi.advanceTimersByTime(200);
+            check(SCREEN_H, false);
+
+            // 新的有效 resize 优先。回到前台时即使漏发 resize 也要校正。
+            emitViewportResize(0);
+            emitViewportResize(SCREEN_H - KEYBOARD_H);
+            visualViewport.height = SCREEN_H;
+            vi.advanceTimersByTime(200);
+            check(SCREEN_H - KEYBOARD_H, true);
+            window.dispatchEvent(new Event('pageshow'));
+            check(SCREEN_H, false);
+            // 代记确认按钮卸载不代表键盘变化，不应额外推迟一次裁切。
+            const button = document.createElement('button');
+            document.body.append(button);
+            visualViewport.height = 450;
+            button.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+            vi.advanceTimersByTime(200);
+            check(SCREEN_H, false);
+            const input = document.createElement('textarea');
+            document.body.append(input);
+            input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+            vi.advanceTimersByTime(200);
+            check(450, true);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it.each(['Android Chrome', 'iPhone Safari'])('浏览器平移不抵消键盘高度：%s', async userAgent => {

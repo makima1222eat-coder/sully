@@ -89,6 +89,15 @@ it.each(['11 号在吗？', 'I can find 11 things.', '说明里写了 find11 这
     } finally { save.mockRestore(); }
 });
 
+// 超出单次资料字数上限的功能区既不会先取，也补查不到；手册里写太长时要拆成几个三级标题。
+it('keeps every handbook area within the lookup budget so each one can be read', () => {
+    const { prepare } = buildHelpDeskKnowledge([], []);
+    const unreadable = helpDeskCatalog.flatMap(page => page.areas
+        .filter(area => prepare([]).lookup([area.id]).titles.length !== 1)
+        .map(area => page.title + ' · ' + area.label));
+    expect(unreadable).toEqual([]);
+});
+
 it('can retrieve operations for each registered app and keep a short follow-up on topic', () => {
     const lookup = buildHelpDeskKnowledge([], []);
     for (const app of INSTALLED_APPS) {
@@ -124,7 +133,7 @@ it.each([
     ['明明聊过，那个月的小眼睛关掉还有月度总结吗', '记忆宫殿', '月度精炼常驻'],
     ['收藏一整段对话，原话删了还能翻吗', 'Message', '仍能读快照'],
     ['通话挂起和重新拨号有什么区别', '电话', '再拨号会新开一通'],
-    ['为什么群员按顺序发言，后面的人知道前面说了啥吗', '群聊', '后面的人能接上本轮前面的发言'],
+    ['为什么群员按顺序发言，后面的人知道前面说了啥吗', '群聊', '成员同时各写一份草稿'],
     ['怎么换房间中央小人的立绘', '小小窝', '透明立绘'],
     ['用 TA 的手机活一次，怎么继续上次的进度', '查手机', '生成即归档'],
     ['怎么把微博关注流刷到更早的帖子', '哔哔', '加载更多'],
@@ -140,6 +149,8 @@ it.each([
     ['歌词已经写完了，怎么变成音频放到音乐专辑', '写歌', '成功后自动加入音乐 App'],
     ['移除书籍分类会把书和批注一起删了吗', '彼方', '书移回未分类、批注保留'],
     ['已经完成的待办没看到监督人的评价', '时光契约', '点角色气泡才会请求见证'],
+    ['生活记录里怎么把早餐午餐拆成两餐', '生活记录', '保存两餐'],
+    ['锻炼如何把运动打卡计入周目标', '生活记录', '存为固定项目'],
     ['生理期开始日期记错了怎么更正', '生活记录', '更正生理期记录'],
     ['在生活记录选明天为什么不能打卡', '生活记录', '到当天才能填写'],
     ['调插入深度，为什么关键词还是没触发', '世界书', '不会增加关键词扫描范围'],

@@ -10,14 +10,23 @@ import { avatarDecorationImageStyle, isAnniversaryFrame } from '../../utils/anni
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ChatSendProgress from './ChatSendProgress';
+import OutputLimitNote from './OutputLimitNote';
+import CustomAppChatOpenButton from '../customApps/CustomAppChatOpenButton';
+import { isCustomAppMessage } from '../../utils/customApps/chatMessage';
+import { outputLimitTruncatedHint } from '../../utils/outputLimit';
 import ChatAvatarTimestamp, { AVATAR_TIMESTAMP_HEIGHT, ChatDayDivider } from './ChatAvatarTimestamp';
 import GroupTopicDate from './GroupTopicDate';
 import type { ChatSendPhase } from '../../utils/chatSendProgress';
 import { createPortal } from 'react-dom';
+import PetChatCard from '../desktopPet/PetChatCard';
+import StickerDeliveryCard from '../desktopPet/StickerDeliveryCard';
+import { stickerCard } from '../../utils/desktopPet/stickerCard';
 const AivenFishSaleReceipt = React.lazy(() => import('../../apps/vrWorld/AivenFishSaleReceipt').then(module => ({ default: module.AivenFishSaleReceipt })));
 import { Message, ChatTheme, type OSTheme } from '../../types';
 import InnerVoiceBubble from './InnerVoiceBubble';
 import { phoneFieldToText } from '../../utils/phoneEvidence';
+import { libraryReadingProgress } from '../../utils/vrWorld/libraryCard';
+import type { VRCardMeta } from '../../types';
 import { tryParseLifeSimResetCard } from '../../utils/lifeSimChatCard';
 import { VALID_INTERJECTION_TAGS, cleanVoiceMarkupForDisplay } from '../../utils/minimaxTts';
 import { stripFishCuesForDisplay } from '../../utils/fishAudioTts';
@@ -27,7 +36,8 @@ import { trackEvent } from '../../utils/analytics';
 import { resolveBubbleCornerRadii, shouldHideBubbleTail } from '../../utils/bubbleAppearance';
 import { formatChatTimeDivider, formatChatTimestamp } from '../../utils/chatMessageGrouping';
 import { isReducedBlurActive } from '../../utils/blurPolicy';
-import { isImageValue, useBlobRefUrl } from '../../utils/blobRef';
+import { isImageValue } from '../../utils/blobRef';
+import { ChatTokenImg, useChatMediaUrl } from './chatMedia';
 import { buildReplySnapshotContent } from '../../utils/applyAssistantPostProcessing';
 import { stripLeakedSourceTags } from '../../utils/sanitize';
 import TokenImg from '../os/TokenImg';
@@ -36,6 +46,7 @@ import ChatImage from './ChatImage';
 import { SARSpeechSwitch } from '../sar/SARSpeechSwitch';
 import McdCard from './McdCard';
 import HtmlCard from './HtmlCard';
+import { customAppCardImageUrls } from '../../utils/htmlCardDocument';
 import LuckinCard from './LuckinCard';
 import LuckinCheckoutCard from './LuckinCheckoutCard';
 import QixiEventCardView from './QixiEventCard';
@@ -536,6 +547,10 @@ const ForwardCard: React.FC<{
     };
 
     const formatTime = formatChatTimestamp;
+    // 群聊转发：标题写群名，每条消息带自己的发言人（senderName）；旧私聊转发没有这两项，照原样显示。
+    const title = forwardData.fromGroupName
+        ? `群聊「${forwardData.fromGroupName}」的聊天记录`
+        : `${forwardData.fromUserName} 和 ${forwardData.fromCharName} 的聊天记录`;
 
     return (
         <>
@@ -544,7 +559,7 @@ const ForwardCard: React.FC<{
                     <div className="px-4 pt-3 pb-2 border-b border-slate-50">
                         <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4 text-primary"><path strokeLinecap="round" strokeLinejoin="round" d="M7.5 8.25h9m-9 3H12m-9.75 1.51c0 1.6 1.123 2.994 2.707 3.227 1.129.166 2.27.293 3.423.379.35.026.67.21.865.501L12 21l2.755-4.133a1.14 1.14 0 0 1 .865-.501 48.172 48.172 0 0 0 3.423-.379c1.584-.233 2.707-1.626 2.707-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0 0 12 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018Z" /></svg>
-                            {forwardData.fromUserName} 和 {forwardData.fromCharName} 的聊天记录
+                            {title}
                         </div>
                     </div>
                     <div className="px-4 py-2 space-y-1">
@@ -568,7 +583,7 @@ const ForwardCard: React.FC<{
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
                         </button>
                         <div className="flex-1 min-w-0">
-                            <div className="text-sm font-bold text-slate-700 truncate">{forwardData.fromUserName} 和 {forwardData.fromCharName} 的聊天记录</div>
+                            <div className="text-sm font-bold text-slate-700 truncate">{title}</div>
                             <div className="text-[10px] text-slate-400">共 {forwardData.count || 0} 条消息</div>
                         </div>
                     </div>
@@ -577,12 +592,12 @@ const ForwardCard: React.FC<{
                     <div className="flex-1 overflow-y-auto p-4 space-y-3">
                         {(forwardData.messages || []).map((msg: any, i: number) => {
                             const isUser = msg.role === 'user';
-                            const senderName = isUser ? forwardData.fromUserName : forwardData.fromCharName;
+                            const senderName = msg.senderName || (isUser ? forwardData.fromUserName : forwardData.fromCharName);
                             return (
                                 <div key={i} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
                                     <div className={`max-w-[80%] ${isUser ? 'items-end' : 'items-start'} flex flex-col`}>
                                         <div className="text-[10px] text-slate-400 mb-1 px-1">{senderName} {msg.timestamp ? formatTime(msg.timestamp) : ''}</div>
-                                        <div className={`px-4 py-2.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] ${isUser ? 'bg-primary text-white rounded-br-sm' : 'bg-white text-slate-700 rounded-bl-sm shadow-sm border border-slate-100'}`}>
+                                        <div className={`px-4 py-2.5 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] ${isUser ? 'bg-primary-fill text-on-primary rounded-br-sm' : 'bg-white text-slate-700 rounded-bl-sm shadow-sm border border-slate-100'}`}>
                                             {msg.type === 'image' ? (msg.content ? <TokenImg value={msg.content} className="max-w-[200px] rounded-xl" /> : <span className="italic opacity-60">[图片已丢失]</span>) :
                                              msg.type === 'emoji' ? (msg.content ? <EmojiImage value={msg.content} className="max-w-[100px]" /> : <span className="italic opacity-60">[表情已丢失]</span>) :
                                              msg.content}
@@ -831,7 +846,7 @@ const TransferCard: React.FC<{
                             </div>
 
                             {canResolve ? (
-                                <div className="flex gap-3 pt-2">
+                                <div className="sully-chat-transfer-detail-actions flex gap-3 pt-2">
                                     <button
                                         onClick={() => handleResolve('returned')}
                                         className="sully-chat-transfer-return flex-1 py-2.5 rounded-xl text-sm font-medium text-slate-500 bg-slate-100 active:scale-95 transition-transform"
@@ -1247,6 +1262,7 @@ interface MessageItemProps {
     onResolveLifeRecord?: (m: Message, action: 'confirmed' | 'rejected') => void;
     /** 打开协同文件柜里的原始 Blob；消息本身只保存 assetId 引用。 */
     onOpenCollaborationFile?: (m: Message) => void | Promise<void>;
+    onRestoreLibraryCard?: (m: Message) => void;
     /** 思考链卡片视觉与交互 */
     thinkingChainOptions?: {
         styleId?: ThinkingChainStyleId;
@@ -1254,6 +1270,17 @@ interface MessageItemProps {
         onOpenSettings?: () => void;
         onTranslate?: (message: Message) => Promise<ThinkingTranslation>;
     };
+    /** 群聊：挂在消息行上的气泡主题作用域类，让每位成员的气泡工坊 CSS 只作用于自己的消息。私聊不传。 */
+    themeScopeClass?: string;
+    /** 群聊：外挂字幕按这个作用域取样式（ChatSubtitleLayer 的 scopedSettings，群聊传发言成员 id）。私聊不传。 */
+    subtitleScope?: string;
+    /** 群聊：组首气泡上方显示的发言人名（.sully-chat-message-sender）。私聊不传就不画。 */
+    senderName?: string;
+    /**
+     * 调用方自己渲染的消息内容，套进同一个消息外壳（头像、时间、手势、多选）。
+     * 返回 undefined 时按 MessageItem 自己的类型分支渲染。群聊用它画群红包和小游戏复盘卡。
+     */
+    renderCustomBody?: (message: Message, ctx: { selectionMode: boolean }) => React.ReactNode | undefined;
 }
 
 const MessageItem = React.memo(({
@@ -1309,7 +1336,12 @@ const MessageItem = React.memo(({
     onResolveTransfer,
     onResolveLifeRecord,
     onOpenCollaborationFile,
+    onRestoreLibraryCard,
     thinkingChainOptions,
+    themeScopeClass,
+    subtitleScope,
+    senderName,
+    renderCustomBody,
 }: MessageItemProps) => {
     const isUser = m.role === 'user';
     const showSendProgress = isUser && !selectionMode && !!sendPhase && sendPhase !== 'accepted' && sendPhase !== 'cancelled';
@@ -1339,7 +1371,7 @@ const MessageItem = React.memo(({
     const styleConfig = isUser ? activeTheme.user : activeTheme.ai;
     // 气泡底纹画在 CSS background-image 上，拿不到 <img> 那层的自动解析，只能在顶层
     // 无条件解析一次（hook 不能进条件分支）。挂件/头像挂件走 TokenImg，各自组件内解析。
-    const bubbleBgUrl = useBlobRefUrl(styleConfig.backgroundImage);
+    const bubbleBgUrl = useChatMediaUrl(m.type === 'image' || m.type === 'emoji' ? undefined : styleConfig.backgroundImage);
     const [showVoiceText, setShowVoiceText] = useState(previewExpanded);
     const [showSarTruth, setShowSarTruth] = useState(false);
     const [openingCollaborationFile, setOpeningCollaborationFile] = useState(false);
@@ -1485,7 +1517,7 @@ const MessageItem = React.memo(({
                     className={`${visible ? 'sully-chat-avatar-wrap' : ''} ${hasCaption ? 'block' : ''} relative ${avatarSizeClass} z-0 ${turnAvatar ? 'sully-chat-turn-avatar' : 'sully-chat-message-avatar'}`}>
                     {visible && (
                         <>
-                            <TokenImg
+                            <ChatTokenImg
                                 value={src}
                                 style={isAnniversaryFrame(styleConfig.avatarDecoration) ? { borderRadius: "50%" } : undefined}
                                 className={`sully-chat-message-avatar-img w-full h-full ${avatarRadiusClass} object-cover shadow-sm ring-1 ring-black/5 relative z-0`}
@@ -1494,7 +1526,7 @@ const MessageItem = React.memo(({
                                 decoding="async"
                             />
                             {styleConfig.avatarDecoration && (
-                                <TokenImg
+                                <ChatTokenImg
                                     value={styleConfig.avatarDecoration}
                                     className="sully-chat-avatar-frame absolute pointer-events-none z-10 max-w-none"
                                     style={avatarDecorationImageStyle(styleConfig, avatarSizePx)}
@@ -1533,8 +1565,8 @@ const MessageItem = React.memo(({
                     <div className={`flex items-center w-full ${selectionMode ? 'pl-8' : ''} animate-fade-in relative transition-[padding] duration-300`}>
                         {selectionMode && (
                             <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                                <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                                    {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                                <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                                    {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                                 </div>
                             </div>
                         )}
@@ -1557,8 +1589,8 @@ const MessageItem = React.memo(({
                     <div className={`flex items-center w-full ${selectionMode ? 'pl-8' : ''} animate-fade-in relative transition-[padding] duration-300`}>
                         {selectionMode && (
                             <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                                <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                                    {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                                <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                                    {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                                 </div>
                             </div>
                         )}
@@ -1624,8 +1656,8 @@ const MessageItem = React.memo(({
                     <div className={`flex items-center w-full ${selectionMode ? 'pl-8' : ''} animate-fade-in relative transition-[padding] duration-300`}>
                         {selectionMode && (
                             <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                                <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                                    {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                                <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                                    {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                                 </div>
                             </div>
                         )}
@@ -1692,8 +1724,8 @@ const MessageItem = React.memo(({
                 <div className={`flex items-center w-full ${selectionMode ? 'pl-8' : ''} animate-fade-in relative transition-[padding] duration-300`}>
                     {selectionMode && (
                         <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                            <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                                {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                            <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                                {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                             </div>
                         </div>
                     )}
@@ -1719,8 +1751,8 @@ const MessageItem = React.memo(({
             <div className={`flex items-center w-full ${selectionMode ? 'pl-8' : ''} animate-fade-in relative transition-[padding] duration-300`}>
                 {selectionMode && (
                     <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                        <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                            {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                        <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                            {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                         </div>
                     </div>
                 )}
@@ -1744,8 +1776,8 @@ const MessageItem = React.memo(({
                 <div className={`flex flex-col items-center ${marginBottom} w-full animate-fade-in relative transition-[padding] duration-300 ${selectionMode ? 'pl-8' : ''}`}>
                     {selectionMode && (
                         <div className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                            <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                                {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                            <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                                {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                             </div>
                         </div>
                     )}
@@ -1783,8 +1815,8 @@ const MessageItem = React.memo(({
                     className="absolute left-0 top-3 cursor-pointer z-20 pointer-events-auto"
                     onClick={(e) => { e.stopPropagation(); onToggleThinkingSelect(m.id); }}
                 >
-                    <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isThinkingSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                        {isThinkingSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                    <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isThinkingSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                        {isThinkingSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                     </div>
                 </div>
             )}
@@ -1801,19 +1833,25 @@ const MessageItem = React.memo(({
             </div>
         </div>
     ) : null;
-    const commonLayout = (content: React.ReactNode) => (
+    const senderNameAbovePsyche = !!(senderName && !isUser && isFirstInGroup && centerModules && thinkingChainNode);
+    const commonLayout = (content: React.ReactNode, constrainWidth = false) => (
         <>
             {!isUser && m.metadata?.innerVoice && <InnerVoiceBubble
                 voice={String(m.metadata.innerVoice)}
                 onSave={onSaveInnerVoice ? voice => onSaveInnerVoice(m.id, voice) : undefined}
             />}
             {timeDividerNode}
+            {/* 群聊：心象卡单独占一行时，发言人名跟到卡片上方，不然名字夹在卡片和气泡中间，看不出卡片是谁的 */}
+            {senderNameAbovePsyche && (
+                <div className="px-3"><span className="sully-chat-message-sender block text-[10px] text-slate-400 ml-[52px] mb-1">{senderName}</span></div>
+            )}
             {centerModules && thinkingChainNode && (
                 <div className="sully-chat-psyche-row px-3 flex justify-center">
                     <div className="w-[72%] max-w-[72%]">{thinkingChainNode}</div>
                 </div>
             )}
             <div data-selecting={selectionMode || undefined} className={[
+                themeScopeClass,
                 'sully-chat-message',
                 isUser
                     ? 'sully-chat-message-user justify-end'
@@ -1832,8 +1870,8 @@ const MessageItem = React.memo(({
             } as React.CSSProperties}>
                 {selectionMode && (
                     <div className="absolute left-3 top-1/2 -translate-y-1/2 cursor-pointer z-20" onClick={() => onToggleSelect(m.id)}>
-                        <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary border-primary' : 'border-slate-300 bg-white/80'}`}>
-                            {isSelected && <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
+                        <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${isSelected ? 'bg-primary-fill border-primary-fill' : 'border-slate-300 bg-white/80'}`}>
+                            {isSelected && <svg className="w-3 h-3 text-on-primary" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" /></svg>}
                         </div>
                     </div>
                 )}
@@ -1883,8 +1921,11 @@ const MessageItem = React.memo(({
                         } as React.CSSProperties}
                         {...interactionProps}
                     >
+                    {senderName && !isUser && isFirstInGroup && !senderNameAbovePsyche && (
+                        <span className="sully-chat-message-sender text-[10px] text-slate-400 ml-1 mb-1">{senderName}</span>
+                    )}
                     {!centerModules && thinkingChainNode}
-                    <div className={selectionMode ? 'pointer-events-none' : ''}>
+                    <div className={selectionMode ? 'pointer-events-none' : ''} style={constrainWidth ? { maxWidth: '100%' } : undefined}>
                         {<ChatCardSurface message={m}>{content}</ChatCardSurface>}
                     </div>
                     {/* 工具胶囊放在气泡列的正常文档流里，气泡下方的时间（absolute top-full）会自动排到它下面，两者不会叠在一起。 */}
@@ -1896,6 +1937,10 @@ const MessageItem = React.memo(({
                             <span className="min-w-0 break-words">调用了工具：{toolTrace}</span>
                         </div>
                     )}
+                    {/* 这一轮最后那次输出被输出上限截断（见 utils/outputLimit.ts）。多选时同工具胶囊一样让位。 */}
+                    {m.metadata?.outputLimitTruncated === true && !selectionMode && <OutputLimitNote hint={outputLimitTruncatedHint()} />}
+                    {/* 自定义 App 写进私聊的消息，入口登记了 openButton 才画（docs/custom-apps.md「写入」）。界面按钮，不是正文；多选时让位。 */}
+                    {!selectionMode && isCustomAppMessage(m) && m.metadata?.initiatedBy && <CustomAppChatOpenButton origin={m.metadata.initiatedBy} />}
                     {(showSendProgress || showBelowTimestamp) && (
                         <div className={`sully-chat-timestamp-slot absolute top-full ${isUser ? 'right-0' : 'left-0'} mt-0.5 px-1 flex items-center gap-1 text-[9px] text-slate-400/80 font-medium whitespace-nowrap pointer-events-none`}>
                             {showSendProgress && <ChatSendProgress phase={sendPhase!} />}
@@ -1919,6 +1964,9 @@ const MessageItem = React.memo(({
             </div>
         </>
     );
+
+    const customBody = renderCustomBody?.(m, { selectionMode });
+    if (customBody !== undefined) return commonLayout(customBody);
 
     // [New] Social Card Rendering
     // --- Chat Forward Card ---
@@ -2353,6 +2401,8 @@ const MessageItem = React.memo(({
         const roomInfo = { name: roomNameMap[md.room] || '彼方' };
         const activity: string = md.activity || '在彼方度过了一段时间。';
         const excerpts: string[] = Array.isArray(md.annotationExcerpts) ? md.annotationExcerpts : [];
+        const library = md.room === 'library' ? md as VRCardMeta : undefined;
+        const readingNotes = library?.readingTotalSegments !== undefined ? library.annotationRefs : undefined;
         const timeStr = new Date(m.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
         const sarNote: any = md.sarCabinetNote;
         if (sarNote?.id) {
@@ -2403,17 +2453,26 @@ const MessageItem = React.memo(({
                         <div className="flex-1 min-w-0">
                             <div className="text-[9px] tracking-[0.25em] text-indigo-300/80 font-bold uppercase">彼方 · 动态</div>
                             <div className="text-[12px] text-indigo-100 font-semibold truncate">{roomInfo.name}{md.novelTitle ? ` · 《${md.novelTitle}》` : ''}</div>
+                            {library && <div className="text-[10px] text-indigo-200/80">{libraryReadingProgress(library)}</div>}
                         </div>
                         <span className="text-[9px] text-indigo-300/60">{timeStr}</span>
                     </div>
                     {/* 活动播报 */}
                     <div className="px-3 py-2.5">
+                        {library && (library.readingSummary || library.readingExcerpt) && <p className="mb-2 text-[12px] leading-relaxed text-indigo-50">
+                            <span className="font-bold text-indigo-200">{library.readingSummary ? '本段梗概' : '已读片段节选'}</span>　{library.readingSummary || library.readingExcerpt}
+                        </p>}
                         <p className="text-[12.5px] leading-[1.5] text-indigo-50/95">
                             {md.userBoardPost
                                 ? activity
                                 : <><span className="font-bold text-amber-200">{charName || 'Ta'}</span> {activity}</>}
                         </p>
-                        {excerpts.length > 0 && (
+                        {readingNotes?.map((note, i) => <div key={note.id || i} className="mt-2 border-l-2 border-amber-300/50 pl-2 text-[11px] leading-relaxed">
+                            <span className="text-indigo-300">第 {note.segIdx + 1} 段{note.sourceQuote ? ' · 原文摘句' : note.segmentExcerpt ? ' · 同段节选' : ''}</span>
+                            {(note.sourceQuote || note.segmentExcerpt) && <blockquote className="text-indigo-100">{note.sourceQuote || note.segmentExcerpt}</blockquote>}
+                            <p className="text-amber-100/90">TA 的批注　{note.text}</p>
+                        </div>)}
+                        {!readingNotes && excerpts.length > 0 && (
                             <div className="mt-2 space-y-1">
                                 {excerpts.map((ex, i) => (
                                     <div key={i} className="text-[11px] leading-snug text-indigo-200/80 pl-2 border-l-2 border-amber-300/50">
@@ -2422,6 +2481,9 @@ const MessageItem = React.memo(({
                                 ))}
                             </div>
                         )}
+                        {onRestoreLibraryCard && !selectionMode && library?.novelId && library.readingTotalSegments === undefined && libraryReadingProgress(library) && <button type="button"
+                            className="mt-2 rounded-md border border-indigo-200/50 px-2 py-1 text-[11px] font-semibold text-indigo-100"
+                            onClick={e => { e.stopPropagation(); onRestoreLibraryCard(m); }}>从书库补回已读原文</button>}
                         {/* 留言簿：把角色在墙上留的原话也显示出来 */}
                         {md.privateWords && <blockquote className="mt-2 border-l-2 border-teal-200/50 pl-2 text-[12px] leading-relaxed text-indigo-50 whitespace-pre-wrap">{md.privateWords}</blockquote>}
                         {md.fishing?.sale && <React.Suspense fallback={null}><AivenFishSaleReceipt sale={md.fishing.sale} sellerName={charName || 'Ta'} sellerWords={md.fishing.sale.sellerWords}/></React.Suspense>}
@@ -2962,7 +3024,7 @@ const MessageItem = React.memo(({
             );
         }
         // 渲染逻辑抽到共享组件 components/chat/HtmlCard.tsx（群聊共用），行为不变
-        return commonLayout(<HtmlCard html={html} />);
+        return commonLayout(<HtmlCard html={html} cspImageUrls={customAppCardImageUrls(meta)} />);
     }
 
     if (m.type === 'friend_feed_share_card' && m.metadata?.friendFeedShare) {
@@ -3004,9 +3066,14 @@ const MessageItem = React.memo(({
 
     // --- Score Card Rendering (Songwriting & Quiz) ---
     if (m.type === 'score_card') {
+        const pack = stickerCard(m);
+        if (pack) return commonLayout(<div {...interactionProps}><StickerDeliveryCard card={pack}/></div>);
         let scoreData: any = null;
         try { scoreData = m.metadata?.scoreCard || JSON.parse(m.content); } catch {}
 
+        if (scoreData?.type === 'pet_postcard' || scoreData?.type === 'pet_view_card') {
+            return commonLayout(<PetChatCard data={scoreData} />, true);
+        }
         if (scoreData?.type === 'lifesim_reset_card') {
             return commonLayout(<LifeSimResetCardView card={scoreData} />);
         }
@@ -3291,7 +3358,7 @@ const MessageItem = React.memo(({
     if (m.type === 'emoji') {
         return commonLayout(
             m.content ? (
-                <EmojiImage value={m.content} className="sully-emoji-msg max-w-[var(--sully-emoji-size,96px)] max-h-[var(--sully-emoji-size,96px)] w-auto h-auto object-contain hover:scale-105 transition-transform drop-shadow-md active:scale-95" loading="lazy" decoding="async" />
+                <EmojiImage value={m.content} inMessage={!!onMediaLoad} eager={isLatestMessage} className="sully-emoji-msg max-w-[var(--sully-emoji-size,96px)] max-h-[var(--sully-emoji-size,96px)] w-auto h-auto object-contain hover:scale-105 transition-transform drop-shadow-md active:scale-95" loading={isLatestMessage ? 'eager' : 'lazy'} decoding="async" />
             ) : (
                 <div className="px-3 py-2 rounded-2xl bg-slate-100 text-slate-400 text-xs italic">[表情已丢失]</div>
             )
@@ -3304,6 +3371,7 @@ const MessageItem = React.memo(({
                 {m.content ? (
                     <ChatImage
                         value={m.content}
+                        inMessage={!!onMediaLoad}
                         selectionMode={selectionMode}
                         eager={isLatestMessage}
                         onLoad={() => onMediaLoad?.(m.id)}
@@ -3472,7 +3540,7 @@ const MessageItem = React.memo(({
 
             {/* Layer 2: Decoration Sticker (Custom Position) */}
             {styleConfig.decoration && (
-                <TokenImg
+                <ChatTokenImg
                     value={styleConfig.decoration}
                     className="absolute z-10 w-8 h-8 object-contain drop-shadow-sm pointer-events-none"
                     style={{
@@ -3492,8 +3560,8 @@ const MessageItem = React.memo(({
             {/* Layer 4: Text Content — shown when there's visible text after stripping voice tags */}
             {/* 外语语音消息把双语文字交给下方语音条渲染，顶部不再重复正文 */}
             {displayContent && !isForeignVoiceMsg && (
-            <ChatTranslationText className="relative z-10 text-[15px] leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] select-text" style={{ color: styleConfig.textColor }}
-                subtitle={showExpandedTranslation && translationStyle === 'subtitle' ? renderContent(langBContent) : undefined}>
+            <ChatTranslationText className="sully-chat-prose relative z-10 text-[15px] leading-relaxed whitespace-pre-wrap break-normal [overflow-wrap:anywhere] select-text" style={{ color: styleConfig.textColor }}
+                subtitle={showExpandedTranslation && translationStyle === 'subtitle' ? renderContent(langBContent) : undefined} subtitleScope={subtitleScope}>
                 {renderContent(displayContent)}
                 {showExpandedTranslation && translationStyle !== 'subtitle' && (
                     <div className="mt-2.5 pt-2 border-t border-current/15">
@@ -3678,8 +3746,9 @@ const MessageItem = React.memo(({
                                 style={{ background: vbBg || 'linear-gradient(135deg, rgba(0,0,0,0.03) 0%, rgba(0,0,0,0.06) 100%)', border: '1px solid rgba(0,0,0,0.05)' }}
                             >
                                 <button
-                                    aria-label={userVoice ? '查看语音条文字' : '播放语音条'}
-                                    onClick={(e) => { e.stopPropagation(); e.preventDefault(); if (userVoice) setShowVoiceText(v => !v); else onPlayVoice?.(m.id); }}
+                                    aria-label={userVoice || !onPlayVoice ? '查看语音条文字' : '播放语音条'}
+                                    // 没接语音播放的地方（群聊）点了改成看文字，不留一个点了没反应的按钮
+                                    onClick={(e) => { e.stopPropagation(); e.preventDefault(); if (userVoice || !onPlayVoice) setShowVoiceText(v => !v); else onPlayVoice(m.id); }}
                                     className="sully-voice-bar-button shrink-0 w-7 h-7 rounded-full flex items-center justify-center active:scale-[0.92] transition-transform"
                                     style={{ backgroundColor: vbBg ? 'rgba(255,255,255,0.25)' : 'rgba(148,163,184,0.2)' }}
                                 >
@@ -3726,6 +3795,10 @@ const MessageItem = React.memo(({
 }, (prev, next) => {
     return prev.msg.id === next.msg.id &&
            prev.msg.content === next.msg.content &&
+           (next.msg.type !== 'vr_card' || next.msg.metadata?.room !== 'library'
+                || (prev.msg.metadata === next.msg.metadata && prev.onRestoreLibraryCard === next.onRestoreLibraryCard)) &&
+           prev.msg.metadata?.scoreCard?.received === next.msg.metadata?.scoreCard?.received &&
+           prev.msg.metadata?.scoreCard?.items?.[0]?.url === next.msg.metadata?.scoreCard?.items?.[0]?.url &&
            // 可交互卡片的状态活在 metadata 里（生活记录卡确认/否决、转账卡收退款）。
            // 这里不深比整个 metadata（可能含大对象），只盯这几个会改变渲染的状态位——
            // 否则用户点了「确认」，DB 已更新、消息已重载，卡片却因 memo 判等而纹丝不动。
@@ -3740,6 +3813,7 @@ const MessageItem = React.memo(({
            prev.msg.metadata?.thinkingChainTranslation?.segments === next.msg.metadata?.thinkingChainTranslation?.segments &&
            prev.thinkingChainOptions === next.thinkingChainOptions &&
            prev.msg.metadata?.sarModuleSurface?.surface === next.msg.metadata?.sarModuleSurface?.surface &&
+           prev.msg.metadata?.outputLimitTruncated === next.msg.metadata?.outputLimitTruncated &&
            prev.isFirstInGroup === next.isFirstInGroup &&
            prev.isLastInGroup === next.isLastInGroup &&
            prev.activeTheme === next.activeTheme &&
@@ -3779,7 +3853,13 @@ const MessageItem = React.memo(({
            prev.voiceData?.originalText === next.voiceData?.originalText &&
            prev.msg.metadata?.userVoice === next.msg.metadata?.userVoice &&
            prev.voiceLoading === next.voiceLoading &&
-           prev.isVoicePlaying === next.isVoicePlaying;
+           prev.isVoicePlaying === next.isVoicePlaying &&
+           prev.themeScopeClass === next.themeScopeClass &&
+           prev.subtitleScope === next.subtitleScope &&
+           prev.senderName === next.senderName &&
+           prev.renderCustomBody === next.renderCustomBody &&
+           // 插槽内容由调用方画，这里不知道它读了消息的哪些字段（群红包的领取记录、到期判定），有插槽时按消息对象整体判等
+           (!next.renderCustomBody || prev.msg === next.msg);
 });
 
 // System-authored diary/settlement/call cards bypass the normal bubble layout.

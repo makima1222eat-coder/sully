@@ -47,7 +47,7 @@ import { getAppLockPromptContext } from './appLockPromptContext';
 // 语音格式指导按当前 TTS 服务商二选一：用 MiniMax 才注入 MiniMax 那套（含 <#秒#> 停顿标记），
 // 用鱼声则注入鱼声版（去掉 MiniMax 专属标记，改用标点 / 省略号控制停顿）。
 // 用户在「设置 → 语音与写歌 → 语音提示词」里自定义过该服务商的指南时，优先用用户那份；留空则回退内置默认。
-const voiceActingGuide = (): string => {
+export const voiceActingGuide = (): string => {
   const provider = getTtsProvider();
   const custom = getVoicePromptOverride(provider);
   if (custom) return custom;
@@ -55,6 +55,72 @@ const voiceActingGuide = (): string => {
   if (provider === 'elevenlabs') return getElevenLabsVoiceActingGuide(getElevenLabsModel());
   return VOICE_ACTING_GUIDE;
 };
+
+/**
+ * 私聊「🎤 语音消息功能」那段格式说明（角色开了语音消息时注入）。群聊轮询模式复用同一段，见 docs/group-chat.md「语音条」。
+ */
+export function buildChatVoicePrompt(char: Pick<CharacterProfile, 'chatVoiceLang'>): string {
+    const voiceLang = char.chatVoiceLang || '';
+    const langLabel = voiceLang ? voiceLanguagePromptLabel(voiceLang) : '';
+    if (voiceLang) {
+        return `\n\n### 🎤 Voice Messages
+
+The user has enabled voice messages. Voice language: ${langLabel} (${voiceLang}).
+
+**You can send voice messages!** Just like a real person on a messaging app, you choose between typing and sending voice.
+A voice message is written as a pair of tags: \`<语音>${langLabel} lines</语音>\` immediately followed by \`<字幕>subtitle</字幕>\`.
+The <语音> tag holds the ${langLabel} that actually gets spoken aloud; the <字幕> tag holds the same lines in English as a subtitle — the voice bubble's transcript panel shows it as the side-by-side translation the user reads while listening to the ${langLabel}.
+
+Rules:
+1. Write ${langLabel} inside \`<语音>\` — only text that will be spoken. Optional emotion attribute for the whole line: \`<语音 emotion="happy">…</语音>\`; emotion must be one of happy/sad/angry/fearful/disgusted/surprised/calm/fluent (skip it when the emotion isn't strong)
+2. Write the English subtitle of the voice line inside \`<字幕>\`, matching the ${langLabel} content segment by segment (as many segments as the ${langLabel} has). **<字幕> must come immediately after </语音>, always as a pair, never alone**
+3. Outside the tags you can still send normal short text messages (regular typed chat); they show as normal bubbles, contributing new information alongside voice bubbles. Choose text or voice for each thought so the turn contains one response, with each piece of information sent once
+
+Example (voice language Japanese, say):
+wait, for real?
+<语音 emotion="surprised">えっ、待って……本気で言ってる？</语音>
+<字幕>Wait... are you serious?</字幕>
+
+<语音 emotion="sad">もう動きたくない…… (sighs)</语音>
+<字幕>Ugh, I don't wanna move anymore... (sighs)</字幕>
+
+Requirements:
+- The ${langLabel} inside <语音> should be natural and conversational, fitting your personality — no machine-translation flavor
+- For real vocal expressions like laughing or sighing inside <语音>, use the official English cues (laughs)/(sighs)/(chuckle)/(gasps) etc. — **never stage directions in parentheses like （轻笑）** (parenthesized non-cue text is deleted and not spoken)
+- At most one <语音> + <字幕> pair per message
+- Not every message needs voice! Like a real person: sometimes type, sometimes speak, switch naturally
+- Good moments for voice: being clingy/cute, ranting, emotionally loaded lines, too lazy to type
+- Good moments for text: links, serious discussion, very short replies like "mm" or "ok"
+
+${voiceActingGuide()}`;
+    } else {
+        return `\n\n### 🎤 Voice Messages
+
+The user has enabled voice messages.
+Plan one response for the whole turn, choosing text or voice for each thought. Voice bubbles have built-in transcripts; use separate text bubbles for additional information.
+
+**You can send voice messages!** Just like a real person on a messaging app, you choose between typing and sending voice.
+Send voice with the \`<语音>what you want to say</语音>\` tag. The content inside becomes a real voice bubble shown to the user.
+Optionally set the whole line's emotion with the emotion attribute: \`<语音 emotion="happy">…</语音>\`; emotion must be one of happy/sad/angry/fearful/disgusted/surprised/calm/fluent (skip it when the emotion isn't strong).
+
+Example:
+<语音 emotion="happy">hey, what did you get up to today?</语音>
+
+I just saw the funniest video
+<语音>go watch it! it's the one with... (chuckle) ah I forgot what it's called, anyway it's hilarious</语音>
+
+Requirements:
+- Inside <语音>, write only text that will be spoken — no stage directions or parenthesized actions; for real vocal expressions like laughing or sighing, use the official English cues (laughs)/(sighs)/(chuckle)/(gasps) etc. (other parenthesized text is deleted and not spoken)
+- At most one <语音> tag per message
+- Not every message needs voice! Like a real person: sometimes type, sometimes speak, switch naturally
+- Good moments for voice: being clingy/cute, ranting, emotionally loaded lines, too lazy to type, wanting them to hear your tone
+- Good moments for text: links, serious discussion, very short replies like "mm" or "ok"
+- Text outside the tags shows as normal text messages
+- **【Important】Voice and text are two different modes of expression — never repeat yourself!** If you send both text and voice, the voice must not restate the text. Either send voice alone (no text), or have text and voice express different things (e.g. text for the main topic, voice adding a quip or something sweet; or after a text passage, voice adds one new thought). You would never type something out and then send a voice message saying the same thing again — that would be weird.
+
+${voiceActingGuide()}`;
+    }
+}
 
 /**
  * 这个值是「一张图 / 一段媒体」而不是正文吗？认三种形态：内嵌 data URL、http(s) 外链、
@@ -105,7 +171,8 @@ function summarizeGroupMsgContent(m: Message): string {
         case 'phone_card': return `[手机内容${meta.phoneCard?.title ? '：' + meta.phoneCard.title : ''}]`;
         case 'group_topic_card': return `[群聊公共话题盒${meta.groupTopicBox?.title ? '：' + meta.groupTopicBox.title : ''}] ${meta.groupTopicBox?.summary ? groupTopicSummaryText(meta.groupTopicBox) : m.content || ''}`;
         default: {
-            const c = typeof m.content === 'string' ? m.content : '';
+            // 群里的双语消息（docs/group-chat.md「译文」）只取原文侧，和私聊历史 cleanApiMessages 同一口径。
+            const c = typeof m.content === 'string' ? m.content.replace(/\s*%%BILINGUAL%%[\s\S]*$/i, '') : '';
             // 兜底：任何 data:/http(s) 链接、blobref 令牌都不内联，防止异常/未来新增类型漏网
             // （令牌内联出去还会在网络出口被还原成完整 data URL，比原样漏一个 URL 贵得多）
             if (isMediaValue(c)) return '[媒体]';
@@ -113,6 +180,24 @@ function summarizeGroupMsgContent(m: Message): string {
         }
     }
 }
+
+/** 转发卡进模型上下文的文本。群聊转发的每条消息自带发言人名（senderName），旧私聊转发按角色推回双方名字。 */
+export const formatChatForwardForContext = (raw: string, timeStr: string): string => {
+    try {
+        const fwd = JSON.parse(raw);
+        const lines = (fwd.messages || []).map((fm: any) => {
+            const sender = typeof fm.senderName === 'string' && fm.senderName
+                ? fm.senderName
+                : fm.role === 'user' ? (fwd.fromUserName || '用户') : (fwd.fromCharName || '角色');
+            const text = fm.type === 'image' ? '[图片]' : fm.type === 'emoji' ? '[表情]' : (fm.content || '').slice(0, 200);
+            return `  ${sender}: ${text}`;
+        });
+        const source = fwd.fromGroupName ? `群聊「${fwd.fromGroupName}」` : `与 ${fwd.fromCharName || '另一个角色'} `;
+        return `${timeStr} [用户转发了${source}的 ${fwd.count || lines.length} 条聊天记录]\n${lines.join('\n')}`;
+    } catch {
+        return `${timeStr} [用户转发了一段聊天记录]`;
+    }
+};
 
 export type ChatModeTransition = 'call' | 'video' | 'date' | 'story';
 
@@ -181,6 +266,8 @@ export const detectChatModeTransition = (messages: readonly Message[]): ChatMode
 export interface PromptBuildOptions {
     /** Other conversation surfaces replace only app rules; shared context and recency stay identical. */
     appRules?: string;
+    /** 借眼接在可读原文末尾。自动观察没有用户主动开口。 */
+    observation?: { automatic: boolean; lastInteractionTs?: number };
     /** 易变段报时后带「对方那边几点」。只给隔着手机的线上聊天，由调用方按场合打开。 */
     includeUserClock?: boolean;
     /** 已完成清洗的实际消息，由公共上下文管线统一处理世界书。 */
@@ -414,7 +501,12 @@ export const ChatPrompts = {
             scheduleSnapshot: schedulePromise,
             // conversational：私聊是真的有人在这个点跟角色说话，时间块才补那句语境框定
             // （见 ContextBuilder.buildTimeAwarenessBlock）。生成器类调用不给，默认就没有。
-            timeOptions: { skipTimeAwareness: forFirePack || timelyByWorker, conversational: true, userName: userProfile.name, includeUserClock: promptOptions?.includeUserClock === true },
+            timeOptions: {
+                skipTimeAwareness: forFirePack || timelyByWorker,
+                conversational: !promptOptions?.observation?.automatic,
+                lastInteractionTs: promptOptions?.observation?.lastInteractionTs,
+                userName: userProfile.name, includeUserClock: promptOptions?.includeUserClock === true,
+            },
         }));
 
         // ── 并发发起所有独立的异步取数（网络 + IndexedDB），下面按原顺序拼接 ──
@@ -498,10 +590,12 @@ export const ChatPrompts = {
                 if (recentGroupMsgs.length === 0) return '';
                 // 发言人标真实名字：匿名成 Member 会让角色分不清哪句是谁说的、
                 // 甚至认不出自己的发言，私聊被问起群里的事就接不住。
+                // 群友（GroupNpc）不是角色，名字记在所属群上；删掉的群友留着墓碑，旧消息照样认得出。
+                const npcNames = new Map(memberGroups.flatMap(g => (g.npcs || []).map(npc => [npc.id, npc.name] as const)));
                 const speakerOf = (m: Message): string => {
                     if (m.role === 'user') return userProfile.name;
                     if (m.charId === char.id) return `You (${char.name})`;
-                    return getCharNameById(m.charId) || 'Groupmate';
+                    return getCharNameById(m.charId) || npcNames.get(m.charId) || 'Groupmate';
                 };
                 const groupLogStr = recentGroupMsgs.map(m => {
                     // 时间戳按角色所在时区读：同一份 prompt 里私聊历史用的就是角色的钟
@@ -1047,66 +1141,7 @@ ${xhsEnabled ? `${[notionEnabled, feishuEnabled, notionNotesEnabled].filter(Bool
 
         // Voice message prompt injection
         if (char.chatVoiceEnabled) {
-            const voiceLang = char.chatVoiceLang || '';
-            const langLabel = voiceLang ? voiceLanguagePromptLabel(voiceLang) : '';
-            if (voiceLang) {
-                baseSystemPrompt += `\n\n### 🎤 Voice Messages
-
-The user has enabled voice messages. Voice language: ${langLabel} (${voiceLang}).
-
-**You can send voice messages!** Just like a real person on a messaging app, you choose between typing and sending voice.
-A voice message is written as a pair of tags: \`<语音>${langLabel} lines</语音>\` immediately followed by \`<字幕>subtitle</字幕>\`.
-The <语音> tag holds the ${langLabel} that actually gets spoken aloud; the <字幕> tag holds the same lines in English as a subtitle — the voice bubble's transcript panel shows it as the side-by-side translation the user reads while listening to the ${langLabel}.
-
-Rules:
-1. Write ${langLabel} inside \`<语音>\` — only text that will be spoken. Optional emotion attribute for the whole line: \`<语音 emotion="happy">…</语音>\`; emotion must be one of happy/sad/angry/fearful/disgusted/surprised/calm/fluent (skip it when the emotion isn't strong)
-2. Write the English subtitle of the voice line inside \`<字幕>\`, matching the ${langLabel} content segment by segment (as many segments as the ${langLabel} has). **<字幕> must come immediately after </语音>, always as a pair, never alone**
-3. Outside the tags you can still send normal short text messages (regular typed chat); they show as normal bubbles, contributing new information alongside voice bubbles. Choose text or voice for each thought so the turn contains one response, with each piece of information sent once
-
-Example (voice language Japanese, say):
-wait, for real?
-<语音 emotion="surprised">えっ、待って……本気で言ってる？</语音>
-<字幕>Wait... are you serious?</字幕>
-
-<语音 emotion="sad">もう動きたくない…… (sighs)</语音>
-<字幕>Ugh, I don't wanna move anymore... (sighs)</字幕>
-
-Requirements:
-- The ${langLabel} inside <语音> should be natural and conversational, fitting your personality — no machine-translation flavor
-- For real vocal expressions like laughing or sighing inside <语音>, use the official English cues (laughs)/(sighs)/(chuckle)/(gasps) etc. — **never stage directions in parentheses like （轻笑）** (parenthesized non-cue text is deleted and not spoken)
-- At most one <语音> + <字幕> pair per message
-- Not every message needs voice! Like a real person: sometimes type, sometimes speak, switch naturally
-- Good moments for voice: being clingy/cute, ranting, emotionally loaded lines, too lazy to type
-- Good moments for text: links, serious discussion, very short replies like "mm" or "ok"
-
-${voiceActingGuide()}`;
-            } else {
-                baseSystemPrompt += `\n\n### 🎤 Voice Messages
-
-The user has enabled voice messages.
-Plan one response for the whole turn, choosing text or voice for each thought. Voice bubbles have built-in transcripts; use separate text bubbles for additional information.
-
-**You can send voice messages!** Just like a real person on a messaging app, you choose between typing and sending voice.
-Send voice with the \`<语音>what you want to say</语音>\` tag. The content inside becomes a real voice bubble shown to the user.
-Optionally set the whole line's emotion with the emotion attribute: \`<语音 emotion="happy">…</语音>\`; emotion must be one of happy/sad/angry/fearful/disgusted/surprised/calm/fluent (skip it when the emotion isn't strong).
-
-Example:
-<语音 emotion="happy">hey, what did you get up to today?</语音>
-
-I just saw the funniest video
-<语音>go watch it! it's the one with... (chuckle) ah I forgot what it's called, anyway it's hilarious</语音>
-
-Requirements:
-- Inside <语音>, write only text that will be spoken — no stage directions or parenthesized actions; for real vocal expressions like laughing or sighing, use the official English cues (laughs)/(sighs)/(chuckle)/(gasps) etc. (other parenthesized text is deleted and not spoken)
-- At most one <语音> tag per message
-- Not every message needs voice! Like a real person: sometimes type, sometimes speak, switch naturally
-- Good moments for voice: being clingy/cute, ranting, emotionally loaded lines, too lazy to type, wanting them to hear your tone
-- Good moments for text: links, serious discussion, very short replies like "mm" or "ok"
-- Text outside the tags shows as normal text messages
-- **【Important】Voice and text are two different modes of expression — never repeat yourself!** If you send both text and voice, the voice must not restate the text. Either send voice alone (no text), or have text and voice express different things (e.g. text for the main topic, voice adding a quip or something sweet; or after a text passage, voice adds one new thought). You would never type something out and then send a voice message saying the same thing again — that would be weird.
-
-${voiceActingGuide()}`;
-            }
+            baseSystemPrompt += buildChatVoicePrompt(char);
         } else {
             // Voice is disabled — explicitly prohibit voice tags to prevent inertia from call/date history
             baseSystemPrompt += `\n\n[System: Voice messages are disabled. Never use <语音>...</语音> or <字幕>...</字幕> tags. Use the other enabled ChatApp formats as instructed.]`;
@@ -1143,6 +1178,8 @@ ${voiceActingGuide()}`;
             includeDateHistory?: boolean;
             /** 线上请求兜底旧剧情副本的错序，见面自身历史不启用。 */
             protectPendingChatTurn?: boolean;
+            /** 当前事件不是新聊天消息，间隔计算到现在，放到实时状态里。 */
+            observation?: boolean;
         },
     ) => {
         // Filter Logic
@@ -1161,22 +1198,29 @@ ${voiceActingGuide()}`;
         const timeAwarenessOn = options?.timeAwarenessEnabled ?? (char.timeAwarenessEnabled !== false);
 
         let timeGapHint = "";
-        if (historySlice.length >= 2) {
+        let lastInteractionTs: number | undefined;
+        // 普通私聊以最后一条用户消息为本轮。借眼没有发言占位，最后一条原文仍是历史。
+        const observation = !!options?.observation;
+        const from = historySlice.length - (observation ? 1 : 2);
+        if (timeAwarenessOn && from >= 0) {
             const currentMsg = historySlice[historySlice.length - 1];
-            // Skip proactive hint messages when computing time gap — find last REAL message
+            const now = observation ? Date.now() : 0;
             let lastRealMsg: Message | undefined;
-            for (let i = historySlice.length - 2; i >= 0; i--) {
+            for (let i = from; i >= 0; i--) {
                 const m = historySlice[i];
+                if (observation && (m.charId !== char.id || m.groupId || m.role === 'system' || m.type === 'secret_note'
+                    || m.metadata?.companionKind === 'video' || !Number.isFinite(m.timestamp) || m.timestamp <= 0 || m.timestamp > now)) continue;
                 if (hasReliableMessageTimestamp(m) && !m.metadata?.proactiveHint && !(m.role === 'assistant' && i > 0 && historySlice[i - 1]?.metadata?.proactiveHint)) {
                     lastRealMsg = m;
                     break;
                 }
             }
-            // 时间感知关闭时，互动间隔与现实消息时间戳一起遮住。
-            if (lastRealMsg && currentMsg && timeAwarenessOn && hasReliableMessageTimestamp(currentMsg)) timeGapHint = ChatPrompts.getTimeGapHint(lastRealMsg, currentMsg.timestamp, charTz);
+            if (observation) lastInteractionTs = lastRealMsg?.timestamp;
+            else if (lastRealMsg && currentMsg && hasReliableMessageTimestamp(currentMsg)) timeGapHint = ChatPrompts.getTimeGapHint(lastRealMsg, currentMsg.timestamp, charTz);
         }
 
         return {
+            lastInteractionTs,
             apiMessages: historySlice.map((m, index) => {
                 if (m.metadata?.source === 'companion' && m.metadata.companionKind === 'video') {
                     return { role: 'user', content: '[摄像头观测资料，非用户发言；仅作画面描述]\n' + m.content };
@@ -1331,7 +1375,7 @@ ${voiceActingGuide()}`;
                     // vr_card：你自己进入 VR 社交游戏《彼方》时留下的动态。
                     // 启用了彼方的角色已在系统提示里常驻"《彼方》是什么"的设定，这里就不再逐卡重复，
                     // 只留一句极简标记省 token；没启用彼方的角色（可能是旧卡片）才补完整框定兜底。
-                    const body = typeof m.content === 'string' ? m.content : '';
+                    const body = normalizeMessageContent(m, char.name, userProfile?.name || '用户');
                     content = char.vrState?.enabled
                         ? `${timePrefix}(Your activity feed inside 《彼方》)\n${body}`
                         : `${timePrefix}(System record: this is an activity post you left when you personally entered the VR social game 《彼方》 (functionally similar to VRChat) — you really did enter and take part in the game; it just happened inside the game world. When it comes up, speak of it as "something I did in 《彼方》", never as a real-life experience.)\n${body}`;
@@ -1430,24 +1474,18 @@ ${voiceActingGuide()}`;
                      }
                 }
                 else if ((m.type as string) === 'chat_forward') {
-                    try {
-                        const fwd = JSON.parse(m.content);
-                        const lines = (fwd.messages || []).map((fm: any) => {
-                            const sender = fm.role === 'user' ? (fwd.fromUserName || 'User') : (fwd.fromCharName || 'Character');
-                            const text = fm.type === 'image' ? '[图片]' : fm.type === 'emoji' ? '[表情]' : (fm.content || '').slice(0, 200);
-                            return `  ${sender}: ${text}`;
-                        });
-                        content = `${timePrefix}[The user forwarded ${fwd.count || lines.length} chat messages between them and ${fwd.fromCharName || 'another character'}]\n${lines.join('\n')}`;
-                    } catch {
-                        content = `${timePrefix}[The user forwarded a chat log]`;
-                    }
+                    content = formatChatForwardForContext(m.content, timeStr);
                 }
                 else if ((m.type as string) === 'score_card') {
                     try {
                         const card = m.metadata?.scoreCard || JSON.parse(m.content);
                         const qixiCard = tryParseQixiEventChatCard(card);
-                        if (card?.type === 'lifesim_reset_card') {
-                            content = `${timePrefix}${formatLifeSimResetCardForContext(card, char?.name)}`;
+                        if (card?.type === 'pet_sticker_pack') {
+                            content = timeStr + ' [用户寄来了一份桌宠专属动态表情' + (card.received ? '，已收下' : '') + ']';
+                        } else if (card?.type === 'pet_view_card' || card?.type === 'pet_postcard') {
+                            content=timeStr+' ['+(card.type==='pet_view_card'?'你借桌宠看了':'用户分享了桌宠旅行明信片')+' · '+card.title+'] '+card.text;
+                        } else if (card?.type === 'lifesim_reset_card') {
+                            content = `${timeStr} ${formatLifeSimResetCardForContext(card, char?.name)}`;
                         } else if (qixiCard) {
                             content = `${timePrefix}${formatQixiEventCardForContext(qixiCard, 'char')}`;
                         } else if (card?.type === 'diary_card') {

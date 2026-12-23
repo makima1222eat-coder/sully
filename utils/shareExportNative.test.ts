@@ -51,9 +51,22 @@ describe('native binary share files', () => {
         await beforeRestart;
     });
 
-    it('does not count cancelled, failed, unrelated, or superseded shares as backups', async () => {
+    it('counts a restored system backup even when the recreated plugin reports Share canceled', () => {
         localStorage.setItem(ANDROID_BACKUP_SHARE_KEY, String(Date.now()));
         handleRestoredBackupShare({ ...restored, success: false, error: { message: 'Share canceled' } });
+        expect(getBackupReminderState().lastBackupAt).toBeGreaterThan(0);
+        expect(shouldShowBackupReminder()).toBe(false);
+    });
+
+    it('counts a system backup once the share sheet opened, even if it reports Share canceled; other files stay cancelled', async () => {
+        mocks.share.mockRejectedValue(new Error('Share canceled'));
+        expect(await shareOrDownloadBlob({ blob: new Blob(['model']), fileName: 'models.zip' })).toBe('cancelled');
+        expect(await shareOrDownloadBlob({ blob: new Blob(['zip']), fileName: 'backup.zip', systemBackup: true })).toBe('shared');
+    });
+
+    it('does not count failed, unrelated, or superseded shares as backups', async () => {
+        localStorage.setItem(ANDROID_BACKUP_SHARE_KEY, String(Date.now()));
+        handleRestoredBackupShare({ ...restored, success: false, error: { message: 'No Activity found' } });
         handleRestoredBackupShare(restored);
         expect(getBackupReminderState().lastBackupAt).toBe(0);
 
@@ -106,5 +119,15 @@ describe('native binary share files', () => {
         mocks.write.mockRejectedValue(new Error('disk full'));
         await expect(shareOrDownloadBlob({ blob: new Blob(['png']), fileName: '分享.png' })).rejects.toThrow('disk full');
         expect(mocks.share).not.toHaveBeenCalled();
+    });
+    it('调用方声明自己提示失败时，分享出错只记警告、照常抛给调用方；没声明的照旧进「查看报错」', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        mocks.write.mockRejectedValue(new Error('disk full'));
+        await expect(shareOrDownloadBlob({ blob: new Blob(['png']), fileName: '分享.png', handlesFailure: true })).rejects.toThrow('disk full');
+        expect(error).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledWith('Native Blob Share Error', expect.any(Error));
+        await expect(shareOrDownloadBlob({ blob: new Blob(['png']), fileName: '分享.png' })).rejects.toThrow('disk full');
+        expect(error).toHaveBeenCalledWith('Native Blob Share Error', expect.any(Error));
     });
 });

@@ -20,4 +20,4 @@ export const TIME_FRAMING_CONVERSATIONAL = 'Time is the backdrop you are in righ
  * 报时那一行末尾的时间观念提示。前台 ContextBuilder 的时间块和 worker 的即时对话
  * 时效块都接在「现在是 ……。」后面，共用这一份，两条路上的报时一字不差。
  */
-export const TIME_AWARENESS_NOTE = '请据此自然地拥有真实的时间观念（早晚作息、工作日/周末、距离上次互动多久等），不要凭空假设时间。';
+export const TIME_AWARENESS_NOTE = 'Carry a natural, real sense of time accordingly (daily rhythm, weekday/weekend, how long since you last talked, etc.) — never assume a time out of thin air.';

@@ -49,6 +49,8 @@ App 图标占 1 × 1。组件的可选尺寸登记在 `utils/launcherWidgetKinds
 
 组件在自己占据的格子里，按所选宽高比显示，与同一行的图标顶边对齐，水平方向居中。以 4 × 2 日程卡为例，卡面宽度是高度的两倍。切全屏后，多出的高度分在页边和各行之间；屏幕较矮时，卡片等比缩小。删除角标跟着卡面右上角，拖动和碰撞仍按完整占格计算，落点虚线显示放下后的卡面大小。
 
+自定义 App 自带的组件例外：下面要写一行 App 的名字，和同一行图标的名字对齐，所以卡面从格子顶上画到最后一行图标的底边，宽按宽高比取、不超过占格宽。高度按占格高、行数和网格行距算，行距写在 `.launcher-grid` 的 `--launcher-row-gap` 里（特殊皮肤的组件页在 `components/os/specialHomePages.css` 里改的也是这个变量），图标边长取 `utils/appIconMetrics.ts`。改网格行距要改变量，不能只改 `row-gap`。
+
 哪些组件「当前可用」由 `availableLauncherWidgets` 决定。默认实例：时钟、角色卡、日程、月历默认可用；正在播放看 `launcherMusicVisible`（没设置时算开着）；三张装饰图看 `launcherWidgets` 对应槽位里有没有图；再去掉 `launcherRemovedWidgets` 里列出的。之后按对象键的顺序接上 `launcherWidgetInstances` 里带 `#`、种类认识的实例。种类不认识的实例（比如模板被删了，或者来自别的构建）不算可用。不可用的组件不渲染、不占格。
 
 ## 一个方向的布局是怎么得出来的
@@ -79,6 +81,8 @@ App 图标占 1 × 1。组件的可选尺寸登记在 `utils/launcherWidgetKinds
 
 长按任意图标、组件或底栏图标约半秒进入整理模式，同时开始拖这一项；长按翻页区里没有图标和组件的空白处（包括组件占格中露在卡面外的壁纸）也会进入，只是手里不拖东西（底栏、面板和弹窗里的空白不算）。按下后手指移动超过一点点就算翻页滑动，不会进入。整理期间点图标不会打开 App，点组件打开它的设置面板；右上角的「完成」退出，左上角的加号打开组件库。
 
+退出分两种：长按某一项进入、并且这一下拖开了，松手放下（或弹回）后自动退出，这是「挪一个图标」的快捷用法；长按空白进入的，或者长按某一项后没拖开就松手的，留在整理模式里，直到点「完成」。自动退出和点「完成」走同一个收尾（去空页、上报），只是推迟到放下之后的下一次渲染再做，让这次放下刚写的布局和底栏先进 state，收尾时的保存和底栏对齐读到的才是新值。
+
 整理期间顶部的状态栏隐藏，加号和「完成」占的就是状态栏那一行，网格不往下挪：进出整理时格子大小不变，画面不会抽一下。只有状态栏收进安全区的两档（紧凑、隐藏）里那一行不够高，网格才往下让出按钮的高度。
 
 整理期间照样能左右划着翻页，和 iOS 一样靠「按住多久」区分拖和划：
@@ -100,7 +104,27 @@ App 图标占 1 × 1。组件的可选尺寸登记在 `utils/launcherWidgetKinds
 
 整理期间页号保持不变：某一页被拖空了也留着，点「完成」时才去掉空页、页号前移（`compactLayoutPages`）。这样拖动途中页码不会突然错位。
 
-底栏图标只能在底栏内部排序，拖到另一个底栏图标上就插到那个位置，存在 `launcherDockOrder`。底栏和网格之间不能互拖。
+底栏在下一节单独讲。
+
+## 底栏
+
+底栏最多放 4 个 App（`DOCK_CAPACITY`），存在 `launcherDockOrder`，不进坐标网格。没存过时是默认的聊天、群聊、Spark、设置（`DOCK_APPS`）；存过就照存的来，可以少于 4 个，拖空了也行，空底栏保留一个图标高的空栏，整理时能把 App 拖回来。内置 App 和自定义 App 都能放进底栏，组件不能。网格上的 App 就是全部 App 去掉底栏里的那些（`resolveDockApps` 算出底栏，`apps/Launcher.tsx` 的 `gridAppIds` 再减掉它们）。
+
+整理模式里的三种拖法，纯函数在 `utils/launcherLayout.ts`：
+
+| 从哪拖到哪 | 规则 |
+|---|---|
+| 底栏 → 底栏 | 落在另一个底栏图标上，插到它的位置 |
+| 网格 → 底栏（`moveAppToDock`） | 底栏没满：按指针横坐标插进去，整条底栏显示虚线框。底栏满了：落在哪个底栏图标上就和它互换，换下来的 App 回到被拖 App 原来的格子；落在图标之间算放不下 |
+| 底栏 → 网格（`moveAppFromDock`） | 目标格子空着就放下；压着一个 App 图标就互换，那个图标进底栏、顶替原来的位置；压到组件、越界算放不下 |
+
+满了互换而不是像 iPhone 那样拒收：网格里图标压图标本来就是互换，底栏沿用同一种手感，一步就能把某个 App 换上去。
+
+App 跨底栏和网格时，底栏和当前方向的布局在同一次 `updateTheme` 里写。另一个方向的布局不动：进了底栏的 App 在那边成了看不见的条目，坐标原样留着；回到网格时优先回到原来的格子（规则同「保存时写哪些字段」）。
+
+**看不见的底栏成员。** 存着的 App 在当前环境看不见时（自定义 App 的安装列表还没读出来、停用了，iOS 包里没有的 App），底栏不显示它、也不占位，保存时用 `keepHiddenEntries` 放回存储里的原位。存储里能显示的超过 4 个时（比如看不见的 App 又回来了）只显示前 4 个，多出来的回到网格的第一个空位，下次保存底栏时从存储里去掉。
+
+**和旧版本代码共用数据。** 同网址的另一条版本通道里，旧代码只认默认四个：它的底栏总是那四个（存储里缺的补在后面），网格也总是扣掉那四个。所以在新版本把设置拖到网格上、把音乐拖进底栏，回到旧版本时设置仍在底栏、音乐仍在网格，不会有 App 两边都找不到；但在旧版本里给底栏排序，会把底栏写回默认四个。
 
 整理期间还能管组件本身，这几个操作都在 [`launcher-widgets.md`](./launcher-widgets.md) 里讲规则，这里只说它们怎么落到布局上：
 
@@ -131,19 +155,25 @@ App 图标占 1 × 1。组件的可选尺寸登记在 `utils/launcherWidgetKinds
 
 ## 自定义 App
 
-用户从应用管理装的自定义 App（[`custom-apps.md`](./custom-apps.md)），没停用的在网格里各占一格，条目 id 是 `capp:` 加包标识（`CUSTOM_APP_ENTRY_PREFIX`）。它们和内置 App 一样是 1 × 1 的图标，走同一套归一化、拖动和保存，不进底栏。`apps/Launcher.tsx` 把它们接在 `gridAppIds` 末尾，新装的按安装先后补到第一个空位。
+用户从应用管理装的自定义 App（[`custom-apps.md`](./custom-apps.md)），没停用的在网格里各占一格，条目 id 是 `capp:` 加包标识（`CUSTOM_APP_ENTRY_PREFIX`）。它们和内置 App 一样是 1 × 1 的图标，走同一套归一化、拖动和保存，也能拖进底栏（见「底栏」）。`apps/Launcher.tsx` 把它们接在 `gridAppIds` 末尾，新装的按安装先后补到第一个空位。
 
 - **看不见的时候坐标原样留着。** 安装列表是异步读出来的（`utils/customApps/installed.ts`），桌面首帧还没有它们；停用的 App 不显示；卸载后再装回来要回到原来的格子。这三种情况下 `capp:` 条目都不在当前可用的 id 里，靠 `mergeLayoutForSave` 把看不见的条目原样写回。这一条对自定义 App 是硬依赖，`utils/launcherLayout.test.ts` 的「自定义 App 的条目」钉着。卸载不清布局里的条目。
 - **外观预设和美化分享不带 `capp:` 条目。** 布局存在主题里，原样分享出去等于告诉别人自己装了哪些 App。往外走的预设都经过 `exportAppearancePreset` 或 `selectBeautyShareContents`，两处都用 `withoutCustomAppEntries` 去掉两个方向布局和 `launcherAppOrder`、`launcherDockOrder` 里的 `capp:` 条目。本机保存的预设、各种备份照常带。
 - **应用别人的预设不丢自己的位置。** 预设里夹带的 `capp:` 条目不认（同样经过 `selectBeautyShareContents`）。换桌面布局时 `mergeAppliedTheme` 用 `carryCustomAppEntries` 把本机布局里的 `capp:` 条目接在预设布局后面：预设的条目先占位，自定义 App 原来的格子空着就回去，被占了补到第一个空位。预设在某个方向没存布局时，那个方向照旧从旧字段推，自定义 App 按顺序补在末尾，原来的坐标不留。
 - 图标用包里的图（只认 `data:image/` 开头的内嵌位图），没有就用名字首字，外形和内置 App 一样，由 `components/os/AppIcon.tsx` 的 `customAppIcon` 画。用户给内置 App 换图标的 `customIcons` 不管它们；自定义 App 的图标在应用管理里换，换完存在 App 自己那一行的 `icon` 里。
 - 手游、电子宠物、陪伴、家常这几套皮肤读的是内置 App 清单，没有自定义 App 的图标。美化分享的静态预览也不画本机装的 App。
+- **App 自带的组件**（`widget:capp:<包标识>:<组件 id>#<后缀>`，见 [`custom-apps.md`](./custom-apps.md)「桌面组件」）是组件实例，但有一种别的条目没有的结局：会被主动从存储里删掉。
+  - **主动删的时机**：App 卸载时删掉它的全部组件，包更新后删掉不再登记的那些，套用外观预设和恢复备份时删掉没主人的（App 不在本机、或不再登记这个组件）。实例表、两个方向的布局、特殊皮肤组件页一起删，别的条目原样、顺序不变（`removeWidgetEntriesPatch`）。
+  - **和「保存时原样带回看不见的条目」的关系**：那条管的是当下看不见、以后还会回来的条目，比如已装列表还没读出来、换到 iOS 包里看不到的 App。App 组件在已装列表没读出来时同样当看不见的条目原样留着，绝不在渲染、保存布局时因为「列表里没有」就删；只有上面那几个时机，在确定 App 的状态之后才删。
+  - **停用、在这台设备上打不开**的 App 的组件不算看不见：种类表照样收它们（只是不进组件库），原位画占位、占着格子。
+  - 导出、分享时连实例一起去掉；外来的预设进本机时也去掉。套用预设时本机的 `capp:` 图标接回，App 组件照预设里存的那份。
 
 ## 不在这个模型里的东西
 
-- **底栏**：仍是 `launcherDockOrder`，只能在底栏内排序。
+- **底栏**：存在 `launcherDockOrder`，见上文「底栏」。
 - **自由贴纸**（`desktopDecorations`）：一层叠在网格上的装饰，按百分比定位在第 3 页（页号 2）的网格上；页数不足 3 页时叠在最后一页。
-- **其他四套皮肤的主屏**：手游、电子宠物、家常、陪伴各自渲染自己的主屏，不读这份布局。动森皮肤和默认皮肤共用这套网格。
+- **特殊主题主屏**：居家、手游、电子宠物和陪伴各自绘制首页。长按常用图标或右键调出替换面板，按皮肤和固定位置把内置 App ID 保存在 `theme.homeShortcuts`。恢复原应用时去掉该位置。可选范围、默认位置和导入白名单在 `utils/homeShortcuts.ts`。应用抽屉及角色、相机等动作保留原功能。
+- **特殊主题第二页**：`SpecialHomePages` 只在翻页后挂载 `GridLauncher`，应用集合为空。四套主题共用 `theme.homeWidgetPage`，通过 `utils/homeWidgetPage.ts` 单独读写布局、实例、已移除组件和音乐开关。它不写普通桌面的图标、底栏或上次页码。主屏左右横划进入，点「主页」、按 Esc 或在组件首尾页向外划返回。横向列表、正在整理的网格、独立手势区和弹窗优先处理自己的手势。静态预览只显示首页。
 
 ## 改桌面 DOM 前要核对的外部依赖
 
@@ -151,7 +181,7 @@ App 图标占 1 × 1。组件的可选尺寸登记在 `utils/launcherWidgetKinds
 |---|---|
 | 美化分享的桌面预览 `components/share/DesktopDecorationSample.tsx` | `<Launcher staticPreview />` 静态渲染；按 `.launcher-pages > div` 一页一个子元素分页；页码圆点是 `.launcher-desktop > div[aria-hidden="true"]` 下的结构 |
 | `components/share/BeautyPresetPreview.tsx` | 用 `.launcher-pages` 的子元素个数算预览页数 |
-| 新手引导 `components/FirstUseGuide.tsx` | `[data-launcher-item="chat"]`（聊天在底栏） |
+| 新手引导 `components/FirstUseGuide.tsx` | `[data-launcher-item="chat"]`（新用户的聊天在底栏；用户把它拖进网格后，网格条目带同一个属性） |
 | `index.html` 的减弱模糊规则 | `.launcher-desktop [class*="drop-shadow"]` |
 | 日程皮肤 CSS（`utils/scheduleAppearance.ts`） | 日程卡上的 `sully-schedule-root sully-schedule-widget` |
 | `scripts/test-desktop-preview.cjs` | 预览页数至少 4 页、每次只显示一个 `.launcher-pages > div` |
@@ -197,6 +227,5 @@ App 图标占 1 × 1。组件的可选尺寸登记在 `utils/launcherWidgetKinds
 以下功能目前不支持，不是遗漏：
 
 - 文件夹。
-- 底栏和桌面之间互相拖动。
 - 拖拽边角调整组件大小。换尺寸在组件的设置面板里点选。
-- 其他四套皮肤接入这份布局。
+- 将特殊主题首页的场景或快捷入口改为自由拖动网格。

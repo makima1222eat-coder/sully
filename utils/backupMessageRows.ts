@@ -1,13 +1,15 @@
-import { hasLegacyPicture } from './backupBlobs';
-import type { Message } from '../types';
+import { hasLegacyPicture, legacyPictureBytes } from './backupBlobs';
+import type { GalleryImage, Message } from '../types';
 import { patchSentSticker } from './emojiBackup';
+import { patchStickerCard } from './desktopPet/stickerCard';
 import { approxRecordBytes, PAGE_BYTE_BUDGET } from './backupPageReader';
 
 function patchMessageMedia(current: Message | undefined, saved: Message): Message | undefined {
     if (!current || (!saved.charId && !saved.groupId) || !saved.role || !Number.isFinite(saved.timestamp)
         || current.id !== saved.id || current.charId !== saved.charId || current.groupId !== saved.groupId
         || current.type !== saved.type || current.role !== saved.role || current.timestamp !== saved.timestamp) return;
-    let patched = saved.type === 'emoji' ? patchSentSticker(current, saved) : undefined;
+    let patched = saved.type === 'emoji' ? patchSentSticker(current, saved)
+        : saved.type === 'score_card' ? patchStickerCard(current, saved) : undefined;
     if (saved.type === 'image' && !current.content && saved.content) patched = { ...current, content: saved.content };
     const ref = saved.metadata?.cameraSnapshotRef;
     if (typeof ref === 'string' && ref && !current.metadata?.cameraSnapshotRef) {
@@ -18,25 +20,59 @@ function patchMessageMedia(current: Message | undefined, saved: Message): Messag
     return patched;
 }
 
-/** Match and patch under the same lock, including successive entries with the same ID. */
+function patchGalleryMedia(current: GalleryImage | undefined, saved: GalleryImage): GalleryImage | undefined {
+    if (!current || current.url || !saved.url || typeof saved.url !== 'string'
+        || !saved.id || !saved.charId || !Number.isFinite(saved.timestamp)
+        || current.id !== saved.id || current.charId !== saved.charId
+        || current.timestamp !== saved.timestamp || current.sourceMessageId !== saved.sourceMessageId) return;
+    // A text backup retains the row with an empty URL. Preserve any reviews added since then.
+    return { ...current, url: saved.url };
+}
+
 export function restoreMessageMedia(db: IDBDatabase, rows: readonly Message[]): Promise<void> {
+    return restoreMatchedMedia(db, 'messages', rows, patchMessageMedia);
+}
+
+export function restoreGalleryMedia(db: IDBDatabase, rows: readonly GalleryImage[]): Promise<void> {
+    return restoreMatchedMedia(db, 'gallery', rows, patchGalleryMedia);
+}
+
+/** Match and patch under the same lock, including successive entries with the same ID. */
+function restoreMatchedMedia<T extends Message | GalleryImage>(
+    db: IDBDatabase, table: 'messages' | 'gallery', rows: readonly T[],
+    patchRow: (current: T | undefined, saved: T) => T | undefined,
+): Promise<void> {
     return new Promise((resolve, reject) => {
-        const tx = db.transaction('messages', 'readwrite'), store = tx.objectStore('messages');
+        const tx = db.transaction(table, 'readwrite'), store = tx.objectStore(table);
         let index = 0, failure: unknown;
         tx.oncomplete = () => resolve();
-        tx.onabort = () => reject(failure ?? tx.error ?? new Error('消息补图中断'));
+        tx.onabort = () => reject(failure ?? tx.error ?? new Error(table === 'gallery' ? '相册补图中断' : '消息补图中断'));
         function next() {
             if (index === rows.length) return;
-            const saved = rows[index++];
+            // Pipeline independent key lookups only. Local rows may be much
+            // larger than their missing-media counterparts in this archive.
+            // Never retain a result across callbacks or cross a repeated ID
+            // until all preceding puts are queued in the same transaction.
+            const seen = new Set<string | number>();
+            let bytes = 0, pending = 0;
             try {
-                const request = store.get(saved.id);
-                request.onsuccess = () => {
-                    try {
-                        const patch = patchMessageMedia(request.result, saved);
-                        if (patch) store.put(patch);
-                        next();
-                    } catch (error) { failure = error; tx.abort(); }
-                };
+                while (index < rows.length && pending < 4) {
+                    const saved = rows[index];
+                    const size = 2 * approxRecordBytes(saved);
+                    if (pending && (seen.has(saved.id) || bytes + size > 512 * 1024)) break;
+                    index++;
+                    bytes += size;
+                    seen.add(saved.id);
+                    pending++;
+                    const request = store.get(saved.id);
+                    request.onsuccess = () => {
+                        try {
+                            const patch = patchRow(request.result, saved);
+                            if (patch) store.put(patch);
+                            if (--pending === 0) next();
+                        } catch (error) { failure = error; tx.abort(); }
+                    };
+                }
             } catch (error) { failure = error; tx.abort(); }
         }
         next();
@@ -73,27 +109,35 @@ export function isPlainBackupMessage(row: any, textOnly: boolean, spaceFormat = 
 /** Resolve old assets/ references before comparing a message. Bound expanded
  * data URLs by bytes and release their source slots as the archive page drains. */
 export async function* prepareMessageBatches(pages: AsyncIterable<any[]>,
-    prepare?: (rows: any[]) => Promise<void>, legacyOnly = false) {
+    prepare?: (rows: any[]) => Promise<void>, legacyOnly = false,
+    sizeOf?: (path: string) => number | undefined) {
     for await (const page of pages) {
         const legacy = hasLegacyPicture(page);
-        if (legacy && prepare && legacyOnly) {
-            let batch: any[] = [], bytes = 0;
+        if (legacy && legacyOnly && (prepare || sizeOf)) {
+            let batch: any[] = [], bytes = 0, hydrate = false;
             for (let i = 0; i < page.length; i++) {
                 const row = page[i];
                 page[i] = undefined;
-                if (hasLegacyPicture(row)) await prepare([row]);
-                const size = 2 * approxRecordBytes(row);
+                // Group by expanded size before opening ZIP entries. This lets
+                // the image reader deduplicate and pipeline adjacent pictures.
+                const extra = sizeOf ? legacyPictureBytes(row, sizeOf) : 0;
+                if (!sizeOf && hasLegacyPicture(row)) await prepare?.([row]);
+                const size = 2 * approxRecordBytes(row) + extra;
                 if (batch.length && (batch.length >= 512 || bytes + size > PAGE_BYTE_BUDGET)) {
+                    if (hydrate) await prepare?.(batch);
                     yield batch;
-                    batch = []; bytes = 0;
+                    batch = []; bytes = 0; hydrate = false;
                 }
                 batch.push(row);
+                if (extra) hydrate = true;
                 bytes += size;
                 if (bytes >= PAGE_BYTE_BUDGET) {
+                    if (hydrate) await prepare?.(batch);
                     yield batch;
-                    batch = []; bytes = 0;
+                    batch = []; bytes = 0; hydrate = false;
                 }
             }
+            if (hydrate) await prepare?.(batch);
             if (batch.length) yield batch;
             continue;
         }

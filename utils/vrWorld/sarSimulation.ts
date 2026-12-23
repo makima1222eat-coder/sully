@@ -2,9 +2,11 @@ import { resolveDialogueApi } from '../characterApi';
 import type { APIConfig, CharacterProfile, GroupProfile, Message, RealtimeConfig, UserProfile } from '../../types';
 import { findSARPendingReply, isSARDeletedReply, replaceSARSimulationReply, resolveSARReplyRetry } from './sarSimulationEdits';
 import { DB } from '../db';
+import { flushLocalDocuments } from '../localDocuments';
 import { RoomPlateDB } from '../memoryPalace/db';
 import { formatRoomPlatesSection } from '../memoryPalace/roomPlates';
 import { safeFetchJson } from '../safeApi';
+import { isOutputLimitReason, readFinishReason } from '../outputLimit';
 import { getSARModuleById, readSARGachaState, type SARModuleDefinition } from './sarGacha';
 import { getVRApi, logVRApiCall } from './vrApi';
 import { latestSARDirectorState, normalizeSARDirectorState, SAR_NARRATIVE_RULES, type SARDirectorState } from './sarNarrative';
@@ -80,7 +82,7 @@ export type SARIdentityCard = {
     profile: SARIdentityProfile;
     /** v1 推演蓝图迁移而来，原始资料没有独立钢印/代价字段。 */
     legacy?: boolean;
-    /** Retryable deletion across localStorage (index) and IndexedDB (story text). */
+    /** Retryable deletion across the document index and the message store. */
     deletionPending?: boolean;
 };
 
@@ -352,9 +354,12 @@ export const deleteSARIdentityCard = async (cardId: string, storage: StorageLike
     const runs = current.runs.filter(run => run.cardId === cardId);
     if (runs.some(run => generatingRuns.has(run.id))) throw new Error('故事正在生成，请等回复结束后再删除');
     writeSARSimulationState({ ...current, cards: current.cards.map(card => card.id === cardId ? { ...card, deletionPending: true } : card) }, storage);
+    await flushLocalDocuments();
     for (const run of runs) await DB.clearMessages(getSARSimulationThreadId(run.id));
     const latest = readSARSimulationState(storage);
-    return writeSARSimulationState({ ...latest, cards: latest.cards.filter(card => card.id !== cardId), runs: latest.runs.filter(run => run.cardId !== cardId) }, storage);
+    const saved = writeSARSimulationState({ ...latest, cards: latest.cards.filter(card => card.id !== cardId), runs: latest.runs.filter(run => run.cardId !== cardId) }, storage);
+    await flushLocalDocuments();
+    return saved;
 };
 
 export const startSARSimulationRun = (cardId: string, storage: StorageLike | undefined = browserStorage()) => {
@@ -580,6 +585,7 @@ export const shareSARArchiveWithCharacter = async (input: {
         ...current,
         runs: current.runs.map(item => item.id === run.id ? updated : item),
     });
+    await flushLocalDocuments();
     return updated;
 };
 
@@ -878,6 +884,7 @@ export async function forgeSARIdentityCard(input: ForgeSARIdentityInput): Promis
                 max_tokens: 8000,
                 stream: false,
             }),
+            __sullyFixedOutputLimit: true,
         }, 2, 0, { appName: '彼方', charId: char.id, charName: char.name, purpose: 'SAR 异世界异格铸造' });
         void logVRApiCall({ ts: callStart, charId: char.id, charName: char.name, room: 'sar-cabinet', model: api.model, baseUrl, ok: true, ms: Date.now() - callStart });
     } catch (error: any) {
@@ -899,7 +906,7 @@ export async function forgeSARIdentityCard(input: ForgeSARIdentityInput): Promis
         updatedAt: now,
         profile,
     };
-    try { saveSARIdentityCard(card); }
+    try { saveSARIdentityCard(card); await flushLocalDocuments(); }
     catch (cause) { throw new SARIdentitySaveError(card, cause); }
     return card;
 }
@@ -979,6 +986,8 @@ async function generateSARSimulationTurn(input: RunSARSimulationTurnInput) {
     try {
         data = await safeFetchJson(`${baseUrl}/chat/completions`, {
             method: 'POST',
+            // 下面自己认「达到输出上限」，提示里还交代了「未消耗互动次数」
+            __sullyAllowEmptyOutput: true,
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${api.apiKey || 'sk-none'}` },
             body: JSON.stringify({
                 model: api.model,
@@ -1003,7 +1012,7 @@ async function generateSARSimulationTurn(input: RunSARSimulationTurnInput) {
     }
 
     const parsedReply = parseSARSimulationReply(extractSARAssistantRaw(data));
-    if (!parsedReply?.character) throw new Error(data?.choices?.[0]?.finish_reason === 'length'
+    if (!parsedReply?.character) throw new Error(isOutputLimitReason(readFinishReason(data))
         ? '模型回复被长度上限截断，未保存，也未消耗互动次数。请重试或让本轮回复简短一些。'
         : '模型回复格式不完整，未保存，也未消耗互动次数，请重试');
     const reply = parsedReply.character;
@@ -1041,6 +1050,7 @@ async function generateSARSimulationTurn(input: RunSARSimulationTurnInput) {
         throw error;
     }
     const updatedRun = completeSARSimulationTurn(run.id, run.interactionsUsed);
+    await flushLocalDocuments();
     return { reply, run: updatedRun, messages: await loadSARSimulationMessages(run.id) };
 }
 

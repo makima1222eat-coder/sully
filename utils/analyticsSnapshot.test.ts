@@ -37,6 +37,7 @@ import {
     amsg2Stage,
     collectContractAppearance,
     collectAppearance,
+    collectSpecialHome,
     collectCharSettings,
     collectFeatureFlags,
     collectFeatureFlagsAsync,
@@ -97,6 +98,26 @@ it('跟随共用时仅报告生效的模式，专属草稿和共用原文不进�
     const result = collectCharSettings([char], char.id, { thinkingChainPrompt: { mode: 'replace', customPrompt: POISON.key } });
     expect(result.心象提示词模式).toBe('替换');
     expect(result).not.toHaveProperty('心象提示词范围');
+    for (const secret of Object.values(POISON)) expect(JSON.stringify(result)).not.toContain(secret);
+});
+
+it('群聊心象只报有没有群开着，群名和成员不进快照', () => {
+    const char = { id: 'g-qa', name: '小明' } as CharacterProfile;
+    const groups = [{ id: POISON.key, name: POISON.token, members: [POISON.key], psycheEnabled: true }] as any;
+    const result = collectCharSettings([char], char.id, undefined, groups);
+    expect(result.群聊心象).toBe('有人开');
+    expect(collectCharSettings([char], char.id, undefined, [{ psycheEnabled: false }, {}]).群聊心象).toBe('都没开');
+    for (const secret of Object.values(POISON)) expect(JSON.stringify(result)).not.toContain(secret);
+});
+
+it('群聊译文与语音压成一格，只报有没有群开着哪一项', () => {
+    const char = { id: 'g-qa', name: '小明' } as CharacterProfile;
+    const groups = [{ id: POISON.key, name: POISON.token, members: [POISON.key], translationEnabled: true }, { voiceEnabled: true }] as any;
+    const result = collectCharSettings([char], char.id, undefined, groups);
+    expect(result.群聊译文语音).toBe('都有');
+    expect(collectCharSettings([char], char.id, undefined, [{ translationEnabled: true }]).群聊译文语音).toBe('译文');
+    expect(collectCharSettings([char], char.id, undefined, [{ voiceEnabled: true }, {}]).群聊译文语音).toBe('语音');
+    expect(collectCharSettings([char], char.id, undefined, [{}]).群聊译文语音).toBe('都没开');
     for (const secret of Object.values(POISON)) expect(JSON.stringify(result)).not.toContain(secret);
 });
 
@@ -315,7 +336,6 @@ describe('当前功能启用 · 不泄漏配置内容', () => {
         expect(flags.云端备份服务商).toBe('custom');
         expect(flags.语音合成).toBe('custom');
         expect(flags.同行短接话).toBe('关');
-        expect(flags.同行保持亮屏).toBe('开');
         expect(flags.同行暂离继续).toBe('开');
         expect(flags.同行独立接话线路).toBe('关');
         expect(flags.同行插话打断).toBe('开');
@@ -351,7 +371,7 @@ describe('当前功能启用 · 不泄漏配置内容', () => {
         }));
         expect(flags.语音合成).toBe('elevenlabs');
         expect(flags.同行短接话).toBe('开');
-        expect(flags.同行保持亮屏).toBe('关'); expect(flags.同行暂离继续).toBe('关');
+        expect(flags.同行暂离继续).toBe('关');
         expect(flags.同行独立接话线路).toBe('开'); expectNoLeak(flags);
         expect(flags.同行插话打断).toBe('关');
         const input = collectSARFeatureFlags({ sttProvider: 'doubao', companionStt: { provider: 'doubao', apiKey: POISON.key, resourceId: 'volc.seedasr.sauc.duration' } });
@@ -542,6 +562,13 @@ describe('当前外观 · 不泄漏用户自己捏的东西', () => {
         expectNoLeak(flags);
     });
 
+    it('特殊桌面只取固定皮肤标签及是否自定义，应用、槽位、实例和图片均不出站',()=>{
+        const value=collectSpecialHome({skin:'homely',homeShortcuts:{homely:{PRIVATE_SLOT:'PRIVATE_APP'}},
+            homeWidgetPage:{launcherWidgetInstances:{PRIVATE_WIDGET:{config:{image:'PRIVATE_IMAGE'}}}}} as unknown as OSTheme);
+        expect(value).toEqual({皮肤:'居家',常用应用:'已替换',组件页:'已整理',居家配色:'apricot',居家锁定角色:'关'});
+        expect(collectSpecialHome({skin:'PRIVATE_SKIN'} as unknown as OSTheme)).toBeUndefined();
+        expect(collectSpecialHome({skin:'companion'} as OSTheme)).toEqual({皮肤:'陪伴',常用应用:'默认',组件页:'默认'});
+    });
     it('桌面组件库只报个数档位和有没有，模板、CSS、角色 id、图片令牌、实例 id 都不出去', () => {
         const theme = {
             launcherWidgetInstances: {
@@ -850,30 +877,79 @@ describe('快照事件的属性宽度', () => {
 
     it('当前外观', () => {
         // 46：桌面组件库的四项（加的组件、自制模板、组件样式、移除过默认组件），加上「通话角色构图」和聊天的「隐藏工具调用」。这一组没有留余量，再加先腾格子，没用的项该删就删。
-        expect(Object.keys(collectAppearance({} as OSTheme, undefined)).length).toBeLessThanOrEqual(46);
+        // 44：居家配色、居家锁定角色挪进「当前特殊桌面」，不用居家皮肤的人不再报两格「未使用」。
+        // 45：群聊群友（按群存）放在这一组，「当前角色设置」已到上限。
+        expect(Object.keys(collectAppearance({} as OSTheme, undefined)).length).toBeLessThanOrEqual(45);
+    });
+
+    it('群聊群友只报有没有，删掉的群友不算，名字和人设不进上报', () => {
+        const npc = (removedAt?: number) => ({ id: 'npc_1', name: POISON.url, persona: POISON.url, createdAt: 1, ...(removedAt ? { removedAt } : {}) });
+        expect(collectAppearance({} as OSTheme, undefined).群聊群友).toBe('没有');
+        expect(collectAppearance({} as OSTheme, undefined, [{ npcs: [npc(5)] }, {}]).群聊群友).toBe('没有');
+        const flags = collectAppearance({} as OSTheme, undefined, [{}, { npcs: [npc(5), npc()] }]);
+        expect(flags.群聊群友).toBe('有');
+        expect(JSON.stringify(flags)).not.toContain(POISON.url);
     });
 
     it('当前角色设置', () => {
         const fields = collectCharSettings([{...plainChar('a'),stickerVision:true}], 'a');
         expect(fields.表情看图).toBe('有人开');
         // 43：保留世界书场景统计，补充见面基调、体验配置与离开提醒。
-        expect(Object.keys(fields).length).toBeLessThanOrEqual(43);
+        // 44：群聊心象（按群存、默认关）的启用率要一格，没有可腾的格子，加一格。
+        // 45：群聊译文与语音（都按群存、默认关）的启用率压成一格，没有可腾的格子，加一格。
+        // 46：桌宠隐藏五官只占一格，保留已有指标，任何角色数量都只报是否有人开。
+        expect(fields.桌宠隐藏五官).toBe('都没开');
+        expect(fields).not.toHaveProperty('桌宠发型设置');
+        expect(Object.keys(fields).length).toBeLessThanOrEqual(46);
+        // 群设置和四个条件属性同时出现时也要遵守 50 个属性的上限。
+        const model = createBuiltinSullyLive2DConfig('balanced');
+        const action = { kind: 'motion', source: 'custom', authoredMotion: { Version: 3, Curves: [{ Id: 'a' }] } };
+        const full = collectCharSettings([{
+            ...plainChar('a'), thinkingChainPromptMode: 'replace', thinkingChainPromptScope: 'character',
+            videoAvatar: { ...model, actions: [action] },
+            chibiStudio: { vectorPet: { project: { version: 19, figure: { body: '01' }, eyesOverHair: true, rearHairLight: true, hairBase: false }, updatedAt: 1 } },
+        } as unknown as CharacterProfile], 'a');
+        expect(full).toMatchObject({
+            已存Live2DAI动作: '有', 心象提示词模式: '替换', 心象提示词范围: '仅当前角色',
+            桌宠发型设置: '透眼都开着·后发浅色都开着·头皮有人关掉',
+        });
+        expect(Object.keys(full).length).toBeLessThanOrEqual(50);
     });
 
     it('SAR 发布功能保持小快照', () => {
-        expect(Object.keys(collectSARFeatureFlags()).length).toBeLessThanOrEqual(13);
+        expect(Object.keys(collectSARFeatureFlags(undefined, true)).length).toBeLessThanOrEqual(14);
+        expect(collectSARFeatureFlags(undefined, true).剧情归档前确认).toBe('开');
+        expect(collectSARFeatureFlags(undefined, null).剧情归档前确认).toBe('读取失败');
+        expect(collectSARFeatureFlags(undefined, POISON.key as unknown as boolean).剧情归档前确认).toBe('关');
     });
 
     it('当前功能启用', () => {
         // 加 Spark 帖子保留（两个设置压成一格）时腾掉了 QQ 桥接（App 已从桌面隐藏，快照里全是「没配」），总数不变。
         // 加「决策模型」配没配时没找到能腾掉的格子，先加宽一格。
         // 自定义 App 数和关了调模型逐次询问的自定义 App 数占两格，按安装列表已加载的最宽情形数。
-        // iOS 包少自定义 App 那两格、多「连续使用提醒」和「自动备份」，和网页一样宽。这一组没有留余量，再加先腾格子。
+        // iOS 包多「连续使用提醒」和「自动备份」两格，比网页宽两格（iOS 包装得上过审的自定义 App，那两格也报）。这一组没有留余量，再加先腾格子。
         // 47：鱼声 S3 表演指引默认开，主动关掉的比例要靠这一格当分母，没有可腾的格子，加一格。
+        // 加「大陆连接优化」时腾掉了「同行保持亮屏」（18 天里 6500 多个会话全是「开」），总数不变。
         installedApps.snapshot = { apps: [], loaded: true };
         try {
             expect(Object.keys(collectFeatureFlags(poisonedSources())).length).toBeLessThanOrEqual(47);
         } finally {
+            installedApps.snapshot = { apps: [], loaded: false };
+        }
+    });
+
+    it('当前功能启用按整份上报量算，连同最后合进来的桌宠各格', async () => {
+        // 57 / iOS 包 59：桌宠的格子在异步收集的最后一步才合进来，只量同步那部分会漏掉它们。
+        const { customAppCount: _count, vrIndependentApi: _vr, amsg2Global: _amsg2, collaborationUsage: _collab, ...src } = poisonedSources();
+        installedApps.snapshot = { apps: [], loaded: true };
+        try {
+            const web = await collectFeatureFlagsAsync(src);
+            expect(web).toHaveProperty('桌宠启用');
+            expect(Object.keys(web).length).toBeLessThanOrEqual(57);
+            ios.on = true;
+            expect(Object.keys(await collectFeatureFlagsAsync(src)).length).toBeLessThanOrEqual(59);
+        } finally {
+            ios.on = false;
             installedApps.snapshot = { apps: [], loaded: false };
         }
     });
@@ -908,15 +984,74 @@ it('悬浮球设置入口只报固定状态，忽略损坏的槽位与自定义�
 });
 
 
+it('桌宠透眼、后发浅色与基础头皮共用一格，分别汇总已保存设置的作品，排除旧作品和非法值', () => {
+    const char = (project: unknown) => ({
+        id: POISON.dbId, name: POISON.myName,
+        chibiStudio: { vectorPet: { project, img: POISON.url, updatedAt: 1 } },
+    } as unknown as CharacterProfile);
+    const usage = (...projects: unknown[]) => {
+        const flags = collectCharSettings(projects.map(char), null);
+        expectNoLeak(flags);
+        expect(flags).not.toHaveProperty('桌宠眼睛透过头发');
+        expect(flags).not.toHaveProperty('桌宠后发浅色');
+        expect(flags).not.toHaveProperty('桌宠基础头皮');
+        return flags.桌宠发型设置;
+    };
+    expect(usage(undefined, null, POISON.token, [])).toBeUndefined();
+    const project = { format: 'sully-vector-studio', version: 18, artwork: POISON.key, earStyle: POISON.token };
+    const old = { ...project, version: 17, eyeOverlay: true, rearHairLight: true };
+    expect(usage(old, project)).toBeUndefined();
+    for (const bad of ['false', 0, null, POISON.token, { [POISON.key]: false }]) {
+        expect(usage({ ...project, eyesOverHair: bad, rearHairLight: bad })).toBeUndefined();
+    }
+    expect(usage(old, { ...project, eyesOverHair: true })).toBe('透眼都开着·后发浅色未设置');
+    expect(usage({ ...project, eyesOverHair: false })).toBe('透眼有人关掉·后发浅色未设置');
+    expect(usage({ ...project, rearHairLight: true, eyesOverHair: POISON.token })).toBe('透眼未设置·后发浅色都开着');
+    expect(usage({ ...project, rearHairLight: false })).toBe('透眼未设置·后发浅色有人关掉');
+    const enabled = { ...project, eyesOverHair: true, rearHairLight: true };
+    expect(usage(enabled, { ...project, eyesOverHair: false })).toBe('透眼有人关掉·后发浅色都开着');
+    expect(usage(enabled, { ...project, rearHairLight: false })).toBe('透眼都开着·后发浅色有人关掉');
+    expect(usage({ eyesOverHair: false }, { rearHairLight: false })).toBe('透眼有人关掉·后发浅色有人关掉');
+
+    const scalp = { ...project, version: 19, figure: { body: '01', edits: POISON.css }, hairBase: true };
+    expect(usage(scalp)).toBe('透眼未设置·后发浅色未设置·头皮都开着');
+    expect(usage(enabled, scalp, { ...scalp, figure: { body: '02' }, hairBase: false }))
+        .toBe('透眼都开着·后发浅色都开着·头皮有人关掉');
+    for (const bad of [undefined, 0, 'false', POISON.token, { [POISON.key]: true }]) {
+        expect(usage({ ...scalp, hairBase: bad })).toBeUndefined();
+    }
+    for (const invalid of [
+        { version: 18 }, { version: POISON.token }, { version: NaN }, { version: undefined },
+        { figure: undefined }, { figure: { body: 'original' } }, { figure: { body: POISON.key } },
+    ]) {
+        expect(usage(enabled, { ...scalp, ...invalid, hairBase: false })).toBe('透眼都开着·后发浅色都开着');
+    }
+});
+
+it('桌宠隐藏五官快照只认布尔开关，不包含角色或素材内容',()=>{
+    const char = (hideFace: unknown, hiddenFeatures?:unknown) => ({
+        id: POISON.dbId, name: POISON.myName,
+        chibiStudio: { vectorPet: { project: { hideFace, hiddenFeatures, artwork: POISON.key }, updatedAt: 1 } },
+    } as unknown as CharacterProfile);
+    expect(collectCharSettings([char(undefined)], null).桌宠隐藏五官).toBe('都没开');
+    expect(collectCharSettings([char(POISON.token)], null).桌宠隐藏五官).toBe('都没开');
+    expect(collectCharSettings([char(false,{eyes:POISON.token, [POISON.key]:true})],null).桌宠隐藏五官).toBe('都没开');
+    expect(collectCharSettings([char(false,{eyes:true})],null).桌宠隐藏五官).toBe('有人开');
+    const flags = collectCharSettings([char(false), char(true)], null);
+    expect(flags.桌宠隐藏五官).toBe('有人开');
+    for(const value of Object.values(POISON))expect(JSON.stringify(flags)).not.toContain(value);
+});
+
 it('3D 家园快照只输出档位与内置配色，不泄漏用户内容',()=>{
  const theme={skin:'homely',homelyPalette:POISON.key,homelyLockedCharacterId:POISON.dbId} as unknown as OSTheme;
- const appearance=collectAppearance(theme,undefined);
- expect(appearance.居家配色).toBe('custom');expect(appearance.居家锁定角色).toBe('开');
- expect(collectAppearance({...theme,homelyPalette:'rose'},undefined).居家配色).toBe('rose');
- expect(collectAppearance({...theme,skin:'default'},undefined).居家配色).toBe('未使用');
+ const home=collectSpecialHome(theme)!;
+ expect(home.居家配色).toBe('custom');expect(home.居家锁定角色).toBe('开');
+ expect(collectSpecialHome({...theme,homelyPalette:'rose'})!.居家配色).toBe('rose');
+ expect(collectSpecialHome({...theme,skin:'mobilegame'})).not.toHaveProperty('居家配色');
+ expect(collectAppearance(theme,undefined)).not.toHaveProperty('居家配色');
  const chars=collectCharSettings([{id:POISON.dbId,name:POISON.myName,home3D:{rooms:[{name:POISON.city}],records:[{text:POISON.token}],autonomy:false,directSpeech:true},chibiStudio:{home3D:{state:{selected:{eyes:POISON.key}}}}} as unknown as CharacterProfile],POISON.dbId);
  expect(chars['3D家园角色数']).toBe('1');
- for(const secret of Object.values(POISON))expect(JSON.stringify([appearance,chars])).not.toContain(secret);
+ for(const secret of Object.values(POISON))expect(JSON.stringify([home,chars])).not.toContain(secret);
 });
 
 it('连续使用提醒只在 iOS 安装包里上报，只报开/关，默认开', () => {
@@ -934,7 +1069,7 @@ it('连续使用提醒只在 iOS 安装包里上报，只报开/关，默认开'
     ios.on = false;
 });
 
-it('自动备份只在 iOS 安装包里上报，只报写死的组合，iOS 包的宽度不超过网页', () => {
+it('自动备份只在 iOS 安装包里上报，只报写死的组合，iOS 包只比网页多两格', () => {
     localStorage.removeItem('sullyos_auto_backup_v1');
     expect('自动备份' in collectFeatureFlags(poisonedSources())).toBe(false);
     ios.on = true;
@@ -946,23 +1081,25 @@ it('自动备份只在 iOS 安装包里上报，只报写死的组合，iOS 包�
         expectNoLeak(flags);
         localStorage.setItem('sullyos_auto_backup_v1', JSON.stringify({ enabled: false }));
         expect(collectFeatureFlags(poisonedSources()).自动备份).toBe('关');
-        expect(Object.keys(collectFeatureFlags(poisonedSources())).length).toBeLessThanOrEqual(47);
+        installedApps.snapshot = { apps: [], loaded: true };
+        expect(Object.keys(collectFeatureFlags(poisonedSources())).length).toBeLessThanOrEqual(47 + 2);
     } finally {
         localStorage.removeItem('sullyos_auto_backup_v1');
         ios.on = false;
+        installedApps.snapshot = { apps: [], loaded: false };
     }
 });
 
-it('自定义 App 只报装了几个的档位，iOS 安装包不报这一格', () => {
+it('自定义 App 只报装了几个的档位，iOS 安装包也报', () => {
     expect(collectFeatureFlags(poisonedSources({ customAppCount: 0 })).自定义App数).toBe('0');
     expect(collectFeatureFlags(poisonedSources({ customAppCount: 3 })).自定义App数).toBe('2-3');
     expect(collectFeatureFlags(poisonedSources({ customAppCount: 12 })).自定义App数).toBe('4+');
     ios.on = true;
-    expect('自定义App数' in collectFeatureFlags(poisonedSources())).toBe(false);
+    expect(collectFeatureFlags(poisonedSources({ customAppCount: 3 })).自定义App数).toBe('2-3');
     ios.on = false;
 });
 
-it('关了调模型逐次询问的自定义 App 只报档位，安装列表没加载完或 iOS 安装包不报这一格', () => {
+it('关了调模型逐次询问的自定义 App 只报档位，安装列表没加载完不报这一格', () => {
     try {
         expect('调模型不询问的App数' in collectFeatureFlags(poisonedSources())).toBe(false);
         installedApps.snapshot = {
@@ -980,7 +1117,7 @@ it('关了调模型逐次询问的自定义 App 只报档位，安装列表没�
         installedApps.snapshot = { loaded: true, apps: [] };
         expect(collectFeatureFlags(poisonedSources()).调模型不询问的App数).toBe('0');
         ios.on = true;
-        expect('调模型不询问的App数' in collectFeatureFlags(poisonedSources())).toBe(false);
+        expect(collectFeatureFlags(poisonedSources()).调模型不询问的App数).toBe('0');
     } finally {
         ios.on = false;
         installedApps.snapshot = { apps: [], loaded: false };

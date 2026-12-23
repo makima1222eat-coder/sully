@@ -129,8 +129,8 @@ describe('对方时区参考按场合开关', () => {
 
     it('群聊成员上下文显式打开', async () => {
         const fs = await import('node:fs');
-        const src = fs.readFileSync(new URL('../apps/GroupChat.tsx', import.meta.url), 'utf8');
-        expect(src).toMatch(/worldbookMessages: liveGroupMsgs, conversational: true, includeUserClock: true/);
+        const src = fs.readFileSync(new URL('./groupChat/requestPipeline.ts', import.meta.url), 'utf8');
+        expect(src).toMatch(/timeOptions: \{ conversational: true, includeUserClock: true, userName: input\.userName, skipTimeAwareness: member\.timeAwarenessEnabled === false \}/);
     });
 
     it('语音 / 视频通话的对话上下文显式打开', async () => {
@@ -144,7 +144,7 @@ describe('对方时区参考按场合开关', () => {
         const join = (messages: Array<{ content: any }>) => messages
             .map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('\n');
         const peek = await DatePrompts.buildPeekPayload({ char, userProfile: user, allMsgs: [], emojis: [] });
-        expect(join(peek.messages)).toContain('现在是');
+        expect(join(peek.messages)).toContain('It is now');
         expect(join(peek.messages)).not.toContain('那边现在是');
         const session = await DatePrompts.buildSessionPayload({
             char, userProfile: user, allMsgs: [], emojis: [], userText: '到了', variant: 'send',

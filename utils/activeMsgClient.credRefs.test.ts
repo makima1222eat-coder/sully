@@ -19,7 +19,9 @@ const { reiClient } = vi.hoisted(() => ({
     getCapabilities: vi.fn(),
     putLlmCredentials: vi.fn(),
     deleteLlmCredentials: vi.fn(),
-    _encrypt: vi.fn(),
+    encryptPayload: vi.fn(),
+    getKnownServerFeatures: (): string[] | null => null,
+    setServerFeatures: () => {},
   },
 }));
 vi.mock('@rei-standard/amsg-client', () => ({ ReiClient: vi.fn(() => reiClient) }));
@@ -94,8 +96,8 @@ beforeEach(() => {
   reiClient.putLlmCredentials.mockReset().mockResolvedValue({ success: true, data: { upserted: 1 } });
   reiClient.deleteLlmCredentials.mockReset().mockResolvedValue({ success: true, data: { deleted: 3 } });
   reiClient.getCapabilities.mockReset().mockResolvedValue({ serverVersion: '2.6.0-next.17', features: [] });
-  reiClient._encrypt.mockReset().mockImplementation(async (json: string) => {
-    capturedPayloads.push(JSON.parse(json));
+  reiClient.encryptPayload.mockReset().mockImplementation(async (payload: unknown) => {
+    capturedPayloads.push(JSON.parse(JSON.stringify(payload)));
     return { iv: 'iv', authTag: 'tag', encryptedData: 'enc' };
   });
   vi.spyOn(DB, 'getRecentMessagesByCharId').mockResolvedValue([] as any);
@@ -515,13 +517,14 @@ describe('排程任务的模型参数与本地私聊一致', () => {
   it('改了 API 设置后刷新存量任务时，模型参数一起改成新值', async () => {
     const update = vi.spyOn(ActiveMsgClient, 'updatePendingTasksRemote').mockResolvedValue({ updated: 1, failed: [] });
     await ActiveMsgClient.refreshCharPendingAiTaskCredentials({
-      char: { ...CHAR, showThinkingChain: true }, config: CHAR.activeMsg2Config, apiConfig: { ...API, temperature: 0.3, maxTokens: 2000 },
+      char: { ...CHAR, showThinkingChain: true }, config: CHAR.activeMsg2Config, apiConfig: { ...API, temperature: 0.3, maxTokens: 4000 },
       tasks: [{ taskUuid: 'u1', mode: 'auto' } as any], remoteTasks: [{ uuid: 'u1', credRefs: { chat: `char:${CHAR_ID}/chat` } }],
     });
     expect(update.mock.calls[0][1]).toMatchObject({
       temperature: null,
-      maxTokens: 2000,
-      llmExtraBody: { reasoning_effort: 'medium' },
+      maxTokens: 4000,
+      // 思考预算不超过输出上限的一半（见 dialogueLlmParams.thinkingBudgetFor）
+      llmExtraBody: { reasoning_effort: 'medium', thinking: { type: 'enabled', budget_tokens: 2000 } },
     });
   });
 });

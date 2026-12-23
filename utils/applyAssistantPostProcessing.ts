@@ -42,6 +42,7 @@ import { parseXhsCount, XhsMcpClient } from './xhsMcpClient';
 import { extractPublishedNoteId, ownedPostToNote } from './xhsFreeRoamOwnership';
 import { selectOwnedPostsForReference } from './xhsOwnedPostReference';
 import { safeFetchJson } from './safeApi';
+import { isTruncatedCompletionAtOutputLimit } from './outputLimit';
 import { extractHtmlBlocks } from './htmlPrompt';
 import {
     AgenticToolCtx,
@@ -650,6 +651,18 @@ export interface PostProcessCtx {
      * 不传 = 不额外确认。
      */
     beforeSecondPass?: () => Promise<void>;
+    /**
+     * 置 true = 这一轮最后那次模型输出（首轮或最后一轮回连）有正文、却因达到输出上限被截断时，
+     * 在那一轮落库的最后一条正文气泡的 metadata 上记 `outputLimitTruncated: true`，界面据此在气泡下标一行小字。
+     * 本地私聊传；离开后消息只在最后一段传（截断点只在最后一段）。
+     */
+    markOutputLimitTruncation?: boolean;
+    /**
+     * 调用方已经知道这段正文来自一次被截断的输出（手上没有原始响应时用）：云端生成的消息由 Worker 判定后
+     * 随最后一条推送带回，离开后消息的后几段拿不到首轮响应。为 true 且这一轮没有回连换掉输出时，
+     * 和 markOutputLimitTruncation 一样标在这一轮最后一条正文气泡上；回连换掉了输出就看回连那次。
+     */
+    outputLimitTruncated?: boolean;
 }
 
 /**
@@ -750,8 +763,13 @@ export async function applyAssistantPostProcessing(
     // 统一落库入口：ctx.messageTimestamp（若有）盖到每条消息上，保证同一轮拆出的
     // 正文 / 表情 / 卡片 / 系统提示时间戳一致；没传则维持 DB.saveMessage 默认（写库当刻）。
     // 全函数落库一律走这里，别直接调 DB.saveMessage——漏一处就会出现气泡时间戳互相打架。
-    const persistMessage: typeof DB.saveMessage = (msg) =>
-        (ctx.replyRun?.saveMessage ?? DB.saveMessage)(messageTimestamp != null ? { ...msg, timestamp: messageTimestamp } : msg);
+    // 顺带记下当前这一轮最后落库的正文气泡，回复被截断时标在它上面（见 markOutputLimitTruncation）。
+    let roundLastTextId: number | undefined;
+    const persistMessage: typeof DB.saveMessage = async (msg) => {
+        const id = await (ctx.replyRun?.saveMessage ?? DB.saveMessage)(messageTimestamp != null ? { ...msg, timestamp: messageTimestamp } : msg);
+        if (msg.role === 'assistant' && msg.type === 'text') roundLastTextId = id;
+        return id;
+    };
     const {
         setMessages,
         addToast,
@@ -1366,6 +1384,7 @@ export async function applyAssistantPostProcessing(
      * isLastRound 决定这一轮没话时补不补一句。
      */
     const processRoundText = async (roundThinkingChain: string | null, isLastRound: boolean): Promise<void> => {
+        roundLastTextId = undefined;
         // 应用锁排在这一轮所有副作用的最前面：下面的小红书卡片也带继承标记、先于正文落库，
         // 锁排在它后面的话，卡片落库后中断，重试会当成副作用已跑完、不再重放，锁就丢了。
         aiContent = await replyStep(async () => consumeAppLocks(aiContent));
@@ -1413,12 +1432,12 @@ export async function applyAssistantPostProcessing(
                 title = `${char.name}的日记 - ${now.getMonth() + 1}/${now.getDate()}`;
             }
 
-            // 预写日志: 发请求前先把内容落进待写队列 (localStorage 同步落盘), 这样即使后续 fetch 失败 /
+            // 预写日志: 发请求前先把内容落进待写队列 (等待 IndexedDB 写入完成), 这样即使后续 fetch 失败 /
             // app 被杀, 内容也不丢. 前台可见才立即写 (本地路径 + 前台收到的云端回复, fetch 可靠); 后台时不发
             // 这个脆弱的请求 (易被冻结打断, 甚至服务端写成功但响应丢失 → 回前台重试会重复写), 直接留在
             // 队列, 等 drainPendingDiaries 在回前台时补打. 写成功就删掉这条.
-            const pendingDiaryId = enqueuePendingDiary({ kind: 'notion', charId: char.id, charName: char.name, title, content, mood: mood || undefined });
-            const canWriteDiaryNow = typeof document === 'undefined' || document.visibilityState === 'visible';
+            const pendingDiaryId = await enqueuePendingDiary({ kind: 'notion', charId: char.id, charName: char.name, title, content, mood: mood || undefined });
+            const canWriteDiaryNow = !pendingDiaryId || typeof document === 'undefined' || document.visibilityState === 'visible';
             if (canWriteDiaryNow) {
                 try {
                     const result = await replyStep(async () => NotionManager.createDiaryPage(
@@ -1428,7 +1447,7 @@ export async function applyAssistantPostProcessing(
                     ));
 
                     if (result.success) {
-                        removePendingDiary(pendingDiaryId);
+                        await removePendingDiary(pendingDiaryId);
                         console.log('📔 [Diary] 写入成功:', result.url);
                         await replyStep(async () => persistMessage({
                             charId: char.id,
@@ -1439,14 +1458,14 @@ export async function applyAssistantPostProcessing(
                         addToast(`📔 ${char.name}写了一篇日记!`, 'success');
                     } else {
                         // API 明确拒绝 (配置/权限问题, 重试也没用) → 丢弃 + 报错.
-                        removePendingDiary(pendingDiaryId);
+                        await removePendingDiary(pendingDiaryId);
                         console.error('📔 [Diary] 写入失败:', result.message);
                         addToast(`日记写入失败: ${result.message}`, 'error');
                     }
                 } catch (e) {
                     ctx.replyRun?.check();
                     // 网络异常 (可恢复). 保留待写队列, 回前台 drainPendingDiaries 补打.
-                    console.error('📔 [Diary] 写入异常, 留待回前台重试:', e);
+                    console.error(pendingDiaryId ? '📔 [Diary] 写入异常, 留待回前台重试:' : '📔 [Diary] 写入异常, 也没能存进待写队列, 这篇没有写成:', e);
                 }
             } else {
                 console.log('📔 [Diary] 当前后台, 已入队待写, 回前台补打');
@@ -1511,8 +1530,8 @@ export async function applyAssistantPostProcessing(
             }
 
             // 预写日志 + 可见性判断, 同 Notion.
-            const pendingFsDiaryId = enqueuePendingDiary({ kind: 'feishu', charId: char.id, charName: char.name, title: fsTitle, content: fsContent, mood: fsMood || undefined });
-            const canWriteFsDiaryNow = typeof document === 'undefined' || document.visibilityState === 'visible';
+            const pendingFsDiaryId = await enqueuePendingDiary({ kind: 'feishu', charId: char.id, charName: char.name, title: fsTitle, content: fsContent, mood: fsMood || undefined });
+            const canWriteFsDiaryNow = !pendingFsDiaryId || typeof document === 'undefined' || document.visibilityState === 'visible';
             if (canWriteFsDiaryNow) {
                 try {
                     const result = await replyStep(async () => FeishuManager.createDiaryRecord(
@@ -1524,7 +1543,7 @@ export async function applyAssistantPostProcessing(
                     ));
 
                     if (result.success) {
-                        removePendingDiary(pendingFsDiaryId);
+                        await removePendingDiary(pendingFsDiaryId);
                         console.log('📒 [Feishu] 写入成功:', result.recordId);
                         await replyStep(async () => persistMessage({
                             charId: char.id,
@@ -1534,14 +1553,14 @@ export async function applyAssistantPostProcessing(
                         }));
                         addToast(`📒 ${char.name}写了一篇日记! (飞书)`, 'success');
                     } else {
-                        removePendingDiary(pendingFsDiaryId);
+                        await removePendingDiary(pendingFsDiaryId);
                         console.error('📒 [Feishu] 写入失败:', result.message);
                         addToast(`飞书日记写入失败: ${result.message}`, 'error');
                     }
                 } catch (e) {
                     ctx.replyRun?.check();
                     // 网络异常: 保留待写队列, 回前台 drainPendingDiaries 补打.
-                    console.error('📒 [Feishu] 写入异常, 留待回前台重试:', e);
+                    console.error(pendingFsDiaryId ? '📒 [Feishu] 写入异常, 留待回前台重试:' : '📒 [Feishu] 写入异常, 也没能存进待写队列, 这篇没有写成:', e);
                 }
             } else {
                 console.log('📒 [Feishu] 当前后台, 已入队待写, 回前台补打');
@@ -1974,6 +1993,8 @@ export async function applyAssistantPostProcessing(
     let roundThinkingChain = round1ThinkingChain;
     /** 上一轮没写完、留到这一轮接上的长日记块。 */
     let diaryCarry = '';
+    /** 最后展示的那一轮来自哪次模型输出；回连请求失败时那一轮没展示新内容，置空不标。 */
+    let finalOutputData: any = initialData;
     for (let round = 0; ; round++) {
         const scan = skipSecondPassLLM ? null : classifyLLMOutput(aiContent);
         if (!scan || scan.kind !== 'tool-request') {
@@ -2029,11 +2050,14 @@ export async function applyAssistantPostProcessing(
                 signal: ctx.replyRun?.signal,
                 method: 'POST', headers,
                 body: JSON.stringify({ model: effectiveApi.model, messages: loopMessages, temperature: 0.8, max_tokens: dialogueMaxTokens(effectiveApi), stream: false }),
+                // 回连轮空着时下面有「嗯...」兜底；报错的话这一轮直接收尾，兜底反而跑不到
+                __sullyAllowEmptyOutput: true,
             }, 2, 0, { ...apiLogMeta, purpose }));
         } catch (roundErr: any) {
             ctx.replyRun?.check();
             console.error('[PostProcess] 回连请求失败，用已经展示的内容收尾:', roundErr?.message);
             if (diaryCarry) traceDroppedDiary('request-failed', diaryCarry.length);
+            finalOutputData = null;
             break;
         } finally {
             setRecallStatus('');
@@ -2051,5 +2075,17 @@ export async function applyAssistantPostProcessing(
             diaryCarry = '';
         }
         roundThinkingChain = extractThinkingChain(roundData);
+        finalOutputData = roundData;
+    }
+
+    // 话说到一半被输出上限截断：内容照常保留，只在这一轮最后一条正文气泡上记一笔，界面标一行小字。
+    const roundTruncated = (ctx.outputLimitTruncated === true && toolRounds === 0)
+        || (ctx.markOutputLimitTruncation && isTruncatedCompletionAtOutputLimit(finalOutputData));
+    if (roundTruncated && roundLastTextId !== undefined) {
+        const truncatedId = roundLastTextId;
+        // 标记写不进去只是少一行小字，回复已经存好了，不能让整轮报失败
+        await replyStep(async () => DB.updateMessageMetadata(truncatedId, previous => ({ ...(previous || {}), outputLimitTruncated: true }))
+            .catch(error => console.warn('[Chat] 「被截断」标记写入失败', { messageId: truncatedId, error })));
+        setMessages(await replyStep(readRefreshTail));
     }
 }

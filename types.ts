@@ -6,6 +6,7 @@ export enum AppID {
   Chat = 'chat',
   GroupChat = 'group_chat', 
   Gallery = 'gallery',
+  SpaceManager = 'space_manager',
   Music = 'music',
   Browser = 'browser',
   ThemeMaker = 'thememaker', // Legacy shortcut ID; opens the embedded bubble maker, not an installed App.
@@ -16,6 +17,7 @@ export enum AppID {
   Schedule = 'schedule',
   Room = 'room',
   CheckPhone = 'check_phone',
+  DesktopPet = 'desktop_pet',
   FriendFeed = 'friend_feed',
   Social = 'social',
   Study = 'study',
@@ -220,6 +222,8 @@ export interface OSTheme {
    *  'mobilegame' = 二次元手游首页风格（角色卡 + 等级经验条 + 货币栏 + 网格卡 + 罗盘 dock）；
    *  'tamagotchi' = 电子宠物养成机（桌面即角色的小屋舞台 + 四颗糖果实体键）。默认 'default'。 */
   skin?: 'default' | 'animalcrossing' | 'mobilegame' | 'tamagotchi' | 'companion' | 'homely';
+  /** 独立主题首页的常用应用。按固定入口名保存替换项，未设置的入口沿用该主题的原有动作。 */
+  homeShortcuts?: Partial<Record<'homely' | 'tamagotchi' | 'mobilegame' | 'companion', Record<string, AppID>>>;
   /** 居家桌面配色；旧存档默认奶油杏橙，随主题保存。 */
   homelyPalette?: 'apricot' | 'blue' | 'rose' | 'lilac' | 'oat';
   /** 锁定居家陪伴对象；不跟随其他 App 的当前聊天角色切换。 */
@@ -244,6 +248,8 @@ export interface OSTheme {
   launcherWidgetInstances?: Record<string, LauncherWidgetInstance>;
   /** 从桌面移除的默认组件 id（音乐和方图仍用上面两个开关）；布局里的坐标保留，加回时回到原位。 */
   launcherRemovedWidgets?: string[];
+  /** 四种特殊皮肤共用的组件页。布局与实例独立，模板、样式沿用本主题的组件库。 */
+  homeWidgetPage?: Pick<OSTheme, 'launcherLayouts' | 'launcherWidgetInstances' | 'launcherRemovedWidgets' | 'launcherMusicVisible'>;
   /** 用户自带的模板组件定义，种类 id 为 `custom:<模板 id>`。 */
   launcherCustomWidgets?: LauncherCustomWidget[];
   /** 默认桌面组件的自定义 CSS，选择器限定在 .sully-widget 作用域内，见 utils/launcherWidgetCss.ts。 */
@@ -546,6 +552,10 @@ export interface ActiveMsg2GlobalConfig {
   useRelay?: boolean;
   /** 中转令牌，在 SullyOS 的 Discord 群里用 /中转令牌 领取。绑着 Discord 账号，只存在本机，不随默认备份导出 */
   relayToken?: string;
+  /** 哪些经官方主代理的功能也走中转，缺省都不走。路由表见 utils/proxyRelay.ts */
+  relayFeatures?: Partial<Record<import('./utils/amsgRelay').RelayProxyFeature, boolean>>;
+  /** 读过哪一版中转数据提醒。没有这一项的人（包括以前只为 2.0 开过中转的）再打开任何一项前要先确认一次 */
+  relayConsentVersion?: number;
   /**
    * Worker 上 AMSG_MASTER_KEY 的本机副本（worker 侧用它加密任务内容）。
    * 一键部署自动存；手动部署的用户在「后台连接」的「主密钥」一栏自己填，不填也能连接。
@@ -625,6 +635,12 @@ export interface ActiveMsg2GlobalConfig {
    * undefined / false 都按「不达标」处理：老 Worker 收到 null 会逐条拒掉。握手时会探一次。
    */
   clientStateDeleteSupported?: boolean;
+  /**
+   * 上一次问到的 GET /capabilities 特性位，连同问的是哪台 Worker（换了地址就不算数）。
+   * 建连接时交给 amsg-client，冷启动第一个请求就知道能不能压缩、能不能只传内容哈希；
+   * 每次握手都会重新问一遍。只记问到的答案，没问到不动它。备份还原时不抄回来。
+   */
+  workerFeatures?: { url: string; features: string[] };
   /**
    * 旁路存储的存量空壳已经扫过一遍的角色 id（见 activeMsgClient 的存量空壳清理）。
    * 每个角色只扫一次：扫完记进来，之后的同步不再为它多读一次云端。
@@ -889,6 +905,8 @@ export interface MemoryFragment {
   mood?: string;
   /** Only new automatic archives carry a palace link; summary remains an offline/legacy fallback. */
   palaceMemoryId?: string;
+  /** 自定义 App 写进来的才有：哪个 App、哪个入口、哪一笔（utils/customApps/writes.ts）。 */
+  initiatedBy?: import('./utils/customApps/types').CustomAppWriteOrigin;
 }
 
 export interface SpriteConfig {
@@ -1033,7 +1051,7 @@ export interface DailySchedule {
     date: string;         // YYYY-MM-DD
     slots: ScheduleSlot[];
     generatedAt: number;
-    coverImage?: string;  // 用户自定义角色看板图 (持久化)
+    coverImage?: string;  // 用户自定义角色看板图。生成时未指定则沿用，空串表示移除并停止沿用。
     /**
      * 角色当地凌晨、早、午、晚的独白，按 preDawn、morning、afternoon、evening 取用。
      * 旧日程可能缺少对应时段。
@@ -1416,6 +1434,8 @@ export interface Worldbook extends WorldbookEntryConfig {
     category: string; 
     createdAt: number;
     updatedAt: number;
+    /** 自定义 App 写进来的才有：哪个 App、哪个入口、哪一笔（utils/customApps/writes.ts）。 */
+    initiatedBy?: import('./utils/customApps/types').CustomAppWriteOrigin;
 }
 
 // --- NOVEL / CO-WRITING TYPES ---
@@ -1634,12 +1654,17 @@ export interface VRCardMeta {
     novelTitle?: string;
     /** 本次读到的段落范围 [from, to)（仅 library） */
     segRange?: [number, number];
+    /** Current reading window only; old cards may not carry a total or synopsis. */
+    readingTotalSegments?: number;
+    readingSummary?: string;
+    /** 模型未返回梗概时仅展示本次阅读片段的开头。 */
+    readingExcerpt?: string;
     /** 本次写下的批注 id 列表（与 vr_annotations 双向联动删除/改摘要） */
     annotationIds?: string[];
     /** 本次写下的批注摘要（保留正文，原文省略） */
     annotationExcerpts?: string[];
     /** 带段落锚点的批注引用（用于从动态点回原文跳转） */
-    annotationRefs?: { id?: string; segIdx: number; text: string }[];
+    annotationRefs?: { id?: string; segIdx: number; text: string; sourceQuote?: string; segmentExcerpt?: string }[];
     // --- 听歌房专用 ---
     /** 本次评/听的当前歌（名 - 歌手） */
     songLabel?: string;
@@ -2501,7 +2526,27 @@ export interface SuspendedDate {
 /** 独立剧场达到水位后，旧正文的归档去向。切换策略只影响之后的新归档。 */
 export type StoryTheaterArchiveStrategy = 'summary' | 'vector';
 
+export interface StoryArchiveReviewItem {
+    id: string;
+    content: string;
+    /** Narrative time, e.g. "登基前三日". Never parsed as a device timestamp. */
+    storyDate: string;
+}
+
+export interface StoryArchiveReviewDraft {
+    id: string;
+    revision: number;
+    strategy: StoryTheaterArchiveStrategy;
+    items: StoryArchiveReviewItem[];
+    fromMessageId: number;
+    toMessageId: number;
+    messageCount: number;
+    sourceDigest: string;
+}
+
 export interface StoryTheaterArchive {
+    /** 本次提取的原始节点。供分叉时区分共有前情和分叉后的独立向量。 */
+    memoryNodeIds?: string[];
     id: string;
     strategy: StoryTheaterArchiveStrategy;
     fromMessageId: number;
@@ -2509,6 +2554,9 @@ export interface StoryTheaterArchive {
     messageCount: number;
     /** summary 策略的事件盒正文；vector 策略留空，由独立 charId 分区召回。 */
     summary?: string;
+    /** Text-box events in narrative order. Vector events resolve from memoryNodeIds so edits/deletions stay effective. */
+    reviewItems?: (StoryArchiveReviewItem & { memoryConversions?: StoryTheaterArchive['memoryConversions'] })[];
+    reviewedVector?: boolean;
     createdAt: number;
     /** 用户主动转为角色记忆的回执；与聊天高水位无关，随整机备份保留。 */
     memoryConversions?: Record<string, {
@@ -2543,6 +2591,16 @@ export interface StoryTheaterMask {
  * 消息正文复用 messages 表，charId 使用 `story-theater:${id}` 独立线程；仅显式开启时镜像到角色记忆流。
  */
 export interface StoryTheaterEntry {
+    /** 分叉时留一份独立的原文和已归档前情。旧剧情与家族主线没有此字段。 */
+    branch?: {
+        rootId: string;
+        parentId: string;
+        name: string;
+        forkFloor: number;
+        storyDate?: string;
+        /** 先前在第 0 层分叉的剧情时间。再从继承前情的开头分叉时使用。 */
+        openingDate?: string;
+    };
     id: string;
     title: string;
     premise: string;
@@ -2564,6 +2622,8 @@ export interface StoryTheaterEntry {
     /** 归档时至少留在会话里的最近楼层数；旧数据默认 5。 */
     archiveKeepRecent?: number;
     archiveMode?: 'auto' | 'manual';
+    archiveReviewEnabled?: boolean;
+    pendingArchiveReview?: StoryArchiveReviewDraft;
     archiveStrategy: StoryTheaterArchiveStrategy;
     archives: StoryTheaterArchive[];
     /** 从演员挂载世界书去重得到；只影响本剧情，不改外部挂载。 */
@@ -2649,7 +2709,14 @@ export interface ChibiStudioSlot {
  * QQ捏人工坊：统一管理一只角色在三处的 Q 版形象，可各捏各的、也可一键同步。
  * 图片本体写进各 App 自己的消费字段，这里主要存「再编辑用的完整 state」。
  */
+export interface VectorPetStudioSlot {
+    project: Record<string, unknown>;
+    img?: string;
+    updatedAt: number;
+}
+
 export interface ChibiStudioData {
+    vectorPet?: VectorPetStudioSlot;
     room?: ChibiStudioSlot;
     vr?: ChibiStudioSlot;
     like520?: ChibiStudioSlot;
@@ -2670,6 +2737,8 @@ export interface BankTransaction {
     note: string;
     timestamp: number;
     dateStr: string; // YYYY-MM-DD
+    /** 自定义 App 写进来的才有：哪个 App、哪个入口、哪一笔（utils/customApps/writes.ts）。 */
+    initiatedBy?: import('./utils/customApps/types').CustomAppWriteOrigin;
 }
 
 export interface SavingsGoal {
@@ -3795,6 +3864,28 @@ export interface GroupProfile {
     htmlModeEnabled?: boolean;
     /** HTML 模式自定义提示词（追加在内置提示词之后） */
     htmlModeCustomPrompt?: string;
+    /** 群聊心象：开启后，私聊里开着心象的成员在群里也生成心象。缺省 = 关。见 docs/group-chat.md「心象」。 */
+    psycheEnabled?: boolean;
+    /** 群聊译文：开启后，私聊里开着双语的成员在群里也双语输出（语种按成员自己的）。缺省 = 关。见 docs/group-chat.md「译文」。 */
+    translationEnabled?: boolean;
+    /** 群聊语音条：开启后，私聊里开着语音消息的成员在群里也可以发语音。缺省 = 关。见 docs/group-chat.md「语音条」。 */
+    voiceEnabled?: boolean;
+    /** 群友：只活在这个群里的氛围成员，不是角色。不进 members。见 docs/group-chat.md「群友 NPC」。 */
+    npcs?: GroupNpc[];
+}
+
+/**
+ * 群友。发言落库为 charId = id 的普通群消息。删除只打 removedAt，旧消息仍能认出名字。
+ * id 形如 `npc_<随机>`，不嵌入任何角色 id（迁入为独立用户时会改写字符串里出现的角色 id）。
+ */
+export interface GroupNpc {
+    id: string;
+    name: string;
+    persona: string;
+    /** 头像：和群头像同一种存法（blobref 令牌，转不动时是 data URL）。没有时用首字头像。 */
+    avatar?: string;
+    createdAt: number;
+    removedAt?: number;
 }
 
 export interface GroupTopicBox {
@@ -3824,7 +3915,7 @@ export interface UserProfile {
     /** 这个用户空间中，跟随共用设置的角色使用的心象提示词。 */
     thinkingChainPrompt?: { mode?: 'append' | 'replace'; customPrompt?: string };
     wardrobeOutfits?: import('./apps/room3d/chibi/outfitLibrary').SavedOutfit[];
-    chibiStudio?: { home3D?: HomeFigureSlot };
+    chibiStudio?: { home3D?: HomeFigureSlot; vectorPet?: VectorPetStudioSlot };
     name: string;
     avatar: string;
     bio: string;
@@ -3947,7 +4038,7 @@ export interface HandbookPage {
     content: string;          // 主体文本(也是编辑/兜底渲染用)
     /**
      * 碎片化展示:LLM 生成时若返回 JSON 数组(社媒碎碎念体),解析出来存这里。
-     * 前端有 fragments 走 FragmentCollage 拼贴渲染,无则走 content 段落渲染。
+     * 前端有 fragments 走碎片卡片渲染,无则走 content 段落渲染。
      * user 编辑后会清空 fragments,回退到 content 段落形态。
      */
     fragments?: HandbookFragment[];
@@ -4249,7 +4340,7 @@ export interface LifeRecord {
     /**
      * med:      { name, planId?, time? }
      * expense:  { amount, note }（真实流水在 bank_transactions，此处仅镜像展示用）
-     * exercise: { activity, duration?, note?, routineId?, steps?, activeKcal? }
+     * exercise: { activity, duration?, note?, routineId?, steps?, activeKcal?, countsAsWorkout? }
      * diet:     { text, mealSlot?, metrics?, source? }
      * water:    { amountMl, drinkType? }
      * sleep:    { sleepAt?, wakeAt?, durationMin?, quality?, targetBedtime?, note?, source? }
@@ -4272,6 +4363,8 @@ export interface LifeRecord {
     /** expense 专用：对应 bank_transactions 里的流水 id（否决时回滚删除） */
     bankTxId?: string;
     note?: string;
+    /** 自定义 App 写进来的才有：哪个 App、哪个入口、哪一笔（utils/customApps/writes.ts）。 */
+    initiatedBy?: import('./utils/customApps/types').CustomAppWriteOrigin;
 }
 
 /**
@@ -4293,6 +4386,7 @@ export interface MedPlan {
     createdAt: number;
     planKind?: 'longterm' | 'course';
     intervalDays?: number;     // 默认 1（每天）
+    carryForward?: boolean;    // 默认关。未打卡顺延，下一次间隔按实际记录日计算
     startDate?: string;        // YYYY-MM-DD（course 必填；也作为 interval 锚点）
     endDate?: string;          // YYYY-MM-DD（course 专用，含当天）
 }
@@ -4309,6 +4403,8 @@ export interface LifeRecordSettings {
     hiddenModules?: LifeRecordModule[];
     /** 锻炼周计划：每周目标次数（角色会据此监督执行） */
     exerciseWeeklyGoal?: number;
+    /** 固定项目仅用于快捷录入，历史打卡保留当时的项目和时长。 */
+    exercisePlans?: Array<{ id: string; activity: string; duration?: string }>;
     /** 锻炼周计划：文字规划（如"周一跑步 / 周四力量"），会注入给角色 */
     exercisePlanNote?: string;
     /** 饮食关注的营养指标白名单（未勾选指标前端隐藏、不塞入提示词；空数组 = 纯文字/图片零数字手账模式） */
@@ -4398,6 +4494,8 @@ export interface Anniversary {
     charId: string;
     aiThought?: string;
     lastThoughtGeneratedAt?: number;
+    /** 自定义 App 写进来的才有：哪个 App、哪个入口、哪一笔（utils/customApps/writes.ts）。 */
+    initiatedBy?: import('./utils/customApps/types').CustomAppWriteOrigin;
 }
 
 export interface SocialComment {
@@ -4591,6 +4689,8 @@ export interface EmojiCategory {
 }
 
 export interface Emoji {
+    /** Local-only editing source shared by the stickers made from this look. */
+    chibiSource?: { version: 1; projectRef: string; pose: string; sully: boolean };
     /** Original link retained when a personal backup replaces a cached URL with a local blob. */
     backupSourceUrl?: string;
     contentHash?: string;
@@ -4651,6 +4751,8 @@ export interface FullBackupData {
     assets?: { id: string, data: string }[];
     galleryImages?: GalleryImage[];
     userProfile?: UserProfile;
+    /** 单用户媒体补图。旧版把 userProfile 当完整档案覆盖，因此单独存放。 */
+    userProfileMedia?: import('./utils/userProfileMedia').UserProfileMedia;
     diaries?: DiaryEntry[];
     tasks?: Task[];
     anniversaries?: Anniversary[];
@@ -4717,6 +4819,7 @@ export interface FullBackupData {
     
     mediaAssets?: {
         charId: string;
+        vectorPet?: VectorPetStudioSlot;
         decoration?: import('./utils/decorationMediaBackup').DecorationMediaBackup;
         avatar?: string;
         companionAvatar?: CompanionAvatarConfig;
@@ -4766,6 +4869,7 @@ export interface FullBackupData {
     roomPlates?: any[];      // 房间门牌（情景→语义固化层）
     digestReports?: any[];   // 消化日志（每角色最近 30 条）
     memoryPalaceHighWaterMarks?: Record<string, number>; // charId → lastProcessedMsgId
+    localDocuments?: Record<string, unknown>; // 个人音乐、聊天草稿和待写日记，按明确的键名恢复
     memoryPalaceProgress?: Record<string, string>; // 每角色的消化进度和最近召回回执
     memoryPalaceFlags?: Record<string, string>; // mp_personality_tried_* / mp_first_archive_notice_* 等 UI 标记
     cloudBackupConfig?: CloudBackupConfig;
@@ -4797,6 +4901,8 @@ export interface FullBackupData {
     // 自定义 App：已安装的包和各 App 自己的数据（docs/custom-apps.md「数据」）
     customApps?: import('./utils/customApps/types').InstalledCustomApp[];
     customAppData?: import('./utils/customApps/types').CustomAppDataRecord[];
+    /** 各 App 写回主应用的记录（docs/custom-apps.md「写入记录与撤销」）。 */
+    customAppWrites?: import('./utils/customApps/types').CustomAppWriteRecord[];
     /** 媒体包：只带各 App 的图标（用户换过的再带上包里原图标的留底），恢复时补到本机已装、id 相同的 App 上。 */
     customAppIcons?: Array<{ id: string; icon: string; packageIcon?: string }>;
 

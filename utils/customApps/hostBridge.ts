@@ -17,13 +17,26 @@ export interface CustomAppLogEntry {
   text: string;
 }
 
+export interface CustomAppCallContext {
+  tap: boolean;
+  taps?: number;
+  part(value: unknown): void;
+}
+
 export function createHostBridge(options: {
   port: MessagePort;
   workerSource: string;
-  /** tap：这次调用是不是紧跟着一次真实点按，由渲染器认定。 */
-  host: { call(method: string, args: unknown[], context: { tap: boolean }): Promise<unknown> };
+  /**
+   * tap：这次调用是不是紧跟着一次真实点按；taps：写入时渲染器看到的点按总数。都由渲染器认定。
+   * part：这次调用还没返回时往回送一段中间结果（流式调模型的正文片段）；调用结束后再调不会送出。
+   */
+  host: { call(method: string, args: unknown[], context: CustomAppCallContext): Promise<unknown> };
   onStopped(reason: CustomAppStopReason): void;
   onLog(entry: CustomAppLogEntry): void;
+  /** App 画的菜单入口被点了。 */
+  onMenu?(): void;
+  /** App 页面上有没有菜单入口。 */
+  onMenuAnchor?(present: boolean): void;
 }): { dispose(): void } {
   const { port, host } = options;
   let disposed = false;
@@ -48,15 +61,23 @@ export function createHostBridge(options: {
         }
         pending += 1;
         const tap = message.tap === true;
+        const taps = typeof message.taps === 'number' && Number.isSafeInteger(message.taps) ? message.taps : undefined;
+        // 中间结果只属于这一次调用：返回之后迟到的一律丢掉。按这次调用自己的标记判断，不按编号：编号是 App 给的，可以重复。
+        let settled = false;
+        const part = (value: unknown) => {
+          if (!settled) send({ t: 'part', n, value });
+        };
         // 先包一层，host.call 同步抛错也走同一条失败路径。
         Promise.resolve()
-          .then(() => host.call(method, args, { tap }))
+          .then(() => host.call(method, args, taps === undefined ? { tap, part } : { tap, taps, part }))
           .then(
             (value) => {
+              settled = true;
               pending -= 1;
               send({ t: 'ret', n, ok: true, value });
             },
             (error: unknown) => {
+              settled = true;
               pending -= 1;
               const code = error instanceof Error && ERROR_CODES.has(error.message) ? error.message : 'internal_error';
               send({ t: 'ret', n, ok: false, error: code });
@@ -73,6 +94,12 @@ export function createHostBridge(options: {
         if (typeof message.level === 'string' && LOG_LEVELS.has(message.level) && typeof message.text === 'string') {
           options.onLog({ level: message.level as CustomAppLogEntry['level'], text: message.text });
         }
+        break;
+      case 'menu':
+        options.onMenu?.();
+        break;
+      case 'menu-anchor':
+        if (typeof message.present === 'boolean') options.onMenuAnchor?.(message.present);
         break;
       default:
         break;
@@ -104,6 +131,8 @@ export function startCustomAppSession(options: {
   flush(): void;
   onStopped(reason: CustomAppStopReason): void;
   onLog(entry: CustomAppLogEntry): void;
+  onMenu?(): void;
+  onMenuAnchor?(present: boolean): void;
   /** 必需的权限用户没给全，App 没有启动。 */
   onRequiredDenied(): void;
 }): { dispose(): void } {
@@ -133,7 +162,10 @@ export function startCustomAppSession(options: {
         options.onRequiredDenied();
         return;
       }
-      bridge = createHostBridge({ port: options.port, workerSource: options.workerSource, host, onStopped: stop, onLog: options.onLog });
+      bridge = createHostBridge({
+        port: options.port, workerSource: options.workerSource, host, onStopped: stop, onLog: options.onLog,
+        onMenu: options.onMenu, onMenuAnchor: options.onMenuAnchor,
+      });
     },
     () => { if (!disposed) stop('worker-error'); },
   );

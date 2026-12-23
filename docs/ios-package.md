@@ -12,7 +12,7 @@
 - 和网页版、安卓包同一分支、同一套源码。平台差异靠构建时变量和运行时平台判断处理，不另开分支。
 - 打包命令是 `pnpm build:ios`：下载 Live2D 核心库、以 `VITE_NATIVE_TARGET=ios` 构建网页部分、同步进 `ios/` 工程，之后在 Xcode 里签名归档。这个变量同时关掉安卓专用的原生推送通道和 APK 自更新。
 - 代码里用 [`utils/iosPackage.ts`](../utils/iosPackage.ts) 的 `packageHas(功能名)` 判断这份构建带不带某个功能。判断放在「功能是否生效」处：从网页版导入的备份可能带着已开启的配置，在 iOS 包里同样不生效，数据原样保留。
-- iOS 包从 dev / master 构建。安卓「同包内置 canary」那套构建变量（`SULLY_ANDROID_DUAL_CHANNEL`）不用于 iOS：审核后可切换到另一套前端属于审核指南 2.3.1 / 2.5.2 禁止的隐藏功能。
+- iOS 包从 dev / master 构建，不从安卓「同包内置 canary」的分支打包（那套构建不在 dev / master 上）：审核后可切换到另一套前端属于审核指南 2.3.1 / 2.5.2 禁止的隐藏功能。
 - `ios/` 原生工程提交进仓库。Xcode 工程不含签名证书，原生改动需要有记录。
 - 只支持 iPhone（Xcode 的 `TARGETED_DEVICE_FAMILY` 为 `1`，主 App 和通知服务扩展一致）。界面按手机竖屏设计，没有在 iPad 上验证过；声明支持 iPad 时审核可能拿 iPad 测。iPad 上仍能以 iPhone 兼容模式安装运行。适配 iPad 的计划见 [`plans/apple-platforms-roadmap.md`](../plans/apple-platforms-roadmap.md)。
 - 图标用 `assets/icon.png` 的粉色水母，缩成 1024 并去掉透明通道；启动图是米白底、水母居中。两者替换了 Capacitor 生成工程时自带的蓝色十字，`utils/iosPackageShell.test.ts` 防止换回默认图。
@@ -36,6 +36,18 @@ Live2D 的处理依据是 Live2D Proprietary Software License Agreement 第 5 �
 
 AI 生成的 HTML 卡片、协同工作作品、美化装扮、桌面的自制模板组件都是不可执行的内容（卡片和模板组件的 iframe 不带 `allow-scripts`，作品与装扮只有样式和数据），不在此限。协同工作里唯一带代码的作品是「App 制作」：这个制作器在 iOS 包里不出现，备份恢复来的这类作品只能看静态预览、装不了。模板组件的沙盒为什么永远不开脚本权限，见 [`launcher-widgets.md`](./launcher-widgets.md) 的「安全模型」。
 
+### 自定义 App 只认过审的
+
+自定义 App（[`custom-apps.md`](./custom-apps.md)）是用 JavaScript 写的小应用，按 2.5.2 属于包外代码。审核指南 4.7 允许应用里运行 HTML5 / JavaScript 小应用，条件是宿主对它提供的每一个小应用负责，包括确保它们符合审核指南和适用的法律。近期审核对「运行用户导入或 AI 生成的代码」的应用收得很紧。
+
+所以 iOS 包只装、只运行通过人工审核的包（指纹在审核名单的「过审」里，见 [`custom-apps.md`](./custom-apps.md)「审核」）。审核名单就是宿主对这些小应用负责的记录：每个过审的包都有人看过源码，有问题可以撤销，撤销后 iOS 包里打不开。没过审的包没人看过，宿主没法为它负责，所以导入文件、协同工作的「App 制作」和应用管理里的「下载开发文档」都不出现。授权方面和网页版一样：过审 App 的写入「不再询问」、调模型的逐次询问开关照常可用。
+
+4.7.4 要求每个小应用都有能直接打开的通用链接。过审的包本来就有安装链接 `https://friedsully.com/?install-app=<指纹>`，主 App 声明了关联域名 `applinks:friedsully.com`（`ios/App/App/App.entitlements`），站点上的 `public/.well-known/apple-app-site-association` 只认带 `install-app` 参数的根路径和 `/canary/`，其他网址照常在浏览器里打开。在装了 iOS 包的手机上点安装链接会直接进 App 的链接安装，时机和网页带着参数打开一样，排在首次启动确认、锁屏和版本公告之后（`components/PhoneShell.tsx`）。
+
+- 关联文件没有扩展名，`public/_headers` 让它按 `application/json` 返回。苹果从自己的 CDN 取这个文件，不跟随跳转，站点上不能给这个路径加跳转。
+- 文件里的应用标识是「团队编号 + 包名」，团队编号和 `utils/deploymentSource.ts` 里登记的官方值一致。换团队或包名要一起改，`utils/customAppsPackageGate.test.ts` 会挂。
+- 在开发者后台的 App ID 上要开 Associated Domains 能力，自动签名会在构建时开好。
+
 ## iOS 包不带的功能
 
 | 功能 | 原因 |
@@ -48,7 +60,9 @@ AI 生成的 HTML 卡片、协同工作作品、美化装扮、桌面的自制�
 | 美化投稿 | 投稿有作者账号，但没有删除账号的途径（5.1.1(v)）；凭码领取与装扮库浏览保留，装扮库补举报入口 |
 | 打赏入口（赞赏码） | 给开发者的打赏须走应用内购买（3.1.1） |
 | 主屏图标编辑器 | 注入网页图标对原生应用无效 |
-| 应用管理与自定义 App | 用户导入的 App 包是包外代码，装上就会执行，不符合 2.5.2 |
+| 没过审的自定义 App（导入文件、安装、运行） | 没人看过的包外代码，宿主没法为它负责（2.5.2、4.7）；过审的照常装、照常用，见上文「自定义 App 只认过审的」 |
+| 带敏感内容标签的自定义 App（浏览、安装、运行） | 审核时标为成人、血腥猎奇或其他敏感内容的版本，按没过审处理；见 [`custom-apps.md`](./custom-apps.md)「敏感内容标签」 |
+| 协同工作「App 制作」、应用管理「下载开发文档」 | 做出来的都是没过审的包，装不上 |
 
 这些功能在网页版和安卓包里不受影响。
 
@@ -56,7 +70,17 @@ AI 生成的 HTML 卡片、协同工作作品、美化装扮、桌面的自制�
 
 - 小红书没有统一的启用判断，闸在配置的来源处：`gateXhsForPackage`（`utils/xhsMcpConfig.ts`）让界面、提示词、聊天工具和云端快照读到的小红书配置一律是关闭，存储和备份导出用原值。新增直接读 `os_realtime_config` 的地方也要过这道闸。
 - 邮局、诗集、微博、网易云、美化投稿的闸在各自的请求出口和「是否已接入」的判定处；彼方的房间用 `vrRoomInPackage`（`utils/vrWorld/constants.ts`）。
-- 自定义 App（[`custom-apps.md`](./custom-apps.md)）的闸落在每个入口和安装处：应用管理不进内置 App 清单；`isAppInPackage`（`constants.tsx`）让 `openApp` 打不开应用管理和运行页，`openCustomApp`、`openAppManager` 一开头就返回；`installCustomApp` 直接拒装；桌面不画 `capp:` 图标；启动时不出「上次没有正常退出」的提示；冷启动快照不报安装数。从网页版备份恢复来的 App 和它们的数据照常留在库里、照常进出备份，桌面上的格子按「数据往返无损」原样写回。运行库和渲染器仍在包里，但没有入口能走到它们，判断放在「是否生效」处，构建时不另外剔除。`utils/customAppsPackageGate.test.ts` 钉住。
+- 自定义 App（[`custom-apps.md`](./custom-apps.md)）的入口在 iOS 包里都开着：应用管理在桌面上，拉审核名单，安装链接和通用链接都能进链接安装，启动时照常提示「上次没有正常退出」，冷启动快照报安装数。闸用 `packageHas('unreviewedCustomApps')`、`packageHas('restrictedCustomApps')` 和 `packageHas('customAppMaker')` 判断，落在这几处：
+  - 安装：`installCustomApp`（`utils/customApps/installed.ts`）在写库之前现拉一次名单，不在「过审」里就拒装并给出「此版本只能安装通过审核的应用」；拉不到名单也拒装。不用本机存的那份，那份可能是撤销之前的。
+  - 运行：`checkCustomAppBeforeLaunch`（`utils/customApps/reviewSync.ts`）照常限时拉名单，拉不到用本机存的；一份名单都没有、核对失败或不在「过审」里，运行页不启动 App 的代码，只显示「此版本只能运行通过审核的应用」和返回。撤销的照常弹撤销提示，但没有「继续作为未审 App 使用」，只有「导出数据并停用」和「返回」；在网页版点过的「继续使用」在 iOS 包里不算数。
+  - 带敏感内容标签的版本：本机记成未审（`reviewSourceOf`），安装和运行因此走上面两道闸，拦下时的文案换成「此应用包含敏感内容，仅支持网页版与安卓版」；链接安装在下载之前就拦（`installLink.ts`）；浏览页滤掉带标条目（`CustomAppCatalog.tsx`）。
+  - 桌面只画过审的 App 的图标，没过审的格子按「数据往返无损」原样写回。
+  - 「能不能打开」是同一道判断 `canOpenCustomApp`（`utils/customApps/installed.ts`）：停用的打不开，iOS 包里没过审（含带敏感内容标签）的也打不开。除了桌面图标和运行页，它还管着：私聊里 App 消息下的「打开」按钮不画（`customAppOpenButton`）；已经在桌面上的这个 App 的组件原位显示「应用不可用」占位（停用的显示「应用已停用」，`customAppWidgetState`）；整理模式的组件库不列它的组件（`customAppWidgetKinds` 的 `openable`）；应用管理里它的「打开」不可用。
+  - 制作器：协同工作不列「App 制作」，备份恢复来的这类作品只能预览，安装按钮被校验报错挡住；`openAppManagerToInstall` 一开头就返回。
+
+  从网页版备份恢复来的没过审的 App 和它们的数据照常留在库里、照常进出备份，导回网页版照常可用。`utils/customAppsPackageGate.test.ts` 钉住。
+
+  过审的 App 在 iOS 包里接口和网页版一样，选取图片、识图、语音合成和播放声音照常可用，没有另加的闸。选图弹窗里的「选择图片」拉起 WKWebView 的文件输入框，从相册选图走系统选择器、不申请读相册；网页容器设了播放不需要用户点按，声音不靠打开 App 时的静音解锁；iPhone 上网页改不了 `<audio>` 的音量，`volume` 不起作用。细节见 [`custom-apps.md`](./custom-apps.md)「平台」。
 - 音乐 App 在 iOS 包里只有本地导入的音频，见 [`local-music.md`](./local-music.md)。
 - 公开装扮库的举报入口见 [`beauty-share.md`](./beauty-share.md)。读者给作者的留言（Repo）经人工审核后才转交，iOS 包保留。
 
@@ -77,8 +101,8 @@ AI 生成的 HTML 卡片、协同工作作品、美化装扮、桌面的自制�
 
 | 数据 | 保存时怎么保留 | 实现 |
 |---|---|---|
-| 桌面图标顺序 | 小红书两个 App、应用管理和自定义 App 留在存储顺序里原来的格子上 | `launcherOrderForSave`（`utils/packageHiddenEntries.ts`） |
-| 桌面坐标布局 | 小红书两个 App、应用管理和自定义 App 带着原来的页号和格子写回存储，回到网页版优先占回原位 | `mergeLayoutForSave`（`utils/launcherLayout.ts`） |
+| 桌面图标顺序 | 小红书两个 App 和没过审的自定义 App 留在存储顺序里原来的格子上 | `launcherOrderForSave`（`utils/packageHiddenEntries.ts`） |
+| 桌面坐标布局 | 小红书两个 App 和没过审的自定义 App 带着原来的页号和格子写回存储，回到网页版优先占回原位 | `mergeLayoutForSave`（`utils/launcherLayout.ts`） |
 | 悬浮球快捷导航 | 只写改动的那一格，其余格子按存储原值写回 | `setNavigationBallSlot`（`utils/navigationBall.ts`） |
 | 音乐播放队列 | 网易云歌留在原位置，本地歌那几格换成现在的；没在放本地歌时仍指向原来那首 | `saveState`（`context/MusicContext.tsx`） |
 | 哔哔接话任务 | 挂在微博帖子上的任务不因「帖子看不到」被标记结束 | `prepareFriendFeedEmotionTask`（`utils/friendFeedEmotion.ts`） |
@@ -95,7 +119,7 @@ AI 生成的 HTML 卡片、协同工作作品、美化装扮、桌面的自制�
 
 安卓靠核对安装包签名证书，iOS 对应核对「开发者团队编号 + 应用包名」，由一个原生插件读出后与代码里登记的官方值比对。自行构建或重新签名的包团队编号不同，照常显示来源提示；官方包不显示。原生插件是 `ios/App/App/AppIdentityPlugin.swift`，团队编号取自钥匙串默认访问组的前缀，随实际签名变化。官方团队编号登记在 `utils/deploymentSource.ts`，是在真机上由这个插件读出来核对过的值。
 
-官方 iOS 包可以用官方中转（「大陆连接优化」）。中转服务端按请求来源放行（`infra/amsg-relay/relay.py` 的 `ALLOWED_ORIGINS`），名单里有 iOS 安装包的来源 `capacitor://localhost`；重新签名的包来源相同，服务端分不出来，由客户端按团队编号挡下。
+官方 iOS 包可以用官方中转（「大陆连接优化」），能开的有主动消息 2.0、点单、搜索与笔记，不列小红书和网易云。中转服务端按请求来源放行（`infra/amsg-relay/relay.py` 的 `ALLOWED_ORIGINS`），名单里有 iOS 安装包的来源 `capacitor://localhost`；重新签名的包来源相同，服务端分不出来，由客户端按团队编号挡下。
 
 中转令牌对应 Discord 账号，中转按账号记每日流量，所以隐私清单和后台的隐私标签申报「用户 ID」：关联身份、不用于跟踪、用途为 App 功能。按账号记的流量字节数和请求次数只用于限额，不描述用户在 App 里做了什么，不另报「使用数据」；「其他使用数据」那一项已按使用统计申报为不关联身份，改成关联会让标签误称统计数据关联身份。
 

@@ -48,6 +48,9 @@ export class ReplyRun {
     private controller = new AbortController();
     readonly signal = this.controller.signal;
     private savedIds = new Set<number>();
+    private savedAssistantId?: number;
+    get lastAssistantId(): number | undefined { return this.signal.aborted ? undefined : this.savedAssistantId; }
+    get hasAssistantMessage(): boolean { return this.lastAssistantId !== undefined; }
     private stoppedDisplay?: Display;
     private settling?: Promise<void>;
     private completed = false;
@@ -95,6 +98,7 @@ export class ReplyRun {
             ...message, metadata: { ...message.metadata, chatTurnId: this.localTurnId },
         });
         this.savedIds.add(id);
+        if (message.role === 'assistant' && message.charId === this.charId && !message.groupId) this.savedAssistantId = id;
         // A transaction can complete after stop was clicked. Never leave its unseen row behind.
         if (this.signal.aborted && !this.stoppedDisplay?.ids.has(id)) await DB.deleteMessages([id]);
         this.check();

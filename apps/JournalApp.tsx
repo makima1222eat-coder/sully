@@ -10,6 +10,7 @@ import Modal from '../components/os/Modal';
 import TokenImg from '../components/os/TokenImg';
 import { isImageValue } from '../utils/blobRef';
 import { safeResponseJson, extractJson } from '../utils/safeApi';
+import { isTruncatedCompletionAtOutputLimit, MIN_FIXED_OUTPUT_TOKENS, outputLimitIncompleteMessage } from '../utils/outputLimit';
 import { normalizeMessageContent } from '../utils/messageFormat';
 import { injectMemoryPalace, ingestDiaryToPalace, resolveMemoryPalaceLlm, type DiaryIngestResult } from '../utils/memoryPalace/pipeline';
 import { getRoomLabel } from '../utils/memoryPalace/types';
@@ -102,6 +103,11 @@ const JournalApp: React.FC = () => {
     const [diaries, setDiaries] = useState<DiaryEntry[]>([]);
     const [currentEntry, setCurrentEntry] = useState<DiaryEntry | null>(null);
     const [selectedDate, setSelectedDate] = useState<string>(getLocalDateStr());
+    // 生成要等很久，期间用户可能换了角色或翻到别的日记；结果回来时按这两个值判断界面还在不在原处
+    const selectedCharIdRef = useRef<string | null>(null);
+    selectedCharIdRef.current = selectedChar?.id ?? null;
+    const currentEntryIdRef = useRef<string | null>(null);
+    currentEntryIdRef.current = currentEntry?.id ?? null;
 
 
     // Editor State
@@ -591,10 +597,15 @@ Structure:
             // 自动发送 / 同步到聊天：char 有回复 → 卡片落地到对应角色的聊天历史。
             // 重交换（同一日记重新让 char 写回复）会复用已有 chatCardMessageId 走更新而不是再创建一条。
             const synced = await syncDiaryCardToChat(updatedEntry, selectedChar);
-            setCurrentEntry(synced);
             await DB.saveDiary(synced);
-            await loadDiaries(selectedChar.id);
-            setActiveTab('char');
+            // 结果照样落库；界面只在用户还停在这本、这一篇时才刷新。
+            // 换了角色还把旧日记塞回编辑器，之后一保存就会拿新角色的名字头像去改旧角色聊天里的卡片。
+            const stillOnSameChar = selectedCharIdRef.current === selectedChar.id;
+            if (stillOnSameChar && currentEntryIdRef.current === currentEntry.id) {
+                setCurrentEntry(synced);
+                setActiveTab('char');
+            }
+            if (stillOnSameChar) await loadDiaries(selectedChar.id);
             addToast(isRewrite ? '角色日记已重新写好 · 已同步到聊天' : '对方已回复 · 已同步到聊天', 'success');
 
         } catch (e: any) {
@@ -663,7 +674,7 @@ ${charPart}
                     model: apiConfig.model,
                     messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'memory.summary' }, [{ role: 'user', content: prompt }])),
                     temperature: 0.4,
-                    max_tokens: 1200,
+                    max_tokens: MIN_FIXED_OUTPUT_TOKENS,
                 }),
                 __sullyMeta: {
                     appId: 'journal',
@@ -674,7 +685,9 @@ ${charPart}
                 },
             } as RequestInit);
             if (!response.ok) throw new Error(`主 API 失败 (${response.status})`);
-            const data = await safeResponseJson(response);
+            const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
+            // 半句总结不存：归档之后补不回来
+            if (isTruncatedCompletionAtOutputLimit(data)) throw new Error(outputLimitIncompleteMessage(true));
             let s = (data.choices?.[0]?.message?.content || '').trim();
             s = s.replace(/^["'「『]|["'」』]$/g, '').trim();
             if (!s) throw new Error('归档总结为空');
@@ -900,11 +913,6 @@ ${charPart}
                 isOpen={true}
                 title={`已归档 · ${archiveResult.date}`}
                 onClose={() => setArchiveResult(null)}
-                footer={
-                    <button onClick={() => setArchiveResult(null)} className="w-full py-3 bg-amber-500 text-white font-bold rounded-2xl active:scale-95 transition-transform">
-                        知道了
-                    </button>
-                }
             >
                 <div className="space-y-3 text-sm text-slate-700 leading-relaxed max-h-[60vh] overflow-y-auto no-scrollbar pr-1">
                     {/* 顶部一行: 数据流向示意 */}

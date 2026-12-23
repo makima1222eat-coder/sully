@@ -408,6 +408,101 @@ function makeModelCall(input) {
   };
 }
 
+// utils/assistantThinking.ts
+var isThinkingPart = (part) => part?.thought === true || ["thinking", "thought", "reasoning", "reasoning.text", "reasoning.summary"].includes(part?.type);
+var isOpaquePart = (part) => ["redacted_thinking", "reasoning.encrypted", "thought_signature"].includes(part?.type);
+function plainText(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(plainText).join("");
+  if (!value || typeof value !== "object" || isOpaquePart(value)) return "";
+  return plainText(value.text ?? value.thinking ?? value.summary ?? value.content ?? value.value);
+}
+function contentParts(value) {
+  if (typeof value === "string") return { content: value, reasoning: "" };
+  if (Array.isArray(value)) return value.map(contentParts).reduce((all, part) => ({
+    content: all.content + part.content,
+    reasoning: all.reasoning + part.reasoning
+  }), { content: "", reasoning: "" });
+  if (!value || typeof value !== "object" || isOpaquePart(value)) return { content: "", reasoning: "" };
+  if (isThinkingPart(value)) return { content: "", reasoning: plainText(value) };
+  return contentParts(value.text ?? value.content ?? value.value);
+}
+function readAssistantMessage(message) {
+  const parts = contentParts(message?.content);
+  const aliases = [message?.reasoning_content, message?.reasoning, message?.thinking].map(plainText);
+  const native = aliases.find((text2) => text2.trim().length > 0) || aliases.find((text2) => text2.length > 0) || "";
+  const details = Array.isArray(message?.reasoning_details) ? message.reasoning_details.filter(isThinkingPart).map(plainText).join("") : "";
+  const reasoning = [native.trim() ? native : details || native, parts.reasoning].filter(Boolean);
+  return { content: parts.content, reasoning: [...new Set(reasoning)].join("\n\n") };
+}
+function splitInlineThinking(text2) {
+  const open2 = /<(think|thinking|thought)(?:\s[^>]*)?>/gi;
+  let content = "", cursor = 0;
+  const blocks = [];
+  let match;
+  while (match = open2.exec(text2)) {
+    content += text2.slice(cursor, match.index);
+    const close2 = new RegExp(`<\\/\\s*${match[1]}\\s*>`, "gi");
+    close2.lastIndex = open2.lastIndex;
+    const end = close2.exec(text2);
+    const block = text2.slice(open2.lastIndex, end ? end.index : text2.length).trim();
+    if (block) blocks.push(block);
+    cursor = end ? close2.lastIndex : text2.length;
+    open2.lastIndex = cursor;
+    if (!end) break;
+  }
+  return { content: content + text2.slice(cursor), reasoning: blocks.join("\n\n") };
+}
+function readAssistantThinking(message, override) {
+  const parts = readAssistantMessage(message);
+  return [override?.trim() || parts.reasoning.trim(), splitInlineThinking(parts.content).reasoning].filter(Boolean).join("\n\n");
+}
+
+// utils/outputLimit.ts
+var OUTPUT_LIMIT_REASONS = /* @__PURE__ */ new Set(["length", "max_tokens", "max_output_tokens"]);
+function isOutputLimitReason(reason) {
+  return typeof reason === "string" && OUTPUT_LIMIT_REASONS.has(reason.trim().toLowerCase());
+}
+function readFinishReason(data) {
+  const choice = data?.choices?.[0];
+  const reason = choice?.finish_reason || choice?.native_finish_reason;
+  return typeof reason === "string" && reason ? reason : void 0;
+}
+function isEmptyCompletionAtOutputLimit(data) {
+  const choice = data?.choices?.[0];
+  if (!choice || !isOutputLimitReason(readFinishReason(data))) return false;
+  const message = choice.message ?? choice.delta;
+  if (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) return false;
+  return !splitInlineThinking(readAssistantMessage(message).content).content.trim();
+}
+var OUTPUT_LIMIT_MARKER = "\u8F93\u51FA\u4E0A\u9650\uFF08max_tokens\uFF09\u592A\u5C0F";
+function limitPart(maxTokens) {
+  return Number.isFinite(maxTokens) && Number(maxTokens) > 0 ? `\uFF08\u8FD9\u6B21\u662F ${Math.floor(Number(maxTokens))}\uFF09` : "";
+}
+function outputLimitPushMessage() {
+  return `\u6A21\u578B\u6CA1\u5199\u51FA\u56DE\u590D\uFF1A${OUTPUT_LIMIT_MARKER}\uFF0C\u53EF\u4EE5\u8C03\u4F4E\u601D\u8003\u6216\u8C03\u5927\u300C\u79C1\u804A\u6700\u5927\u751F\u6210 Token\u300D\u3002`;
+}
+var OUTPUT_LIMIT_FIXED_MARKER = "\u8FD9\u9879\u529F\u80FD\u7684\u4E0A\u9650\u662F\u56FA\u5B9A\u7684";
+function outputLimitMessageFixed(maxTokens) {
+  return `\u6A21\u578B\u6CA1\u6709\u5199\u51FA\u6B63\u6587\uFF1A${OUTPUT_LIMIT_MARKER}${limitPart(maxTokens)}\uFF0C\u5E26\u601D\u8003\u7684\u6A21\u578B\u4F1A\u5148\u628A\u989D\u5EA6\u7528\u5728\u601D\u8003\u4E0A\u3002${OUTPUT_LIMIT_FIXED_MARKER}\uFF0C\u53EF\u4EE5\u8C03\u4F4E\u6216\u5173\u95ED\u601D\u8003\uFF1B\u4ECD\u7136\u51FA\u73B0\uFF0C\u8BF7\u5411\u6211\u4EEC\u53CD\u9988\u3002`;
+}
+function isTruncatedCompletionAtOutputLimit(data) {
+  const choice = data?.choices?.[0];
+  if (!choice || !isOutputLimitReason(readFinishReason(data))) return false;
+  const message = choice.message ?? choice.delta;
+  if (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) return false;
+  return !!splitInlineThinking(readAssistantMessage(message).content).content.trim();
+}
+function outputLimitTruncatedNote() {
+  return "\u8FBE\u5230\u8F93\u51FA\u4E0A\u9650\uFF08max_tokens\uFF09\uFF0C\u56DE\u590D\u88AB\u622A\u65AD";
+}
+function describeOutputLimit(data) {
+  const message = data?.choices?.[0]?.message ?? data?.choices?.[0]?.delta;
+  if (!isOutputLimitReason(readFinishReason(data))) return "";
+  if (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) return "";
+  return `\uFF08${outputLimitTruncatedNote()}\uFF09`;
+}
+
 // utils/amsgReproduction.ts
 var DIAGNOSTIC_NAMESPACE = "amsg:diagnostic";
 var DIAGNOSTIC_CHAR_ID = "amsg-diagnostic";
@@ -951,6 +1046,32 @@ var buildLimitsBrief = (input) => {
   return ["\u7528\u6237\u7ED9\u4F60\u5B9A\u7684\u89C4\u77E9\uFF08\u7CFB\u7EDF\u7167\u7740\u6267\u884C\uFF1A\u8D85\u51FA\u7684\u6392\u4E0D\u4E0A\uFF0C\u6392\u4E0A\u4E86\u5230\u70B9\u4E5F\u4E0D\u53D1\uFF09\uFF1A", ...lines].join("\n");
 };
 
+// utils/amsgTemplateParts.ts
+var decodeTemplate = (parts, messages) => {
+  if (!Array.isArray(parts) || !Array.isArray(messages)) return null;
+  let template = "";
+  for (const part of parts) {
+    if (typeof part === "string") {
+      template += part;
+      continue;
+    }
+    if (!Array.isArray(part) || part.length !== 3 || !part.every((n) => Number.isInteger(n) && n >= 0)) return null;
+    const [message, start, length] = part;
+    const content = messages[message]?.content;
+    if (typeof content !== "string" || start + length > content.length) return null;
+    template += content.slice(start, start + length);
+  }
+  return template;
+};
+var expandFirePackTemplate = (pack) => {
+  const record2 = pack;
+  if (!record2 || typeof record2 !== "object" || record2.templateParts === void 0) return;
+  const template = record2.template ?? decodeTemplate(record2.templateParts, record2.chat?.messages);
+  if (template === null) return;
+  record2.template = template;
+  delete record2.templateParts;
+};
+
 // utils/amsgTaskKinds.ts
 var AMSG_TASK_KIND_KEY = "amsgKind";
 var readTaskKind = (metadata) => {
@@ -1386,6 +1507,7 @@ var chatFieldOk = (chat) => {
 var parseFirePack = (value) => {
   try {
     const parsed = JSON.parse(value);
+    expandFirePackTemplate(parsed);
     if (parsed && typeof parsed === "object" && parsed.v === FIRE_PACK_VERSION && chatFieldOk(parsed.chat) && typeof parsed.template === "string" && parsed.template.length > 0 && (parsed.lastUserMessageAt === null || typeof parsed.lastUserMessageAt === "number") && (parsed.lastAwayAnchorAt === void 0 || parsed.lastAwayAnchorAt === null || typeof parsed.lastAwayAnchorAt === "number") && typeof parsed.tzId === "string" && parsed.tzId.length > 0 && typeof parsed.userTzId === "string" && parsed.userTzId.length > 0 && typeof parsed.targetName === "string" && typeof parsed.builtAt === "number" && Array.isArray(parsed.pendingTasks) && (parsed.scene === null || typeof parsed.scene === "object") && (parsed.appLocks === void 0 || Array.isArray(parsed.appLocks) && parsed.appLocks.every(
       (l) => !!l && typeof l.label === "string" && Number.isFinite(l.until)
     )) && typeof parsed.selfScheduleEnabled === "boolean") {
@@ -2005,7 +2127,7 @@ function pickStaleStoppedReplyKeys(rows, nowMs = Date.now(), protectKey) {
   return [...stale];
 }
 
-// node_modules/.pnpm/@rei-standard+amsg-server@4_86c92d6a6f99aa911858ddd3d6a1562c/node_modules/@rei-standard/amsg-server/dist/chunk-R2CRPRKR.mjs
+// node_modules/.pnpm/@rei-standard+amsg-server@4.1.0_@neondatabase+serverless@1.1.0_pg@8.22.0/node_modules/@rei-standard/amsg-server/dist/chunk-R2CRPRKR.mjs
 var CLEANUP_BATCH_LIMIT = 100;
 var UPDATABLE_COLUMNS = /* @__PURE__ */ new Set([
   "user_id",
@@ -3309,7 +3431,7 @@ function stringifyDecisionForError(value) {
   }
 }
 
-// node_modules/.pnpm/@rei-standard+amsg-server@4_86c92d6a6f99aa911858ddd3d6a1562c/node_modules/@rei-standard/amsg-server/dist/chunk-QET334UA.mjs
+// node_modules/.pnpm/@rei-standard+amsg-server@4.1.0_@neondatabase+serverless@1.1.0_pg@8.22.0/node_modules/@rei-standard/amsg-server/dist/chunk-KBDFBQFR.mjs
 var DAY_MS2 = 24 * 60 * 60 * 1e3;
 var MAX_LISTED_SKIPPED_OCCURRENCES = 32;
 var MAX_ADJUST_STEPS = 32;
@@ -3602,8 +3724,40 @@ function summarizeErrorCause(error, stage) {
   }
   return cause;
 }
+var DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+function looksGzipped(bytes) {
+  return bytes.length >= 2 && bytes[0] === 31 && bytes[1] === 139;
+}
+async function gunzipToText(bytes, maxBytes) {
+  const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_REQUEST_BODY_BYTES;
+  const reader = new Response(bytes).body.pipeThrough(new DecompressionStream("gzip")).getReader();
+  const decoder = new TextDecoder("utf-8");
+  let text2 = "";
+  let total = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      throw Object.assign(
+        new Error(`\u89E3\u538B\u540E\u7684\u8BF7\u6C42\u4F53\u8D85\u8FC7 ${limit} \u5B57\u8282\u4E0A\u9650`),
+        { code: "REQUEST_BODY_TOO_LARGE", maxBytes: limit }
+      );
+    }
+    text2 += decoder.decode(value, { stream: true });
+  }
+  return text2 + decoder.decode();
+}
+async function gzipBytes(bytes) {
+  if (typeof CompressionStream !== "function") return null;
+  const stream = new Response(bytes).body.pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
 var base64ToBytes2 = base64UrlToBytes;
 var TAG_LENGTH_BYTES = 16;
+var ENVELOPE_GZIP_MIN_BYTES = 1024;
+var DEFAULT_MAX_RESPONSE_GZIP_BYTES = 256 * 1024;
 var AES_KEY_CACHE_MAX = 128;
 var aesKeyCache = /* @__PURE__ */ new Map();
 function importAesKey(hexKey, usage) {
@@ -3640,8 +3794,8 @@ async function aesGcmSeal(hexKey, iv, plaintextBytes) {
     plaintextBytes
   ));
   return {
-    ciphertext: sealed.slice(0, sealed.length - TAG_LENGTH_BYTES),
-    authTag: sealed.slice(sealed.length - TAG_LENGTH_BYTES)
+    ciphertext: sealed.subarray(0, sealed.length - TAG_LENGTH_BYTES),
+    authTag: sealed.subarray(sealed.length - TAG_LENGTH_BYTES)
   };
 }
 async function aesGcmOpen(hexKey, iv, ciphertext, authTag) {
@@ -3659,7 +3813,7 @@ async function deriveUserEncryptionKey(userId, masterKey) {
   const digest = await globalThis.crypto.subtle.digest("SHA-256", utf8(masterKey + userId));
   return bytesToHex(new Uint8Array(digest)).slice(0, 64);
 }
-async function decryptPayload(encryptedPayload, encryptionKey) {
+async function decryptPayload(encryptedPayload, encryptionKey, options = {}) {
   const { iv, authTag, encryptedData } = encryptedPayload;
   const plain = await aesGcmOpen(
     encryptionKey,
@@ -3667,12 +3821,17 @@ async function decryptPayload(encryptedPayload, encryptionKey) {
     base64ToBytes2(encryptedData),
     base64ToBytes2(authTag)
   );
-  return JSON.parse(utf8Decode(plain));
+  return JSON.parse(looksGzipped(plain) ? await gunzipToText(plain, options.maxBytes) : utf8Decode(plain));
 }
-async function encryptPayload(payload, encryptionKey) {
-  const plaintext = typeof payload === "string" ? payload : JSON.stringify(payload);
+async function encryptPayload(payload, encryptionKey, options = {}) {
+  let plaintext = utf8(typeof payload === "string" ? payload : JSON.stringify(payload));
+  const gzipMaxBytes = options.gzipMaxBytes >= 0 ? options.gzipMaxBytes : DEFAULT_MAX_RESPONSE_GZIP_BYTES;
+  if (options.gzip === true && plaintext.length >= ENVELOPE_GZIP_MIN_BYTES && plaintext.length <= gzipMaxBytes) {
+    const zipped = await gzipBytes(plaintext);
+    if (zipped && zipped.length < plaintext.length) plaintext = zipped;
+  }
   const iv = randomBytes(12);
-  const { ciphertext, authTag } = await aesGcmSeal(encryptionKey, iv, utf8(plaintext));
+  const { ciphertext, authTag } = await aesGcmSeal(encryptionKey, iv, plaintext);
   return {
     iv: bytesToBase642(iv),
     authTag: bytesToBase642(authTag),
@@ -4075,9 +4234,6 @@ var REQUEST_ERRORS = {
   INVALID_REQUEST_BODY: { code: "INVALID_REQUEST_BODY", message: "\u8BF7\u6C42\u4F53\u683C\u5F0F\u65E0\u6548" },
   INVALID_ENCRYPTED_PAYLOAD: { code: "INVALID_ENCRYPTED_PAYLOAD", message: "\u52A0\u5BC6\u6570\u636E\u683C\u5F0F\u9519\u8BEF" }
 };
-var DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
-var GZIP_MAGIC_0 = 31;
-var GZIP_MAGIC_1 = 139;
 function normalizeContentEncoding(raw) {
   const value = String(raw || "").trim().toLowerCase();
   if (!value) return "";
@@ -4085,28 +4241,6 @@ function normalizeContentEncoding(raw) {
   if (tokens.length === 0) return "";
   if (tokens.length === 1) return tokens[0];
   return value;
-}
-function looksGzipped(bytes) {
-  return bytes.length >= 2 && bytes[0] === GZIP_MAGIC_0 && bytes[1] === GZIP_MAGIC_1;
-}
-async function inflateGzipToText(bytes, maxBytes) {
-  const reader = new Response(bytes).body.pipeThrough(new DecompressionStream("gzip")).getReader();
-  const decoder = new TextDecoder("utf-8");
-  let text2 = "";
-  let total = 0;
-  for (; ; ) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      const error = new Error(`\u89E3\u538B\u540E\u7684\u8BF7\u6C42\u4F53\u8D85\u8FC7 ${maxBytes} \u5B57\u8282\u4E0A\u9650`);
-      error.code = "REQUEST_BODY_TOO_LARGE";
-      throw error;
-    }
-    text2 += decoder.decode(value, { stream: true });
-  }
-  return text2 + decoder.decode();
 }
 async function readRequestBody(request, options = {}) {
   const encoding = normalizeContentEncoding(
@@ -4137,16 +4271,11 @@ async function readRequestBody(request, options = {}) {
       )
     };
   }
-  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_REQUEST_BODY_BYTES;
   try {
-    return { ok: true, body: await inflateGzipToText(bytes, maxBytes) };
+    return { ok: true, body: await gunzipToText(bytes, options.maxBytes) };
   } catch (error) {
-    if (error && error.code === "REQUEST_BODY_TOO_LARGE") {
-      return {
-        ok: false,
-        error: errorResponse(413, "REQUEST_BODY_TOO_LARGE", error.message, { maxBytes })
-      };
-    }
+    const tooLarge = bodyTooLargeResponse(error);
+    if (tooLarge) return { ok: false, error: tooLarge };
     return {
       ok: false,
       error: errorResponse(
@@ -4198,6 +4327,10 @@ function errorResponse(status, code, message, details) {
   const error = details === void 0 ? { code, message } : { code, message, details };
   return { status, body: { success: false, error } };
 }
+function bodyTooLargeResponse(error) {
+  if (!error || error.code !== "REQUEST_BODY_TOO_LARGE") return null;
+  return errorResponse(413, "REQUEST_BODY_TOO_LARGE", error.message, { maxBytes: error.maxBytes });
+}
 function requireUserId(headers) {
   const userId = getHeader(headers, "x-user-id");
   if (!userId) return { error: errorResponse(400, "USER_ID_REQUIRED", "\u7F3A\u5C11\u7528\u6237\u6807\u8BC6\u7B26") };
@@ -4216,6 +4349,13 @@ function getHeader(headers = {}, name) {
     }
   }
   return "";
+}
+function acceptsGzipEnvelope(headers) {
+  const raw = headers && typeof headers.get === "function" ? headers.get("x-response-encrypted") : getHeader(headers, "x-response-encrypted");
+  return String(raw || "").toLowerCase().split(/[,;\s]+/).includes("gzip");
+}
+function responseEncryptOptions(ctx, headers) {
+  return { gzip: acceptsGzipEnvelope(headers), gzipMaxBytes: ctx.maxResponseGzipBytes };
 }
 function createGetUserKeyHandler(ctx) {
   async function GET(url, headers) {
@@ -4480,6 +4620,11 @@ var MAX_KEY_CHARS = 256;
 function stateValueBytes(value) {
   return utf82.encode(value).length;
 }
+var STATE_VALUE_SHA256_RE = /^[0-9a-f]{64}$/;
+async function stateHashTag(userKey, valueSha256, ciphertext) {
+  const message = `amsg-state-hash:v1:${valueSha256}:${ciphertext.slice(0, 32)}`;
+  return bytesToHex(await hmacSha256(hexToBytes(userKey), utf82.encode(message)));
+}
 var warnedInvalidTtl = /* @__PURE__ */ new Set();
 function planClientStateCleanup(ttl, now) {
   if (!ttl || typeof ttl !== "object" || Array.isArray(ttl)) return [];
@@ -4576,9 +4721,15 @@ async function enforceClientStateQuota({ db, userId, limits, protectedKeys }) {
   if (victims.length === 0) return 0;
   return db.evictClientState(userId, victims);
 }
-async function writeClientStateEntries({ db, userId, userKey, entries, now, quota }) {
+function guardTimestamp(entry, at) {
+  return Math.min(Number.isInteger(entry.version) && entry.version > 0 ? entry.version : entry.updatedAt, at);
+}
+async function writeClientStateEntries({ db, userId, userKey, entries: allEntries, now, quota }) {
   const nowFn = typeof now === "function" ? now : Date.now;
   const at = nowFn();
+  const { hits, skippedEntries, valueRequired } = await matchHashEntries({ db, userId, userKey, entries: allEntries, at });
+  const entries = allEntries.filter((entry) => !isHashOnlyEntry(entry) || hits.has(entry));
+  const tagValues = db.clientStateValueHash === true;
   const physicalRows = [];
   const cleanups = [];
   const rootRowIndexes = [];
@@ -4593,8 +4744,14 @@ async function writeClientStateEntries({ db, userId, userKey, entries, now, quot
       cloudNamespace: entry.namespace,
       cloudKey: entry.key
     };
-    const rawGuardAt = Number.isInteger(entry.version) && entry.version > 0 ? entry.version : entry.updatedAt;
-    const guardAt = Math.min(rawGuardAt, at);
+    const guardAt = guardTimestamp(entry, at);
+    const keepValue = hits.get(entry);
+    if (keepValue) {
+      rootRowIndexes.push(physicalRows.length);
+      rootRowEntries.push(entry);
+      physicalRows.push({ namespace: entry.namespace, key: entry.key, updatedAt: guardAt, keepValue, ...cloudFields });
+      continue;
+    }
     cleanups.push({
       namespace: chunkNamespaceFor(entry.namespace),
       keyPrefix: chunkKeyPrefixFor(entry.key),
@@ -4613,24 +4770,30 @@ async function writeClientStateEntries({ db, userId, userKey, entries, now, quot
     }
     rootRowIndexes.push(physicalRows.length);
     rootRowEntries.push(entry);
-    if (stateValueBytes(entry.value) <= STATE_CHUNK_SLICE_BYTES) {
+    const valueBytes = utf82.encode(entry.value);
+    const valueSha256 = tagValues ? await sha256Hex(valueBytes) : null;
+    const tagFor = async (ciphertext) => tagValues ? { valueHash: await stateHashTag(userKey, valueSha256, ciphertext) } : {};
+    if (valueBytes.length <= STATE_CHUNK_SLICE_BYTES) {
+      const value = await encryptForStorage(entry.value, userKey);
       physicalRows.push({
         namespace: entry.namespace,
         key: entry.key,
-        value: await encryptForStorage(entry.value, userKey),
+        value,
+        ...await tagFor(value),
         updatedAt: guardAt,
         ...cloudFields
       });
     } else {
       const slices = splitStateValue(entry.value);
+      const encryptedSlices = await Promise.all(slices.map((slice) => encryptForStorage(slice, userKey)));
       physicalRows.push({
         namespace: entry.namespace,
         key: entry.key,
         value: buildChunkedRootValue(slices.length),
+        ...await tagFor(encryptedSlices[0]),
         updatedAt: guardAt,
         ...cloudFields
       });
-      const encryptedSlices = await Promise.all(slices.map((slice) => encryptForStorage(slice, userKey)));
       for (let c = 0; c < encryptedSlices.length; c++) {
         physicalRows.push({
           namespace: chunkNamespaceFor(entry.namespace),
@@ -4643,21 +4806,30 @@ async function writeClientStateEntries({ db, userId, userKey, entries, now, quot
     }
   }
   if (physicalRows.length === 0 && cleanups.length === 0) {
-    return { upserted: 0, skipped: 0, deleted: 0, skippedEntries: [] };
+    return {
+      upserted: 0,
+      skipped: skippedEntries.length,
+      deleted: 0,
+      skippedEntries,
+      ...valueRequired.length > 0 ? { valueRequired } : {}
+    };
   }
   const result = await db.upsertClientState(userId, physicalRows, cleanups, at);
   let upserted = 0;
-  let skipped = 0;
+  let skipped = skippedEntries.length;
   let deleted = 0;
   let unknown = 0;
-  const skippedEntries = [];
+  let unchanged = 0;
   if (Array.isArray(result.outcomes) && result.outcomes.length === physicalRows.length) {
     for (let i = 0; i < rootRowIndexes.length; i++) {
+      const entry = rootRowEntries[i];
       if (result.outcomes[rootRowIndexes[i]]) {
         upserted++;
+        if (hits.has(entry)) unchanged++;
+      } else if (hits.has(entry)) {
+        valueRequired.push({ namespace: entry.namespace, key: entry.key });
       } else {
         skipped++;
-        const entry = rootRowEntries[i];
         skippedEntries.push({ namespace: entry.namespace, key: entry.key });
       }
     }
@@ -4694,30 +4866,85 @@ async function writeClientStateEntries({ db, userId, userKey, entries, now, quot
     deleted,
     skippedEntries,
     ...unknown > 0 ? { unknown } : {},
-    ...evicted > 0 ? { evicted } : {}
+    ...evicted > 0 ? { evicted } : {},
+    ...unchanged > 0 ? { unchanged } : {},
+    ...valueRequired.length > 0 ? { valueRequired } : {}
   };
 }
-async function queryClientStatePresence({ db, userId, namespace, keys, touchBefore, now }) {
-  const roots = await db.getClientStateStamps(userId, namespace, { keys });
-  const chunkCounts = /* @__PURE__ */ new Map();
-  for (const root of roots) {
-    const count2 = parseChunkedRootCount(root.value_prefix);
-    if (count2 !== null) chunkCounts.set(root.key, count2);
-  }
-  const chunkNamespace = chunkNamespaceFor(namespace);
-  const chunkRows = chunkCounts.size === 0 ? [] : await db.getClientStateStamps(userId, chunkNamespace, {
-    keyPrefixes: [...chunkCounts.keys()].map(chunkKeyPrefixFor)
+async function sha256Hex(bytes) {
+  return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes)));
+}
+function isHashOnlyEntry(entry) {
+  return entry.value === void 0 && typeof entry.valueSha256 === "string";
+}
+async function readStateStamps(db, userId, namespace, keys, options = {}) {
+  const roots = (await db.getClientStateStamps(userId, namespace, { keys, ...options })).map((root) => ({ root, chunkCount: parseChunkedRootCount(root.value_prefix) }));
+  const chunked = roots.filter(({ chunkCount }) => chunkCount !== null);
+  const chunkRows = chunked.length === 0 ? [] : await db.getClientStateStamps(userId, chunkNamespaceFor(namespace), {
+    keyPrefixes: chunked.map(({ root }) => chunkKeyPrefixFor(root.key)),
+    ...options
   });
   const chunkMap = new Map(chunkRows.map((row) => [row.key, row]));
-  const stamps = /* @__PURE__ */ new Map();
-  for (const root of roots) {
-    const count2 = chunkCounts.get(root.key);
-    if (count2 === void 0 || completeChunkRows(root, count2, chunkMap) !== null) {
-      stamps.set(root.key, root.updated_at);
+  return roots.map(({ root, chunkCount }) => ({
+    root,
+    chunkCount,
+    chunkRows: chunkCount === null ? null : completeChunkRows(root, chunkCount, chunkMap)
+  }));
+}
+async function matchHashEntries({ db, userId, userKey, entries, at }) {
+  const hits = /* @__PURE__ */ new Map();
+  const skippedEntries = [];
+  const valueRequired = [];
+  const groups = /* @__PURE__ */ new Map();
+  const seen = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    const id = JSON.stringify([entry.namespace, entry.key]);
+    seen.set(id, (seen.get(id) || 0) + 1);
+    if (!isHashOnlyEntry(entry)) continue;
+    if (!groups.has(entry.namespace)) groups.set(entry.namespace, []);
+    groups.get(entry.namespace).push(entry);
+  }
+  const supported = db.clientStateValueHash === true && typeof db.getClientStateStamps === "function";
+  for (const [namespace, group] of groups) {
+    const stamps = supported ? await readStateStamps(db, userId, namespace, [...new Set(group.map((entry) => entry.key))], { withHash: true }) : [];
+    const byKey = new Map(stamps.map((stamp) => [stamp.root.key, stamp]));
+    for (const entry of group) {
+      const name = { namespace, key: entry.key };
+      const stamp = byKey.get(entry.key);
+      const storedAt = stamp?.root.updated_at;
+      if (stamp && storedAt > guardTimestamp(entry, at) && storedAt <= at) {
+        skippedEntries.push(name);
+        continue;
+      }
+      const tag2 = stamp?.root.value_hash;
+      const firstCiphertext = stamp?.chunkCount === null ? stamp.root.value_prefix : stamp?.chunkRows?.[0].value_prefix;
+      if (seen.get(JSON.stringify([namespace, entry.key])) > 1 || !tag2 || !firstCiphertext || tag2 !== await stateHashTag(userKey, entry.valueSha256, firstCiphertext)) {
+        valueRequired.push(name);
+        continue;
+      }
+      hits.set(entry, {
+        updatedAt: storedAt,
+        valueHash: tag2,
+        ...stamp.chunkCount === null ? {} : {
+          chunkNamespace: chunkNamespaceFor(namespace),
+          chunkKeyPrefix: chunkKeyPrefixFor(entry.key),
+          chunkCount: stamp.chunkCount
+        }
+      });
     }
   }
+  return { hits, skippedEntries, valueRequired };
+}
+async function queryClientStatePresence({ db, userId, namespace, keys, touchBefore, now }) {
+  const stamps = /* @__PURE__ */ new Map();
+  const chunkedKeys = /* @__PURE__ */ new Set();
+  for (const { root, chunkCount, chunkRows } of await readStateStamps(db, userId, namespace, keys)) {
+    if (chunkCount !== null && chunkRows === null) continue;
+    stamps.set(root.key, root.updated_at);
+    if (chunkCount !== null) chunkedKeys.add(root.key);
+  }
   if (touchBefore !== void 0) {
-    const targets = [...stamps].filter(([, updatedAt]) => updatedAt < touchBefore).map(([key, updatedAt]) => chunkCounts.has(key) ? { namespace, key, updatedAt, chunkNamespace, chunkKeyPrefix: chunkKeyPrefixFor(key) } : { namespace, key, updatedAt });
+    const targets = [...stamps].filter(([, updatedAt]) => updatedAt < touchBefore).map(([key, updatedAt]) => chunkedKeys.has(key) ? { namespace, key, updatedAt, chunkNamespace: chunkNamespaceFor(namespace), chunkKeyPrefix: chunkKeyPrefixFor(key) } : { namespace, key, updatedAt });
     const touched = await db.touchClientState(userId, targets, now);
     targets.forEach((target, i) => {
       if (touched[i]) stamps.set(target.key, now);
@@ -6193,7 +6420,8 @@ function createCloudGuardedAdapter(db, {
   const methods = /* @__PURE__ */ new Map();
   const keyFor = (userId) => deriveUserEncryptionKey(userId, masterKey);
   const metadataFor = async (userId, input, explicit, userKey) => {
-    const resolved = await resolveMetadata(resolveOwner, input, explicit);
+    const keepsValue = input.type === "state" && Boolean(explicit?.keepValue);
+    const resolved = await resolveMetadata(keepsValue ? null : resolveOwner, input, explicit);
     const resourceKey = input.type === "state" ? ["state", input.namespace, input.key] : input.type === "credential" ? ["credential", input.credId] : null;
     let expectedCloudMetadata;
     if (resourceKey && typeof db.getCloudResourceMetadata === "function") {
@@ -6214,6 +6442,7 @@ function createCloudGuardedAdapter(db, {
           resolved.owner ??= previous.owner;
           resolved.kind ??= previous.kind;
         }
+        if (keepsValue) resolved.kind ??= previous?.kind ?? null;
       }
     }
     const inheritsOwner = input.type === "task" || input.type === "outbox";
@@ -7590,8 +7819,10 @@ function createScheduleMessageHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(encryptedBody, userKey);
+      payload = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return { status: 400, body: { success: false, error: { code: "INVALID_PAYLOAD_FORMAT", message: "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u4E0D\u662F\u6709\u6548 JSON" } } };
       }
@@ -7851,8 +8082,10 @@ function createUpdateMessageHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let updates;
     try {
-      updates = await decryptPayload(encryptedBody, userKey);
-    } catch (_error) {
+      updates = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
+    } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       return { status: 400, body: { success: false, error: { code: "DECRYPTION_FAILED", message: "\u8BF7\u6C42\u4F53\u89E3\u5BC6\u5931\u8D25" } } };
     }
     if (!isPlainObject(updates)) {
@@ -8109,7 +8342,7 @@ function createMessagesHandler(ctx) {
       tasks: decryptedTasks,
       pagination: { total, limit, offset, hasMore: offset + limit < total }
     };
-    const encryptedResponse = await encryptPayload(responsePayload, userKey);
+    const encryptedResponse = await encryptPayload(responsePayload, userKey, responseEncryptOptions(ctx, headers));
     return {
       status: 200,
       body: {
@@ -8134,7 +8367,8 @@ function createGetMessageHandler(ctx) {
     const gate = requireUserId(headers);
     if (gate.error) return gate.error;
     const { userId } = gate;
-    const taskUuid = new URL(url, "https://dummy").searchParams.get("id");
+    const query = new URL(url, "https://dummy").searchParams;
+    const taskUuid = query.get("id");
     if (!taskUuid) {
       return { status: 400, body: { success: false, error: { code: "TASK_ID_REQUIRED", message: "\u7F3A\u5C11\u4EFB\u52A1ID" } } };
     }
@@ -8167,14 +8401,15 @@ function createGetMessageHandler(ctx) {
     }
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     const decrypted = JSON.parse(await decryptFromStorage(row.encrypted_payload, userKey));
-    const task = projectTask(row, decrypted, { includeMetadata: true });
+    const includeMetadata = !["false", "0"].includes(query.get("includeMetadata"));
+    const task = projectTask(row, decrypted, { includeMetadata });
     return {
       status: 200,
       body: {
         success: true,
         encrypted: true,
         version: 1,
-        data: await encryptPayload({ task }, userKey)
+        data: await encryptPayload({ task }, userKey, responseEncryptOptions(ctx, headers))
       }
     };
   }
@@ -8208,8 +8443,10 @@ function createPushSubscriptionHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(parsedBody.data, userKey);
+      payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err(400, "INVALID_PAYLOAD_FORMAT", "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u4E0D\u662F\u6709\u6548 JSON");
       }
@@ -8318,8 +8555,10 @@ function createLlmCredentialsHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(encryptedBody, userKey);
+      payload = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err2(400, "INVALID_PAYLOAD_FORMAT", "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u4E0D\u662F\u6709\u6548 JSON");
       }
@@ -8396,8 +8635,10 @@ function createLlmCredentialsHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(encryptedBody, userKey);
-    } catch (_error) {
+      payload = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
+    } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       return err2(400, "DECRYPTION_FAILED", "\u8BF7\u6C42\u4F53\u89E3\u5BC6\u5931\u8D25");
     }
     if (!isPlainObject(payload)) return err2(400, "INVALID_PAYLOAD_FORMAT", "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u5FC5\u987B\u662F JSON \u5BF9\u8C61");
@@ -8490,6 +8731,11 @@ var SQLITE_MIGRATIONS = [
     name: "add_lease_token",
     sql: "ALTER TABLE scheduled_messages ADD COLUMN lease_token TEXT",
     description: "Lease ownership token (claimTask / renewTaskLease)"
+  },
+  {
+    name: "add_client_state_value_hash",
+    sql: "ALTER TABLE client_state ADD COLUMN value_hash TEXT",
+    description: "Content tag of client_state values (hash-only entries in PUT /client-state)"
   }
 ];
 var SQLITE_INDEXES = [
@@ -8548,6 +8794,7 @@ var CLIENT_STATE_TABLE_SQL = `
     key TEXT NOT NULL,
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
+    value_hash TEXT,
     PRIMARY KEY (user_id, namespace, key)
   )
 `;
@@ -8805,6 +9052,9 @@ function chunkForBoundParams(values, fixedParams) {
   return batches;
 }
 var INTERNAL_TABLE_PREFIXES = ["sqlite_", "_cf_"];
+function isMissingValueHashColumn(error) {
+  return /(no such column|has no column named)\b.*\bvalue_hash\b/i.test(error?.message || "");
+}
 function isInternalTableName(name) {
   return INTERNAL_TABLE_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
@@ -8812,6 +9062,8 @@ var D1Adapter = class {
   /** @param {{ prepare: (sql: string) => any }} db - Cloudflare D1 binding */
   constructor(db) {
     this._db = db;
+    this.clientStateValueHash = true;
+    this._valueHashColumnMissing = false;
   }
   /** @private */
   _now() {
@@ -9342,6 +9594,7 @@ var D1Adapter = class {
     return { deleted, changed };
   }
   async initSchema() {
+    this._valueHashColumnMissing = false;
     await this._db.prepare(SQLITE_TABLE_SQL).run();
     await this._db.prepare(CLIENT_STATE_TABLE_SQL).run();
     await this._db.prepare(PUSH_SUBSCRIPTION_TABLE_SQL).run();
@@ -9794,8 +10047,18 @@ var D1Adapter = class {
    * window. Bindings without batch() (e.g. the sqlite test shim, custom
    * adapters) fall back to a sequential loop.
    *
+   * `value_hash` 跟着 value 一起写：没给 `valueHash` 就写 NULL，等于清掉旧标签，
+   * 标签永远不会指着别的内容。表还没补这一列时退回不带它的语句重跑一次（batch 是
+   * 事务，失败的那次整体回滚，重跑是干净的），写入照常，只是没有标签。
+   *
+   * 带 `keepValue` 的 entry 不写 value，只推进时间戳（只带哈希的条目命中时用，见
+   * lib/client-state-store.js）。`keepValue` 是调用方查到的那一行的样子：
+   * `updatedAt`、`valueHash`，分块值再加 `chunkNamespace` / `chunkKeyPrefix` /
+   * `chunkCount`。查完到写之间那一行被改写、删除，或者切片少了，都不生效，对应的
+   * outcomes 是 false。
+   *
    * @param {string} userId
-   * @param {Array<{ namespace: string, key: string, value: string, updatedAt: number }>} entries
+   * @param {Array<{ namespace: string, key: string, value?: string, updatedAt: number, valueHash?: string|null, keepValue?: { updatedAt: number, valueHash: string, chunkNamespace?: string, chunkKeyPrefix?: string, chunkCount?: number } }>} entries
    * @param {Array<{ namespace: string, key?: string, keyPrefix?: string, updatedAt: number }>} [cleanups]
    * @param {number} [now] - 服务端当前时刻（epoch 毫秒），判定「这行来自未来」用的
    *   就是它。调用方（lib/client-state-store.js）传下来，测试可以钉住一个假时钟；
@@ -9807,11 +10070,23 @@ var D1Adapter = class {
    *   （库里那行更新，删除被条件写拦下）；前缀形态不探测，回 `null`。
    */
   async upsertClientState(userId, entries, cleanups = [], now = Date.now(), cloudGuard = null) {
-    const UPSERT_SQL = `INSERT INTO client_state (user_id, namespace, key, value, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+    if (!this._valueHashColumnMissing) {
+      try {
+        return await this._writeClientState(userId, entries, cleanups, now, cloudGuard, true);
+      } catch (error) {
+        if (!isMissingValueHashColumn(error)) throw error;
+        this._valueHashColumnMissing = true;
+      }
+    }
+    return this._writeClientState(userId, entries, cleanups, now, cloudGuard, false);
+  }
+  /** @private upsertClientState 的本体；`withHash: false` = 表没有 value_hash 列。 */
+  async _writeClientState(userId, entries, cleanups, now, cloudGuard, withHash) {
+    const UPSERT_SQL = `INSERT INTO client_state (user_id, namespace, key, value, updated_at${withHash ? ", value_hash" : ""})
+       VALUES (?, ?, ?, ?, ?${withHash ? ", ?" : ""})
        ON CONFLICT (user_id, namespace, key) DO UPDATE SET
          value = excluded.value,
-         updated_at = excluded.updated_at
+         updated_at = excluded.updated_at${withHash ? ",\n         value_hash = excluded.value_hash" : ""}
        WHERE excluded.updated_at >= client_state.updated_at
           OR client_state.updated_at > ?`;
     const CLEANUP_PREFIX_SQL = `DELETE FROM client_state
@@ -9822,6 +10097,17 @@ var D1Adapter = class {
          AND (updated_at <= ? OR updated_at > ?)`;
     const PROBE_KEY_SQL = `SELECT COUNT(*) AS n FROM client_state
        WHERE user_id = ? AND namespace = ? AND key = ?`;
+    const KEEP_ROOT_WHERE = `r.user_id = ? AND r.namespace = ? AND r.key = ?
+         AND r.updated_at = ? AND r.value_hash = ?
+         AND (? >= r.updated_at OR r.updated_at > ?)`;
+    const ENOUGH_CHUNKS = `(SELECT COUNT(*) FROM client_state c
+        WHERE c.user_id = ? AND c.namespace = ? AND c.key >= ? AND c.key < ? AND c.updated_at = ?) >= ?`;
+    const KEEP_CHUNKS_SQL = `UPDATE client_state SET updated_at = ?
+       WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ? AND updated_at = ?
+         AND EXISTS (SELECT 1 FROM client_state r WHERE ${KEEP_ROOT_WHERE})
+         AND ${ENOUGH_CHUNKS}`;
+    const KEEP_ROOT_SQL = `UPDATE client_state AS r SET updated_at = ? WHERE ${KEEP_ROOT_WHERE}`;
+    const KEEP_CHUNKED_ROOT_SQL = `${KEEP_ROOT_SQL} AND ${ENOUGH_CHUNKS}`;
     const statements = [];
     const metadata = /* @__PURE__ */ new Map();
     const probeIndexes = [];
@@ -9840,24 +10126,41 @@ var D1Adapter = class {
         probeIndexes.push(null);
       }
     }
-    const upsertStart = statements.length;
+    const entryIndexes = [];
     for (const entry of entries) {
-      statements.push(
-        this._db.prepare(UPSERT_SQL).bind(userId, entry.namespace, entry.key, entry.value, entry.updatedAt, now)
-      );
+      const keep = entry.keepValue;
+      if (keep && !withHash) {
+        entryIndexes.push(null);
+        continue;
+      }
+      if (keep) {
+        const root = [userId, entry.namespace, entry.key, keep.updatedAt, keep.valueHash, entry.updatedAt, now];
+        if (keep.chunkNamespace === void 0) {
+          statements.push(this._db.prepare(KEEP_ROOT_SQL).bind(entry.updatedAt, ...root));
+        } else {
+          const chunks = [userId, keep.chunkNamespace, keep.chunkKeyPrefix, prefixRangeEnd(keep.chunkKeyPrefix)];
+          statements.push(this._db.prepare(KEEP_CHUNKS_SQL).bind(entry.updatedAt, ...chunks, keep.updatedAt, ...root, ...chunks, keep.updatedAt, keep.chunkCount));
+          statements.push(this._db.prepare(KEEP_CHUNKED_ROOT_SQL).bind(entry.updatedAt, ...root, ...chunks, entry.updatedAt, keep.chunkCount));
+        }
+      } else {
+        const params = [userId, entry.namespace, entry.key, entry.value, entry.updatedAt];
+        if (withHash) params.push(entry.valueHash ?? null);
+        statements.push(this._db.prepare(UPSERT_SQL).bind(...params, now));
+      }
+      entryIndexes.push(statements.length - 1);
+      metadata.set(statements.length - 1, {
+        key: JSON.stringify(["state", entry.namespace, entry.key]),
+        value: entry.encryptedCloudMetadata,
+        ...Object.hasOwn(entry, "expectedCloudMetadata") ? { expected: entry.expectedCloudMetadata } : {}
+      });
     }
-    entries.forEach((entry, index) => metadata.set(upsertStart + index, {
-      key: JSON.stringify(["state", entry.namespace, entry.key]),
-      value: entry.encryptedCloudMetadata,
-      ...Object.hasOwn(entry, "expectedCloudMetadata") ? { expected: entry.expectedCloudMetadata } : {}
-    }));
     const results = await this._cloudBatch(
       statements,
       userId,
       [cloudGuard, ...entries.map((entry) => entry.cloudGuard), ...cleanups.map((entry) => entry.cloudGuard)],
       metadata
     );
-    const outcomes = results.slice(upsertStart).map((res) => res.meta.changes > 0);
+    const outcomes = entryIndexes.map((index) => index !== null && results[index].meta.changes > 0);
     let upserted = 0;
     let skipped = 0;
     for (const wrote of outcomes) {
@@ -9948,23 +10251,42 @@ var D1Adapter = class {
    *   - `keyPrefixes`：每个前缀名下的全部行，只回 key 和 updated_at（取大值的
    *     切片行用）。前缀走字典序范围，不用 LIKE，理由同 upsertClientState。
    *
+   * `withHash: true`（比对内容标签用）时，`keys` 多回 `value_hash`，`keyPrefixes`
+   * 多回 `value_prefix`（前 32 个字符，即密文的 iv）。表还没补 value_hash 列时照
+   * 不带它的样子返回，调用方按「没有标签」处理。
+   *
    * keys 多时按 D1 单条语句 100 个绑定参数的上限切成几条 IN（见
    * chunkForBoundParams）；前缀每个一条语句。多条语句放进一次 batch()，一个来回。
    *
    * @param {string} userId
    * @param {string} namespace
-   * @param {{ keys?: string[], keyPrefixes?: string[] }} selector
-   * @returns {Promise<Array<{ key: string, updated_at: number, value_prefix?: string }>>}
+   * @param {{ keys?: string[], keyPrefixes?: string[], withHash?: boolean }} selector
+   * @returns {Promise<Array<{ key: string, updated_at: number, value_prefix?: string, value_hash?: string|null }>>}
    */
-  async getClientStateStamps(userId, namespace, { keys, keyPrefixes } = {}) {
+  async getClientStateStamps(userId, namespace, { keys, keyPrefixes, withHash = false } = {}) {
+    if (keys && withHash) {
+      try {
+        const rows = await this._clientStateStamps(userId, namespace, { keys, withHash });
+        this._valueHashColumnMissing = false;
+        return rows;
+      } catch (error) {
+        if (!isMissingValueHashColumn(error)) throw error;
+        this._valueHashColumnMissing = true;
+        return this._clientStateStamps(userId, namespace, { keys });
+      }
+    }
+    return this._clientStateStamps(userId, namespace, { keys, keyPrefixes, withHash });
+  }
+  /** @private getClientStateStamps 的本体 */
+  _clientStateStamps(userId, namespace, { keys, keyPrefixes, withHash }) {
     return this._allStatements(keys ? this._prepareInClauseStatements(
-      (placeholders) => `SELECT key, updated_at, substr(value, 1, 64) AS value_prefix
+      (placeholders) => `SELECT key, updated_at, substr(value, 1, 64) AS value_prefix${withHash ? ", value_hash" : ""}
           FROM client_state
           WHERE user_id = ? AND namespace = ? AND key IN (${placeholders})`,
       [userId, namespace],
       keys
     ) : (keyPrefixes || []).map((prefix) => this._db.prepare(
-      `SELECT key, updated_at FROM client_state
+      `SELECT key, updated_at${withHash ? ", substr(value, 1, 32) AS value_prefix" : ""} FROM client_state
          WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ?`
     ).bind(userId, namespace, prefix, prefixRangeEnd(prefix))));
   }
@@ -10763,7 +11085,11 @@ function validateEntry(entry, index, maxValueBytes) {
   if (keyProblem) {
     return rejectEntry(entry, index, "INVALID_STATE_KEY", `entries[${index}].key ${keyProblem}`);
   }
-  if (entry.value !== null && typeof entry.value !== "string") {
+  const hashOnly = entry.value === void 0 && typeof entry.valueSha256 === "string";
+  if (hashOnly && !STATE_VALUE_SHA256_RE.test(entry.valueSha256)) {
+    return rejectEntry(entry, index, "INVALID_STATE_VALUE_HASH", `entries[${index}].valueSha256 \u5FC5\u987B\u662F value \u7684 UTF-8 \u5B57\u8282\u7684 SHA-256\uFF0864 \u4F4D\u5C0F\u5199\u5341\u516D\u8FDB\u5236\uFF09`);
+  }
+  if (!hashOnly && entry.value !== null && typeof entry.value !== "string") {
     return rejectEntry(entry, index, "INVALID_STATE_VALUE", `entries[${index}].value \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\uFF08\u5BBF\u4E3B\u81EA\u884C\u5E8F\u5217\u5316\uFF09\uFF0C\u6216 null \u8868\u793A\u5220\u9664`);
   }
   if (typeof entry.value === "string") {
@@ -10805,8 +11131,10 @@ async function openEncryptedRequest(ctx, headers, body) {
   const userKey = await deriveUserEncryptionKey(userId, masterKey);
   let payload;
   try {
-    payload = await decryptPayload(parsedBody.data, userKey);
+    payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
   } catch (error) {
+    const tooLarge = bodyTooLargeResponse(error);
+    if (tooLarge) return { error: tooLarge };
     if (error instanceof SyntaxError) {
       return { error: err3(400, "INVALID_PAYLOAD_FORMAT", "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u4E0D\u662F\u6709\u6548 JSON") };
     }
@@ -10861,7 +11189,7 @@ function createClientStateHandler(ctx) {
     if (typeof db.upsertClientState !== "function") {
       return err3(501, "CLIENT_STATE_NOT_SUPPORTED", "\u5F53\u524D\u6570\u636E\u5E93\u9002\u914D\u5668\u4E0D\u652F\u6301 client_state");
     }
-    const { upserted, skipped, deleted, evicted, skippedEntries, unknown } = await writeClientStateEntries({
+    const { upserted, skipped, deleted, evicted, skippedEntries, unknown, unchanged, valueRequired } = await writeClientStateEntries({
       db,
       userId,
       userKey,
@@ -10873,6 +11201,8 @@ function createClientStateHandler(ctx) {
     if (deleted > 0) data.deleted = deleted;
     if (evicted > 0) data.evicted = evicted;
     if (skippedEntries.length > 0) data.skippedEntries = skippedEntries;
+    if (unchanged > 0) data.unchanged = unchanged;
+    if (valueRequired) data.valueRequired = valueRequired;
     if (rejected.length > 0) data.rejected = rejected;
     return { status: 200, body: { success: true, data } };
   }
@@ -10909,7 +11239,7 @@ function createClientStateHandler(ctx) {
       namespace,
       entries: decrypted,
       ...undecryptable.length > 0 ? { undecryptable } : {}
-    }, userKey);
+    }, userKey, responseEncryptOptions(ctx, headers));
     return { status: 200, body: { success: true, encrypted: true, version: 1, data: encryptedResponse } };
   }
   async function DELETE(url, headers) {
@@ -11013,12 +11343,12 @@ function createClientStateNamespacesHandler(ctx) {
       updatedAt: Number(row.updated_at || 0)
     }));
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
-    const encryptedResponse = await encryptPayload({ namespaces, truncated, limit }, userKey);
+    const encryptedResponse = await encryptPayload({ namespaces, truncated, limit }, userKey, responseEncryptOptions(ctx, headers));
     return { status: 200, body: { success: true, encrypted: true, version: 1, data: encryptedResponse } };
   }
   return { GET };
 }
-var SERVER_VERSION = true ? "4.0.0" : "0.0.0-dev";
+var SERVER_VERSION = true ? "4.1.0" : "0.0.0-dev";
 var SERVER_FEATURES = Object.freeze([
   "client-state",
   "client-state-chunking",
@@ -11148,7 +11478,14 @@ var SERVER_FEATURES = Object.freeze([
   "agentic-tool-allowlist",
   "attachments",
   // messageType: 'instant' 落库即回 202（带 dispatch），投递在后台跑，客户端不用挂着连接。
-  "instant-background"
+  "instant-background",
+  // 加密信封里的明文可以是 gzip；X-Response-Encrypted 带 gzip 时，加密响应也压。
+  "envelope-gzip",
+  // GET /message 认 includeMetadata=false：task 里不带整份 metadata。
+  "get-message-without-metadata",
+  // PUT /client-state 的 entry 可以只带 valueSha256：内容没变就只推进时间戳，对不上
+  // 的在 data.valueRequired 里点名，要带完整 value 重发。
+  "client-state-value-hash"
 ]);
 function createCapabilitiesHandler(ctx) {
   async function GET(url, headers) {
@@ -12081,8 +12418,10 @@ function createCloudDataHandler(ctx) {
         const parsed = parseEncryptedBody(body);
         if (!parsed.ok) throw cloudError("INVALID_PAYLOAD", "\u8BF7\u6C42\u683C\u5F0F\u65E0\u6548");
         try {
-          input = await decryptPayload(parsed.data, key);
-        } catch {
+          input = await decryptPayload(parsed.data, key, { maxBytes: ctx.maxRequestBodyBytes });
+        } catch (error) {
+          const tooLarge = bodyTooLargeResponse(error);
+          if (tooLarge) return tooLarge;
           throw cloudError("DECRYPTION_FAILED", "\u8BF7\u6C42\u89E3\u5BC6\u5931\u8D25");
         }
         if (!input || typeof input !== "object" || Array.isArray(input))
@@ -12245,7 +12584,7 @@ function createCloudDataHandler(ctx) {
           success: true,
           encrypted: true,
           version: 1,
-          data: await encryptPayload(data, key)
+          data: await encryptPayload(data, key, responseEncryptOptions(ctx, headers))
         }
       };
     } catch (error) {
@@ -12329,7 +12668,7 @@ function createOutboxHandler(ctx) {
       // 按「捞满一页」判断还有没有下一页；解密失败被跳过的行不影响游标推进。
       hasMore: rows.length === limit
     };
-    const encryptedResponse = await encryptPayload(data, userKey);
+    const encryptedResponse = await encryptPayload(data, userKey, responseEncryptOptions(ctx, headers));
     return { status: 200, body: { success: true, encrypted: true, version: 1, data: encryptedResponse } };
   }
   async function POST(headers, body) {
@@ -12350,8 +12689,10 @@ function createOutboxHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(parsedBody.data, userKey);
+      payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err5(400, "INVALID_PAYLOAD_FORMAT", "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u4E0D\u662F\u6709\u6548 JSON");
       }
@@ -12392,8 +12733,10 @@ function createOutboxHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(parsedBody.data, userKey);
+      payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err5(400, "INVALID_PAYLOAD_FORMAT", "\u89E3\u5BC6\u540E\u7684\u6570\u636E\u4E0D\u662F\u6709\u6548 JSON");
       }
@@ -12453,6 +12796,11 @@ function createSingleUserServer(config) {
     maxToolIterations: config.maxToolIterations,
     totalTimeoutMs: config.totalTimeoutMs,
     maxStateValueBytes: config.maxStateValueBytes,
+    // 压缩信封解开后的字节上限，与 readRequestBody 的 HTTP 层解压共用一个数
+    // （默认 32MB，见 lib/gzip.js）。
+    maxRequestBodyBytes: config.maxRequestBodyBytes,
+    // 加密响应的明文超过这个字节数就不压缩（默认 256KB，见 lib/encryption.js）。
+    maxResponseGzipBytes: config.maxResponseGzipBytes,
     // client_state 按命名空间的存储配额（PUT 与 hook 的 writeState 共用，见
     // lib/client-state-store.js 的 enforceClientStateQuota）。
     clientStateQuota: config.clientStateQuota,
@@ -12491,7 +12839,7 @@ function createSingleUserServer(config) {
     }
   };
 }
-var SCHEMA_VERSION = "3.2.0-lease-token";
+var SCHEMA_VERSION = "4.1.0-client-state-value-hash";
 function requireIntrospection(db) {
   if (!db || typeof db.describeSchema !== "function") {
     throw new Error(
@@ -12920,56 +13268,6 @@ function createSingleUserCloudflareWorker(buildConfig, options = {}) {
   }
   const InstantTick = createInstantTickClass(runInstantTask);
   return { fetch: fetch2, scheduled, runTask: runTask2, getSchemaVersion: getSchemaVersion2, ensureSchema: ensureSchema2, InstantTick };
-}
-
-// utils/assistantThinking.ts
-var isThinkingPart = (part) => part?.thought === true || ["thinking", "thought", "reasoning", "reasoning.text", "reasoning.summary"].includes(part?.type);
-var isOpaquePart = (part) => ["redacted_thinking", "reasoning.encrypted", "thought_signature"].includes(part?.type);
-function plainText(value) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(plainText).join("");
-  if (!value || typeof value !== "object" || isOpaquePart(value)) return "";
-  return plainText(value.text ?? value.thinking ?? value.summary ?? value.content ?? value.value);
-}
-function contentParts(value) {
-  if (typeof value === "string") return { content: value, reasoning: "" };
-  if (Array.isArray(value)) return value.map(contentParts).reduce((all, part) => ({
-    content: all.content + part.content,
-    reasoning: all.reasoning + part.reasoning
-  }), { content: "", reasoning: "" });
-  if (!value || typeof value !== "object" || isOpaquePart(value)) return { content: "", reasoning: "" };
-  if (isThinkingPart(value)) return { content: "", reasoning: plainText(value) };
-  return contentParts(value.text ?? value.content ?? value.value);
-}
-function readAssistantMessage(message) {
-  const parts = contentParts(message?.content);
-  const aliases = [message?.reasoning_content, message?.reasoning, message?.thinking].map(plainText);
-  const native = aliases.find((text2) => text2.trim().length > 0) || aliases.find((text2) => text2.length > 0) || "";
-  const details = Array.isArray(message?.reasoning_details) ? message.reasoning_details.filter(isThinkingPart).map(plainText).join("") : "";
-  const reasoning = [native.trim() ? native : details || native, parts.reasoning].filter(Boolean);
-  return { content: parts.content, reasoning: [...new Set(reasoning)].join("\n\n") };
-}
-function splitInlineThinking(text2) {
-  const open2 = /<(think|thinking|thought)(?:\s[^>]*)?>/gi;
-  let content = "", cursor = 0;
-  const blocks = [];
-  let match;
-  while (match = open2.exec(text2)) {
-    content += text2.slice(cursor, match.index);
-    const close2 = new RegExp(`<\\/\\s*${match[1]}\\s*>`, "gi");
-    close2.lastIndex = open2.lastIndex;
-    const end = close2.exec(text2);
-    const block = text2.slice(open2.lastIndex, end ? end.index : text2.length).trim();
-    if (block) blocks.push(block);
-    cursor = end ? close2.lastIndex : text2.length;
-    open2.lastIndex = cursor;
-    if (!end) break;
-  }
-  return { content: content + text2.slice(cursor), reasoning: blocks.join("\n\n") };
-}
-function readAssistantThinking(message, override) {
-  const parts = readAssistantMessage(message);
-  return [override?.trim() || parts.reasoning.trim(), splitInlineThinking(parts.content).reasoning].filter(Boolean).join("\n\n");
 }
 
 // utils/voiceTextDedup.ts
@@ -15389,7 +15687,7 @@ function buildScheduledPush(message, build, extraMeta, bannerBody) {
 }
 
 // utils/amsgBundleVersion.ts
-var AMSG_BUNDLE_VERSION = "2026-12-11";
+var AMSG_BUNDLE_VERSION = "2026-12-20";
 
 // worker/amsg/src/reproduction.ts
 async function writeDiagnosticStage(writeState, runId, event, fields = {}) {
@@ -15556,7 +15854,7 @@ var cloudGenHandler = {
     const choice = ctx.llmResponse?.choices?.[0];
     const message = choice?.message;
     const { content, reasoning } = message ? readAssistantMessage(message) : { content: ctx.llmOutputText || "", reasoning: "" };
-    const finishReason2 = typeof choice?.finish_reason === "string" ? choice.finish_reason : null;
+    const finishReason2 = readFinishReason(ctx.llmResponse) ?? null;
     if (typeof ctx.storeAttachment !== "function" || typeof ctx.emitResult !== "function") {
       throw new Error("CLOUD_GEN_UNSUPPORTED: \u8FD9\u53F0 Worker \u6CA1\u6709\u9644\u4EF6\u6216\u7ED3\u679C\u7BB1\uFF0C\u8BF7\u66F4\u65B0 Worker");
     }
@@ -15794,7 +16092,7 @@ var plateConsolidateHandler = {
     const { jobId, job } = state;
     const items = parsePlateLlmReply(ctx.llmOutputText || "");
     if (items.length === 0) {
-      console.warn("[amsg:plate] LLM \u6CA1\u8FD4\u56DE\u6709\u6548\u6761\u76EE\uFF0C\u95E8\u724C\u4FDD\u6301\u4E0D\u52A8", jobId);
+      console.warn(`[amsg:plate] LLM \u6CA1\u8FD4\u56DE\u6709\u6548\u6761\u76EE\uFF0C\u95E8\u724C\u4FDD\u6301\u4E0D\u52A8${describeOutputLimit(ctx.llmResponse)}`, jobId);
       logSkipDiagnostic({
         sessionId: ctx.sessionId,
         reason: "plate-empty-generation",
@@ -17098,6 +17396,7 @@ var WORLDBOOK_SCENE_CATEGORIES = [
       { id: "offline.outing", label: "\u540C\u884C" },
       { id: "offline.home3d", label: "3D \u5C0F\u5C4B" },
       { id: "offline.companion", label: "\u684C\u9762\u966A\u4F34" },
+      { id: "offline.desktopPet", label: "\u968F\u884C\u684C\u5BA0" },
       { id: "offline.room", label: "\u5C0F\u5C0F\u7A9D" }
     ]
   },
@@ -17190,7 +17489,7 @@ var renderWorldbookRolls = (template, rolls, random = Math.random, kind) => {
 
 // utils/timeFramingNote.ts
 var TIME_FRAMING_CONVERSATIONAL = "Time is the backdrop you are in right now: it seeps into your tone, your state, the things you mention in passing. As for where this conversation goes and whether it continues, follow whatever you two are actually talking about \u2014 a topic finds its own natural end. That they are still talking with you at this hour is itself their choice.";
-var TIME_AWARENESS_NOTE = "\u8BF7\u636E\u6B64\u81EA\u7136\u5730\u62E5\u6709\u771F\u5B9E\u7684\u65F6\u95F4\u89C2\u5FF5\uFF08\u65E9\u665A\u4F5C\u606F\u3001\u5DE5\u4F5C\u65E5/\u5468\u672B\u3001\u8DDD\u79BB\u4E0A\u6B21\u4E92\u52A8\u591A\u4E45\u7B49\uFF09\uFF0C\u4E0D\u8981\u51ED\u7A7A\u5047\u8BBE\u65F6\u95F4\u3002";
+var TIME_AWARENESS_NOTE = "Carry a natural, real sense of time accordingly (daily rhythm, weekday/weekend, how long since you last talked, etc.) \u2014 never assume a time out of thin air.";
 
 // worker/amsg/src/instantChat.ts
 var INSTANT_TOTAL_TIMEOUT_MS = 6e5;
@@ -17319,6 +17618,7 @@ var handleInstantChat = async (args) => {
   let inputKey = "";
   let userKey = "";
   let chatBlobKeys = [];
+  let hashEntries = [];
   try {
     if (!env.AMSG_MASTER_KEY) throw new Error("Worker \u7F3A\u5C11 AMSG_MASTER_KEY");
     const key = await deriveUserEncryptionKey(userId, env.AMSG_MASTER_KEY);
@@ -17337,6 +17637,9 @@ var handleInstantChat = async (args) => {
     }
     const charId = task?.metadata?.charId;
     if (typeof charId !== "string" || !charId || !Array.isArray(state?.entries)) throw new Error("\u7F3A\u5C11\u89D2\u8272\u72B6\u6001");
+    const isHashOnly = (entry) => entry?.value === void 0 && typeof entry?.valueSha256 === "string";
+    hashEntries = state.entries.filter(isHashOnly);
+    state.entries = state.entries.filter((entry) => !isHashOnly(entry));
     const inputEntry = state.entries.find((entry) => entry.namespace === amsgStateNamespace(charId) && entry.key === AMSG_FIRE_PACK_KEY);
     const firePack = inputEntry && typeof inputEntry.value === "string" ? parseFirePack(await unpackStateValue(inputEntry.value)) : null;
     if (!firePack?.chat) throw new Error("\u5373\u65F6\u8F93\u5165\u7F3A\u5C11\u6709\u6548 fire_pack.chat");
@@ -17360,6 +17663,9 @@ var handleInstantChat = async (args) => {
       encryptPayload(task, key)
     ]);
   } catch (error) {
+    if (error?.code === "REQUEST_BODY_TOO_LARGE") {
+      return fail3(413, "REQUEST_BODY_TOO_LARGE", error.message);
+    }
     return fail3(400, "INVALID_INSTANT_INPUT", error instanceof Error ? error.message : "\u5373\u65F6\u8F93\u5165\u65E0\u6CD5\u89E3\u5BC6");
   }
   const requestUrl = new URL(request.url);
@@ -17438,23 +17744,33 @@ var handleInstantChat = async (args) => {
       return fail3(409, "CHAT_BLOBS_MISSING", "\u4E91\u7AEF\u7F3A\u8FD9\u4E00\u8F6E\u8981\u7528\u7684\u56FE\u7247\uFF0C\u8865\u4F20\u540E\u91CD\u53D1", { details: { missing } });
     }
   }
-  const {
-    response: stateResponse,
-    body: stateBody,
-    cause: stateCause
-  } = await forwardIdempotentPut("/client-state", body.statePayload, "\u4E91\u7AEF\u72B6\u6001");
-  if (!stateResponse.ok || stateBody?.success === false) {
-    return json(stateResponse.ok ? 502 : stateResponse.status, {
+  const stateFailure = ({ response, body: upstreamBody, cause }) => {
+    if (response.ok && upstreamBody?.success !== false) return null;
+    return json(response.ok ? 502 : response.status, {
       success: false,
       error: {
         code: "INSTANT_CHAT_STATE_FAILED",
         message: "\u4E91\u7AEF\u72B6\u6001\u6CA1\u4F20\u4E0A\u53BB\uFF0C\u8FD9\u6761\u6CA1\u53D1\u51FA\u53BB",
         step: "client-state",
-        upstream: stateBody,
-        ...stateCause ? { upstreamLog: stateCause } : {}
+        upstream: upstreamBody,
+        ...cause ? { upstreamLog: cause } : {}
       }
     });
+  };
+  if (hashEntries.length > 0) {
+    const hashed = await forwardIdempotentPut("/client-state", await encryptPayload({ entries: hashEntries }, userKey), "\u4E91\u7AEF\u72B6\u6001\u6838\u5BF9");
+    const failed = stateFailure(hashed);
+    if (failed) return failed;
+    const valueRequired = hashed.body?.data?.valueRequired;
+    if (Array.isArray(valueRequired) && valueRequired.length > 0) {
+      await args.ensureSchema?.();
+      return fail3(409, "STATE_VALUES_REQUIRED", "\u4E91\u7AEF\u6CA1\u6709\u8FD9\u51E0\u4EFD\u5185\u5BB9\uFF0C\u5E26\u4E0A\u5B8C\u6574\u5185\u5BB9\u91CD\u53D1", { details: { valueRequired } });
+    }
   }
+  const stateResult = await forwardIdempotentPut("/client-state", body.statePayload, "\u4E91\u7AEF\u72B6\u6001");
+  const stateFailed = stateFailure(stateResult);
+  if (stateFailed) return stateFailed;
+  const stateBody = stateResult.body;
   const rejectedEntries = stateBody?.data?.rejected;
   if (Array.isArray(rejectedEntries) && rejectedEntries.some((entry) => entry.namespace === INSTANT_INPUT_NAMESPACE && entry.key === inputKey)) {
     return fail3(409, "INSTANT_CHAT_STATE_FAILED", "\u8FD9\u4E00\u8F6E\u7684\u8F93\u5165\u672A\u80FD\u4FDD\u5B58\uFF0C\u4EFB\u52A1\u6CA1\u6709\u521B\u5EFA", { step: "client-state", upstream: stateBody });
@@ -17621,7 +17937,7 @@ function resolveObservability(existing) {
   if (current && typeof current.enabled === "boolean") return current;
   return { enabled: true, logs: { enabled: true } };
 }
-async function sha256Hex(text2) {
+async function sha256Hex2(text2) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text2));
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -17697,7 +18013,7 @@ async function fetchLatestBundle(env = {}, channel = "stable") {
   if (!code.includes(BUNDLE_FINGERPRINT)) {
     return { ok: false, message: "\u53D6\u56DE\u6765\u7684\u6587\u4EF6\u4E0D\u50CF amsg \u7684 worker \u4EE3\u7801\uFF0C\u6CA1\u6709\u8986\u76D6\uFF0C\u5F53\u524D\u7248\u672C\u4E0D\u52A8\u3002" };
   }
-  const hash = (await sha256Hex(code)).slice(0, 12);
+  const hash = (await sha256Hex2(code)).slice(0, 12);
   return { ok: true, bundle: { code, hash, bytes } };
 }
 function rebuildBindings(existing, env) {
@@ -18736,7 +19052,7 @@ var feishuGetDiaryByDate = async (appId, appSecret, baseId, tableId, characterNa
 };
 
 // utils/appVersion.ts
-var APP_VERSION = "v3.18 (Game Night)";
+var APP_VERSION = "v3.23 (Branching Stories)";
 var APP_VERSION_TAG = APP_VERSION.split(" ")[0];
 
 // utils/errorSelfCheck.ts
@@ -20625,6 +20941,7 @@ var buildDuplicateToolMessage = (name, opts = {}) => [
 ].join("\n");
 
 // utils/emotionEvalCore.ts
+var EVAL_MAX_TOKENS = 8e3;
 var EMOTION_EVAL_SYSTEM_SLOT = "__EMOTION_EVAL_SYSTEM_PROMPT__";
 var EMOTION_EVAL_HISTORY_SLOT = "__EMOTION_EVAL_HISTORY__";
 var tagHomeSecretEval = (raw, requestId) => requestId && /^[\w-]+$/.test(requestId) ? `HOME_SECRET_REQUEST:${requestId}
@@ -20675,9 +20992,7 @@ var requestEmotionEval = async (api, promptContent, timeoutMs = EMOTION_EVAL_TIM
         model: api.model,
         messages: [{ role: "user", content: promptContent }],
         temperature: 0.85,
-        // 显式给足输出额度：部分中转不传 max_tokens 时默认很小，评估输出很长，
-        // 会被截成半截 JSON。
-        max_tokens: 8e3,
+        max_tokens: EVAL_MAX_TOKENS,
         stream: false
       }),
       signal: controller.signal
@@ -20707,12 +21022,15 @@ var requestEmotionEval = async (api, promptContent, timeoutMs = EMOTION_EVAL_TIM
       ...promptTokens !== void 0 ? { promptTokens } : {},
       ...completionTokens !== void 0 ? { completionTokens } : {}
     } : void 0;
+    if (isEmptyCompletionAtOutputLimit(data)) {
+      return { raw: null, error: outputLimitMessageFixed(EVAL_MAX_TOKENS), ...usage ? { usage } : {} };
+    }
     const message = data?.choices?.[0]?.message;
     const raw = flattenEvalContent(message?.content) || (typeof message?.reasoning_content === "string" ? message.reasoning_content : "");
     if (!raw.trim()) {
       return {
         raw: null,
-        error: `\u8BC4\u4F30\u6A21\u578B\u6CA1\u6709\u8F93\u51FA\u5185\u5BB9\uFF08finish_reason: ${data?.choices?.[0]?.finish_reason ?? "?"}\uFF09`,
+        error: `\u8BC4\u4F30\u6A21\u578B\u6CA1\u6709\u8F93\u51FA\u5185\u5BB9\uFF08finish_reason: ${readFinishReason(data) ?? "?"}\uFF09`,
         ...usage ? { usage } : {}
       };
     }
@@ -20750,7 +21068,7 @@ var resolveEmotionEvalApi = async (spec, credRefs, resolveLlmCredential2) => {
 var amsgEmotionUpdateKey = (clientTaskId) => `emotion_update:${clientTaskId}`;
 var isUsableEvalSpec = (spec) => {
   const s = spec;
-  if (!s || typeof s.prompt !== "string" || !s.prompt) return false;
+  if (!s || typeof s.prompt !== "string" || !(s.prompt || s.promptInFirePack === true)) return false;
   if (s.api === void 0 || s.api === null) return true;
   return typeof s.api.baseUrl === "string" && !!s.api.baseUrl && typeof s.api.model === "string" && !!s.api.model;
 };
@@ -21445,7 +21763,9 @@ var unpackNestedFirePacks = async (value) => {
     const record2 = holder;
     if (typeof record2.packedFirePack !== "string") continue;
     try {
-      record2.packedFirePack = JSON.parse(await unpackStateValue(record2.packedFirePack));
+      const pack = JSON.parse(await unpackStateValue(record2.packedFirePack));
+      expandFirePackTemplate(pack);
+      record2.packedFirePack = pack;
     } catch {
     }
   }
@@ -21990,7 +22310,8 @@ var writeChatFail = async (writeState, charId, record2) => {
     reason: record2.reason.slice(0, 500),
     retryCount: record2.retryCount,
     at: Date.now(),
-    ...record2.errorCode ? { errorCode: record2.errorCode } : {}
+    ...record2.errorCode ? { errorCode: record2.errorCode } : {},
+    ...record2.outputLimit ? { outputLimit: true } : {}
   };
   try {
     await writeState(amsgStateNamespace(charId), [
@@ -22004,8 +22325,8 @@ var instantErrorPushDeps = null;
 var configureInstantErrorPush = (deps) => {
   instantErrorPushDeps = deps;
 };
-var instantErrorNotificationBody = (reason) => {
-  if (reason === "empty-generation") return "\u6A21\u578B\u8FD9\u4E00\u8F6E\u6CA1\u6709\u751F\u6210\u5185\u5BB9\uFF0C\u53EF\u4EE5\u91CD\u65B0\u53D1\u4E00\u6B21\u3002";
+var instantErrorNotificationBody = (reason, outputLimit) => {
+  if (reason === "empty-generation") return outputLimit ? outputLimitPushMessage() : "\u6A21\u578B\u8FD9\u4E00\u8F6E\u6CA1\u6709\u751F\u6210\u5185\u5BB9\uFF0C\u53EF\u4EE5\u91CD\u65B0\u53D1\u4E00\u6B21\u3002";
   if (reason === "side-effects-only") return "\u89D2\u8272\u8FD9\u4E00\u8F6E\u53EA\u505A\u4E86\u52A8\u4F5C\uFF0C\u6CA1\u6709\u6587\u5B57\u56DE\u590D\u3002";
   if (reason === "stale") return "\u8FD9\u6761\u6D88\u606F\u5728\u4E91\u7AEF\u6392\u961F\u592A\u4E45\uFF0C\u5DF2\u4F5C\u5E9F\u3002\u53EF\u4EE5\u91CD\u65B0\u53D1\u4E00\u6B21\u3002";
   return "\u8FD9\u4E00\u8F6E\u4E91\u7AEF\u751F\u6210\u5931\u8D25\u4E86\uFF0C\u70B9\u5F00\u67E5\u770B\u539F\u56E0\uFF0C\u53EF\u4EE5\u91CD\u65B0\u53D1\u4E00\u6B21\u3002";
@@ -22038,11 +22359,12 @@ var sendInstantErrorPush = async (args) => {
         amsgInstantError: true,
         taskUuid: args.taskUuid,
         reason: args.reason.slice(0, 500),
-        ...args.errorCode ? { errorCode: args.errorCode } : {}
+        ...args.errorCode ? { errorCode: args.errorCode } : {},
+        ...args.outputLimit ? { outputLimit: true } : {}
       },
       notification: {
         title: args.contactName ? `${args.contactName} \u7684\u56DE\u590D\u6CA1\u80FD\u751F\u6210` : "\u56DE\u590D\u6CA1\u80FD\u751F\u6210",
-        body: instantErrorNotificationBody(args.reason),
+        body: instantErrorNotificationBody(args.reason, args.outputLimit),
         show: "always",
         silent: NOTIFICATION_SILENT_WHEN_VISIBLE,
         // 跟这个角色的回复共用一个 tag：通知栏里只留最新状态，重发成功后那条回复
@@ -23091,9 +23413,11 @@ ${buildReplyScopeRule(instant ? "user" : "scheduled")}
       if (mcpTailReminder) instantMessages.push({ role: "system", content: mcpTailReminder });
       if (emotionEvalSpec) {
         const storedEvalRaw = clientTaskId ? charRows.find((r) => r.key === amsgEmotionUpdateKey(clientTaskId))?.value : void 0;
+        const evalSpec = emotionEvalSpec.promptInFirePack ? { ...emotionEvalSpec, prompt: pack.emotionEval?.prompt ?? "" } : emotionEvalSpec;
         stash.emotionEvalPromise = storedEvalRaw ? Promise.resolve({ raw: storedEvalRaw, error: null }) : (async () => {
+          if (!evalSpec.prompt) return { raw: null, error: "\u8FD9\u4E00\u8F6E\u7684 fire_pack \u91CC\u6CA1\u6709\u60C5\u7EEA\u8BC4\u4F30\u63D0\u793A\u8BCD" };
           const evalApi = await resolveEmotionEvalApi(
-            emotionEvalSpec,
+            evalSpec,
             ctx.task.credRefs,
             ctx.resolveLlmCredential
           );
@@ -23102,7 +23426,7 @@ ${buildReplyScopeRule(instant ? "user" : "scheduled")}
             return { raw: null, error: "\u4E91\u7AEF\u6CA1\u6709\u53EF\u7528\u7684\u60C5\u7EEA\u8BC4\u4F30 API \u51ED\u636E" };
           }
           return runAmsgEmotionEval(
-            emotionEvalSpec,
+            evalSpec,
             evalApi,
             instantMessages,
             toolPack.charName || ctx.task.contactName || "\u89D2\u8272",
@@ -23361,6 +23685,7 @@ ${mcpTailReminder}` : "");
       return { decision: "skip-push" };
     }
     if (decision.decision === "skip-push") {
+      const outputLimit = decision.reason === "empty-generation" && isOutputLimitReason(readFinishReason(ctx.llmResponse));
       logSkipDiagnostic({
         sessionId: ctx.sessionId,
         reason: decision.reason,
@@ -23403,7 +23728,8 @@ ${mcpTailReminder}` : "");
         taskUuid: stash.taskUuid,
         occurrenceMs: stash.occurrenceMs,
         reason: decision.reason,
-        skippedAt: Date.now()
+        skippedAt: Date.now(),
+        ...outputLimit ? { outputLimit: true } : {}
       });
       if (!stash.instant) {
         const skipUsage = readStashUsage(stash);
@@ -23423,12 +23749,14 @@ ${mcpTailReminder}` : "");
         await writeChatFail(ctx.writeState, stash.charId, {
           uuid: stash.taskUuid,
           reason: decision.reason,
-          retryCount: 0
+          retryCount: 0,
+          outputLimit
         });
         await sendInstantErrorPush({
           charId: stash.charId,
           taskUuid: stash.taskUuid,
           reason: decision.reason,
+          outputLimit,
           contactName: ctx.contactName ?? null
         });
       }
@@ -23439,6 +23767,9 @@ ${mcpTailReminder}` : "");
       );
       let payloads = attachScheduledTasks(decision.pushPayloads, stash.scheduledTasks);
       const attachMetaAt = (list, idx, extra) => list.map((payload, i) => i === idx ? { ...payload, metadata: { ...payload.metadata ?? {}, ...extra } } : payload);
+      if (payloads.length > 0 && (isTruncatedCompletionAtOutputLimit(ctx.llmResponse) || isEmptyCompletionAtOutputLimit(ctx.llmResponse))) {
+        payloads = attachMetaAt(payloads, payloads.length - 1, { amsgOutputLimitTruncated: true });
+      }
       const cancelled = stash.cancelledTasks;
       const renewed = stash.renewedTasks;
       if ((cancelled.length > 0 || renewed.length > 0) && payloads.length > 0) {
@@ -24093,7 +24424,13 @@ var src_default = {
           error: { code: "METHOD_NOT_ALLOWED", message: "/instant-chat \u53EA\u63A5\u53D7 POST" }
         });
       }
-      return handleInstantChat({ request, env, upstream, json: jsonWithCors });
+      return handleInstantChat({
+        request,
+        env,
+        upstream,
+        json: jsonWithCors,
+        ensureSchema: () => ensureSchemaOnce(env.DB, SCHEMA_VERSION, () => upstream.ensureSchema(env))
+      });
     }
     if (pathname.endsWith("/test-push")) {
       if (method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });

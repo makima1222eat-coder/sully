@@ -17,10 +17,13 @@ import {
     widgetKindDef,
     widgetKindOf,
     widgetSizesFor,
+    type AppWidgetKindTable,
     type LauncherOrientation,
     type LauncherWidgetKind,
+    type WidgetField,
     type WidgetSize,
 } from './launcherWidgetKinds';
+import { parseCustomAppWidgetKind } from './customApps/widgets';
 
 export type { LauncherLayout, LauncherLayoutItem, LauncherOrientation };
 export { LAUNCHER_GRID };
@@ -50,6 +53,8 @@ export const isLauncherWidgetId = (id: string): boolean => id.startsWith('widget
 /** 自定义 App 的条目 id 是这个前缀加包标识（docs/custom-apps.md「桌面图标」），布局里按 1 × 1 的 App 图标处理。 */
 export const CUSTOM_APP_ENTRY_PREFIX = 'capp:';
 export const isCustomAppEntryId = (id: unknown): boolean => typeof id === 'string' && id.startsWith(CUSTOM_APP_ENTRY_PREFIX);
+/** 自定义 App 自带的组件实例：`widget:capp:<包标识>:<组件 id>#<后缀>`（docs/custom-apps.md「桌面组件」）。 */
+export const isCustomAppWidgetEntryId = (id: unknown): boolean => typeof id === 'string' && id.startsWith(`widget:${CUSTOM_APP_ENTRY_PREFIX}`);
 
 /**
  * 第二页「风车」四个大格的默认顺序。image 格原来放方图，方图并入照片组件后只在迁移落盘时放迁出来的照片实例
@@ -106,8 +111,9 @@ const stringList = (value: unknown): string[] => Array.isArray(value) ? value.fi
  * 默认实例：时钟、角色、日程、日历恒可用；音乐看可见性开关（未设置视为开）；三张装饰图看对应槽位有没有图；
  * 再去掉 launcherRemovedWidgets 里列出的。之后接上 launcherWidgetInstances 里带 `#`、种类认识的实例，按对象键顺序。
  * 种类不认识的实例（别的构建带来的）不算可用，照「看不见的条目」处理：不渲染，保存时原样带回。
+ * appWidgets 是已装、能打开的自定义 App 的组件种类；没传时这类实例同样按种类不认识处理。
  */
-export function availableLauncherWidgets(theme: LauncherWidgetThemeFields): string[] {
+export function availableLauncherWidgets(theme: LauncherWidgetThemeFields, appWidgets?: AppWidgetKindTable): string[] {
     const slots = theme.launcherWidgets || {};
     const defaults: string[] = [LAUNCHER_WIDGET.clock, LAUNCHER_WIDGET.character, LAUNCHER_WIDGET.schedule];
     if (theme.launcherMusicVisible !== false) defaults.push(LAUNCHER_WIDGET.music);
@@ -116,7 +122,7 @@ export function availableLauncherWidgets(theme: LauncherWidgetThemeFields): stri
     if (slots.wide) defaults.push(LAUNCHER_WIDGET.imageWide);
     defaults.push(LAUNCHER_WIDGET.calendar);
     const removed = new Set(stringList(theme.launcherRemovedWidgets));
-    const kinds = launcherWidgetKinds(theme);
+    const kinds = launcherWidgetKinds(theme, appWidgets);
     const instances = Object.keys(instancesOf(theme.launcherWidgetInstances))
         .filter(id => !isDefaultWidgetInstance(id) && !!widgetKindDef(kinds, id));
     return [...defaults.filter(id => !removed.has(id)), ...instances];
@@ -429,6 +435,74 @@ export function removeLayoutItem(layout: LauncherLayout, id: string): LauncherLa
     return { items: layout.items.filter(item => item.id !== id) };
 }
 
+/** 底栏最多放几个 App。 */
+export const DOCK_CAPACITY = 4;
+
+/**
+ * 底栏上显示的 App。存过 launcherDockOrder 就照存的来：可以少于 4 个甚至一个不剩；存着的 App 在这里看不见时
+ * 不显示也不占位，但留在存储里（保存时由 keepHiddenEntries 放回原位）。没存过用默认的几个。
+ * 超出容量的只显示前几个，多出来的回到网格。
+ */
+export function resolveDockApps(saved: unknown, defaults: readonly string[], availableApps: readonly string[]): string[] {
+    const available = new Set(availableApps);
+    const list: readonly unknown[] = Array.isArray(saved) ? saved : defaults;
+    return list
+        .filter((id, index): id is string => typeof id === 'string' && available.has(id) && list.indexOf(id) === index)
+        .slice(0, DOCK_CAPACITY);
+}
+
+/**
+ * 网格上的 App 拖进底栏。底栏没满时插到 index；满了要指定 swapWith，被换下来的 App 回到被拖 App 原来的格子。
+ * 拖的不是网格里的 App、或者满了却没指定能换的底栏图标时返回 null。
+ */
+export function moveAppToDock(
+    layout: LauncherLayout,
+    dock: readonly string[],
+    id: string,
+    drop: { index: number } | { swapWith: string },
+): { layout: LauncherLayout; dock: string[] } | null {
+    const source = layout.items.find(item => item.id === id);
+    if (!source || isLauncherWidgetId(id) || dock.includes(id)) return null;
+    if ('swapWith' in drop) {
+        const at = dock.indexOf(drop.swapWith);
+        if (at < 0) return null;
+        const back = positioned({ id: drop.swapWith }, source.page, source.col, source.row);
+        return {
+            layout: { items: layout.items.map(item => item.id === id ? back : item) },
+            dock: dock.map(other => other === drop.swapWith ? id : other),
+        };
+    }
+    if (dock.length >= DOCK_CAPACITY || !Number.isInteger(drop.index)) return null;
+    const next = [...dock];
+    next.splice(Math.max(0, Math.min(drop.index, dock.length)), 0, id);
+    return { layout: removeLayoutItem(layout, id), dock: next };
+}
+
+/**
+ * 底栏的 App 拖到网格 target。目标格空着就放下；压着一个 App 图标就互换，那个图标进底栏、顶替被拖 App 的位置。
+ * 压到组件、越界、跳着开页（页号超过「最大页号 + 1」）时返回 null。
+ */
+export function moveAppFromDock(
+    layout: LauncherLayout,
+    dock: readonly string[],
+    id: string,
+    target: { page: number; col: number; row: number },
+    orientation: LauncherOrientation,
+): { layout: LauncherLayout; dock: string[] } | null {
+    if (!dock.includes(id) || layout.items.some(item => item.id === id)) return null;
+    if (![target.page, target.col, target.row].every(Number.isInteger)) return null;
+    const placed = positioned({ id }, target.page, target.col, target.row);
+    if (!inBounds(placed, orientation) || placed.page > layoutPageCount(layout)) return null;
+    const [cell] = rectCells(placed);
+    const hit = layout.items.find(item => rectCells(item).includes(cell));
+    if (!hit) return { layout: { items: [...layout.items, placed] }, dock: dock.filter(other => other !== id) };
+    if (isLauncherWidgetId(hit.id)) return null;
+    return {
+        layout: { items: layout.items.map(item => item === hit ? placed : item) },
+        dock: dock.map(other => other === id ? hit.id : other),
+    };
+}
+
 /** 写进存储的条目形状：组件尺寸等于这个方向的默认尺寸时不写 w / h，调默认大小不需要迁移存量数据。 */
 function storedForm(item: LauncherLayoutItem, orientation: LauncherOrientation, kinds: LauncherWidgetKindTable): LauncherLayoutItem {
     const base = positioned({ id: item.id }, item.page, item.col, item.row);
@@ -555,17 +629,118 @@ function layoutsPatchWithout(layouts: OSTheme['launcherLayouts'], drop: (id: str
 
 // ---- 外观预设与自定义 App ----
 
+const widgetConfigKeys: Record<WidgetField, readonly string[]> = {
+    character: ['charId'], group: ['groupId'], image: ['image'], calendarScope: ['scope'],
+    anniversary: ['anniversaryId'], anniversaryStyle: ['style', 'showAvatars'],
+    sparkRefresh: ['sparkRefresh', 'sparkInterval'],
+};
+
 /**
- * 外观预设往外导出、分享时去掉自定义 App 的条目：布局存在主题里，原样分享出去等于告诉别人自己装了哪些 App。
- * 两个方向的布局和两个旧的顺序字段都去；其余字段原样。返回新对象，不改传进来的主题。
+ * 第二页只容纳组件。预设里逐层挑字段，不能把一份主题或自定义 App 清单夹在组件页里带出去。
+ * 自定义 App 自带的组件也是组件，这里照样留着；往外带的时候由 withoutCustomAppWidgets 去掉。
  */
-export function withoutCustomAppEntries<T extends Partial<OSTheme>>(theme: T): T {
+export function sanitizeHomeWidgetPage(value: unknown): OSTheme['homeWidgetPage'] {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const source = value as NonNullable<OSTheme['homeWidgetPage']>;
+    const page: NonNullable<OSTheme['homeWidgetPage']> = {};
+    const validId = (id: string) => /^widget:(?:[a-zA-Z0-9_-]+|custom:[a-z0-9_-]+|capp:[a-z0-9][a-z0-9.-]*:[a-z0-9_-]+)(?:#[a-zA-Z0-9_-]+)?$/.test(id);
+    if (typeof source.launcherMusicVisible === 'boolean') page.launcherMusicVisible = source.launcherMusicVisible;
+    if (Array.isArray(source.launcherRemovedWidgets)) {
+        page.launcherRemovedWidgets = stringList(source.launcherRemovedWidgets).filter(validId);
+    }
+    for (const direction of ['portrait', 'landscape'] as const) {
+        const stored = source.launcherLayouts?.[direction];
+        if (!isStoredLayout(stored)) continue;
+        page.launcherLayouts ??= {};
+        page.launcherLayouts[direction] = { items: parseStoredItems(stored).filter(item => validId(item.id)) };
+    }
+    if (source.launcherWidgetInstances) {
+        const instances: Record<string, LauncherWidgetInstance> = {};
+        for (const [id, instance] of Object.entries(instancesOf(source.launcherWidgetInstances))) {
+            if (!validId(id) || !instance || typeof instance !== 'object' || Array.isArray(instance)) continue;
+            instances[id] = {};
+            const config = instance.config;
+            if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+            const fields: WidgetField[] = id.startsWith('widget:custom:') ? ['character'] :
+                widgetKindDef(BUILTIN_WIDGET_KINDS, id)?.fields ?? [];
+            const clean: Record<string, string> = {};
+            for (const key of fields.flatMap(field => widgetConfigKeys[field])) {
+                const item = config[key];
+                if (typeof item === 'string' && (key === 'image' || !/^(?:data|blob|blobref):/i.test(item))) clean[key] = item;
+            }
+            instances[id].config = clean;
+        }
+        page.launcherWidgetInstances = instances;
+    }
+    return page;
+}
+
+/**
+ * 删掉 drop 判中的组件：实例表和两个方向的存储布局里的坐标，特殊皮肤组件页（homeWidgetPage）同样。
+ * 别的条目原样留着、顺序不变。一个都没判中时返回 null，调用方不用写主题。
+ * 「保存时原样带回看不见的条目」只管当前看不见的条目；这里删的是确定不要了的（App 卸载、包更新后不再登记、预设和备份里没主人的），所以直接从存储里删掉。
+ */
+export function removeWidgetEntriesPatch(
+    theme: Pick<OSTheme, 'launcherWidgetInstances' | 'launcherLayouts' | 'homeWidgetPage'>,
+    drop: (id: string) => boolean,
+): Partial<OSTheme> | null {
+    const pagePatch = (page: Pick<OSTheme, 'launcherWidgetInstances' | 'launcherLayouts'>) => {
+        const instances: unknown = page.launcherWidgetInstances;
+        if (!Object.keys(instancesOf(instances)).some(drop) && !storedLayoutIds(page.launcherLayouts).some(drop)) return null;
+        return {
+            ...(instances && typeof instances === 'object' && !Array.isArray(instances)
+                ? { launcherWidgetInstances: Object.fromEntries(Object.entries(instancesOf(instances)).filter(([id]) => !drop(id))) }
+                : {}),
+            ...layoutsPatchWithout(page.launcherLayouts, drop),
+        };
+    };
+    const main = pagePatch(theme);
+    const board = theme.homeWidgetPage && typeof theme.homeWidgetPage === 'object' ? pagePatch(theme.homeWidgetPage) : null;
+    if (!main && !board) return null;
+    return { ...main, ...(board ? { homeWidgetPage: { ...theme.homeWidgetPage, ...board } } : {}) };
+}
+
+/** 删掉某个 App 自带的组件（卸载时全删；包更新后只删 keepWidgetIds 以外的、不再登记的那些）。没有要删的返回 null。 */
+export function removeCustomAppWidgetsPatch(
+    theme: Pick<OSTheme, 'launcherWidgetInstances' | 'launcherLayouts' | 'homeWidgetPage'>,
+    appId: string,
+    keepWidgetIds: readonly string[] = [],
+): Partial<OSTheme> | null {
+    return removeWidgetEntriesPatch(theme, id => {
+        const target = isCustomAppWidgetEntryId(id) ? parseCustomAppWidgetKind(widgetKindOf(id) ?? '') : null;
+        return !!target && target.appId === appId && !keepWidgetIds.includes(target.widgetId);
+    });
+}
+
+/**
+ * 去掉自定义 App 自带的组件，连实例带两个方向的坐标，组件页里的也一样；keep 判中的留下。
+ * 往外导出、分享时全去（withoutCustomAppEntries）；外来的预设进本机时全去；套用预设、恢复备份时只留本机装着、还登记着的。
+ */
+export function withoutCustomAppWidgets<T extends Partial<OSTheme>>(theme: T, keep: (id: string) => boolean = () => false): T {
+    const patch = removeWidgetEntriesPatch(theme, id => isCustomAppWidgetEntryId(id) && !keep(id));
+    return { ...theme, ...patch } as T;
+}
+
+/**
+ * 去掉自定义 App 的图标条目（`capp:`）：两个方向的布局和两个旧的顺序字段；组件页只留组件字段。App 自带的组件不动。
+ * 往外带时图标不带（等于告诉别人装了哪些 App）；套用别人的预设时对方夹带的也不认，本机的由 carryCustomAppEntries 接回。
+ */
+export function withoutCustomAppIcons<T extends Partial<OSTheme>>(theme: T): T {
     const next: T = { ...theme, ...layoutsPatchWithout(theme.launcherLayouts, isCustomAppEntryId) };
+    if ('homeWidgetPage' in theme) next.homeWidgetPage = sanitizeHomeWidgetPage(theme.homeWidgetPage);
     for (const field of ['launcherAppOrder', 'launcherDockOrder'] as const) {
         const list: unknown = theme[field];
         if (Array.isArray(list)) next[field] = list.filter(id => !isCustomAppEntryId(id)) as T[typeof field];
     }
     return next;
+}
+
+/**
+ * 外观预设往外导出、分享、投稿时去掉自定义 App 的全部条目：布局存在主题里，原样分享出去等于告诉别人自己装了哪些 App。
+ * 图标条目和 App 自带的组件（实例和坐标，组件页里的也算）都去；其余字段原样。返回新对象，不改传进来的主题。
+ */
+export function withoutCustomAppEntries<T extends Partial<OSTheme>>(theme: T): T {
+    return withoutCustomAppWidgets(withoutCustomAppIcons(theme));
 }
 
 /**
@@ -590,15 +765,17 @@ export function carryCustomAppEntries(incoming: OSTheme['launcherLayouts'], loca
  * 这个 kind 的默认实例当前是被移除的状态（音乐的开关为 false，或 id 在 launcherRemovedWidgets 里）就恢复它，
  * 布局里留着的坐标让它回到原位；否则新建一个 `#` 实例。
  * kind 不存在返回 null；不在组件库里的 kind（装饰图）没有被移除时也返回 null，它们跟着各自的槽位走，不另开实例。
+ * appWidgets 同 availableLauncherWidgets。
  */
 export function addWidgetPatch(
     theme: LauncherWidgetPatchFields,
     kind: string,
     random?: () => number,
+    appWidgets?: AppWidgetKindTable,
 ): { id: string; patch: Partial<OSTheme> } | null {
     if (kind.includes('#')) return null;
     const defaultId = `widget:${kind}`;
-    const def = widgetKindDef(launcherWidgetKinds(theme), defaultId);
+    const def = widgetKindDef(launcherWidgetKinds(theme, appWidgets), defaultId);
     if (!def) return null;
     if (DEFAULT_INSTANCE_IDS.has(defaultId)) {
         const patch: Partial<OSTheme> = {};
@@ -620,8 +797,8 @@ export function addWidgetPatch(
  * `#` 实例：从实例表删掉，并从两个方向的存储布局里删掉，不然它会作为「看不见的条目」一直留在存储里。
  * 种类不认识、不可移除（装饰图）、或者是没有默认实例的种类的默认 id 时返回 null。
  */
-export function removeWidgetPatch(theme: LauncherWidgetPatchFields, id: string): Partial<OSTheme> | null {
-    const def = widgetKindDef(launcherWidgetKinds(theme), id);
+export function removeWidgetPatch(theme: LauncherWidgetPatchFields, id: string, appWidgets?: AppWidgetKindTable): Partial<OSTheme> | null {
+    const def = widgetKindDef(launcherWidgetKinds(theme, appWidgets), id);
     if (!def || def.removable === false) return null;
     if (isDefaultWidgetInstance(id)) {
         if (!DEFAULT_INSTANCE_IDS.has(id)) return null;
@@ -648,17 +825,20 @@ export function setWidgetConfigPatch(
 
 /** 删一个自带模板，连同它的所有实例（实例表 + 两个方向的存储布局）。 */
 export function removeCustomWidgetPatch(
-    theme: Pick<OSTheme, 'launcherCustomWidgets' | 'launcherWidgetInstances' | 'launcherLayouts'>,
+    theme: Pick<OSTheme, 'launcherCustomWidgets' | 'launcherWidgetInstances' | 'launcherLayouts' | 'homeWidgetPage'>,
     templateId: string,
 ): Partial<OSTheme> {
     const kind = `custom:${templateId}`;
     const ofKind = (id: string) => widgetKindOf(id) === kind;
     const templates: unknown[] = Array.isArray(theme.launcherCustomWidgets) ? theme.launcherCustomWidgets : [];
-    const instances = Object.fromEntries(Object.entries(instancesOf(theme.launcherWidgetInstances)).filter(([id]) => !ofKind(id)));
+    const removeInstances = (page: Pick<OSTheme, 'launcherWidgetInstances' | 'launcherLayouts'>) => ({
+        launcherWidgetInstances: Object.fromEntries(Object.entries(instancesOf(page.launcherWidgetInstances)).filter(([id]) => !ofKind(id))),
+        ...layoutsPatchWithout(page.launcherLayouts, ofKind),
+    });
     return {
         launcherCustomWidgets: templates.filter(raw => !(raw && typeof raw === 'object' && (raw as { id?: unknown }).id === templateId)) as OSTheme['launcherCustomWidgets'],
-        launcherWidgetInstances: instances,
-        ...layoutsPatchWithout(theme.launcherLayouts, ofKind),
+        ...removeInstances(theme),
+        ...(theme.homeWidgetPage && { homeWidgetPage: { ...theme.homeWidgetPage, ...removeInstances(theme.homeWidgetPage) } }),
     };
 }
 
@@ -672,6 +852,8 @@ export interface LauncherEditTally {
     movedApp: boolean;
     movedWidget: boolean;
     movedDock: boolean;
+    /** App 在底栏和网格之间拖进拖出过 */
+    crossedDock: boolean;
     /** 在竖屏 / 横屏下成功放下过网格条目 */
     movedPortrait: boolean;
     movedLandscape: boolean;
@@ -692,14 +874,14 @@ export interface LauncherEditTally {
 }
 
 export const emptyLauncherEditTally = (): LauncherEditTally => ({
-    movedApp: false, movedWidget: false, movedDock: false,
+    movedApp: false, movedWidget: false, movedDock: false, crossedDock: false,
     movedPortrait: false, movedLandscape: false, blocked: false, outside: false,
     addedWidget: false, removedWidget: false, resizedWidget: false, resizeBlocked: false, configuredWidget: false,
 });
 
 /** 「完成桌面整理」的属性：每个值都是这里写死的字面量。 */
 export function launcherEditAnalytics(tally: LauncherEditTally, orientation: LauncherOrientation): Record<string, string> {
-    const moved = tally.movedApp || tally.movedWidget || tally.movedDock;
+    const moved = tally.movedApp || tally.movedWidget || tally.movedDock || tally.crossedDock;
     const content = tally.movedApp && tally.movedWidget ? '图标和组件' : tally.movedApp ? '图标' : tally.movedWidget ? '组件' : '无';
     // 方向看网格条目是在哪个方向下放下的；没放下过网格条目时报点「完成」那一刻的方向
     const direction = tally.movedPortrait && tally.movedLandscape ? '两个方向'
@@ -709,7 +891,8 @@ export function launcherEditAnalytics(tally: LauncherEditTally, orientation: Lau
     return {
         结果: moved ? '挪过' : '没挪',
         内容: content,
-        底栏: tally.movedDock ? '动过' : '没动',
+        // 进出过包含了底栏里的排序：要看的是底栏换成别的 App 有没有人用
+        底栏: tally.crossedDock ? '进出过' : tally.movedDock ? '动过' : '没动',
         方向: direction,
         // 两种都遇到过时报「放不下」：那是摆放规则本身拦下的，网格外松手多半是用户自己放弃
         弹回: tally.blocked ? '放不下' : tally.outside ? '落在网格外' : '无',
@@ -723,7 +906,7 @@ export function launcherEditAnalytics(tally: LauncherEditTally, orientation: Lau
 
 /**
  * 「添加桌面组件」里报的种类名。显式白名单：以后新加的内置种类不会自动进上报，要在这里登记一行（有测试对照组件库里的种类）。
- * 名字和组件库里显示的一致；自制模板一律报「自制」，绝不带模板 id 或名字。
+ * 名字和组件库里显示的一致；自制模板一律报「自制」，自定义 App 的组件一律报「自定义 App」，绝不带模板、App 或组件的 id 和名字。
  */
 const WIDGET_ADD_KIND_LABELS: Readonly<Record<string, string>> = {
     clock: '时钟',
@@ -782,7 +965,7 @@ export function launcherWidgetAddAnalytics(kind: string, size: WidgetSize): Reco
     const sizeText = `${size.w}x${size.h}`;
     return {
         种类: Object.prototype.hasOwnProperty.call(WIDGET_ADD_KIND_LABELS, kind) ? WIDGET_ADD_KIND_LABELS[kind]
-            : kind.startsWith('custom:') ? '自制' : '其他',
+            : kind.startsWith('custom:') ? '自制' : kind.startsWith(CUSTOM_APP_ENTRY_PREFIX) ? '自定义 App' : '其他',
         尺寸: WIDGET_ADD_SIZE_LABELS.find(label => label === sizeText) ?? '其他',
     };
 }
@@ -795,14 +978,16 @@ export type LauncherLayoutThemeFields = LauncherWidgetThemeFields & Pick<OSTheme
  * gridAppIds 是当前可用的非底栏 App id（顺序同 INSTALLED_APPS）。
  * 竖屏：存过就归一化存储值；没存过就从旧字段推，再归一化一遍，把用户从组件库加的 `#` 实例补到空位
  * （只有默认实例时这一步不改任何东西）。横屏：存过就归一化，没存过就把竖屏结果按阅读顺序流式排布。
+ * appWidgets 同 availableLauncherWidgets。
  */
 export function resolveLauncherLayout(
     theme: LauncherLayoutThemeFields,
     orientation: LauncherOrientation,
     gridAppIds: readonly string[],
+    appWidgets?: AppWidgetKindTable,
 ): { layout: LauncherLayout; customized: boolean } {
-    const kinds = launcherWidgetKinds(theme);
-    const widgets = availableLauncherWidgets(theme);
+    const kinds = launcherWidgetKinds(theme, appWidgets);
+    const widgets = availableLauncherWidgets(theme, appWidgets);
     const appOrder = normalizeAppOrder(theme.launcherAppOrder, gridAppIds);
     // 组件排在 App 前面：一次补进多个缺失条目时，大块先占位，图标再填缝
     const availableIds = [...widgets, ...appOrder];

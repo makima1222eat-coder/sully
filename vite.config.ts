@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv, type ProxyOptions, type UserConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { execSync } from 'node:child_process';
+import type { Server as HttpServer } from 'node:http';
 import { bakeVoiceMiddleware } from './server/bake-voice-middleware';
 import { staticCachePlugin } from './scripts/static-cache-build';
 import { homeResourcePacksPlugin } from './scripts/home-resource-packs.mjs';
@@ -86,7 +87,7 @@ const resolveShowBuildBadge = (env: Record<string, string>): boolean => {
 // canary 通道：canary 分支以 RELEASE_CHANNEL=canary 构建，挂在 friedsully.com/canary/（docs/canary-channel.md）。
 const releaseChannel = process.env.RELEASE_CHANNEL === 'canary' ? 'canary' : 'stable';
 
-const sharedConfig: UserConfig = {
+const buildConfig = (mode: string, env: Record<string, string>): UserConfig => ({
   resolve: {
     // Live2D subclasses Pixi containers, so both the renderer and the engine
     // must share the same Pixi prototype/extension registry in dev and builds.
@@ -101,8 +102,9 @@ const sharedConfig: UserConfig = {
   },
   plugins: [
     { name: 'companion-doubao-asr',
-      configureServer(server) { if (server.httpServer) installDoubaoAsrRelay(server.httpServer); },
-      configurePreviewServer(server) { installDoubaoAsrRelay(server.httpServer); },
+      // 没配 server.https，Vite 起的就是 node:http 的 Server（它的类型里还算上了 HTTP/2 服务器）。
+      configureServer(server) { if (server.httpServer) installDoubaoAsrRelay(server.httpServer as HttpServer); },
+      configurePreviewServer(server) { installDoubaoAsrRelay(server.httpServer as HttpServer); },
     },
     homeResourcePacksPlugin(),
     startupRecoveryPlugin(appBuildId, releaseChannel, CANARY_HOST),
@@ -121,6 +123,7 @@ const sharedConfig: UserConfig = {
   define: {
     // Keep feature gating compile-time; only descriptive release metadata moves to HTML.
     __RELEASE_CHANNEL__: JSON.stringify(releaseChannel),
+    __BUILD_BADGE_VISIBLE__: JSON.stringify(resolveShowBuildBadge(env)),
   },
   // GitHub Pages 发布时使用相对路径，避免仓库子路径导致资源 404
   base: releaseChannel === 'canary' ? CANARY_BASE : process.env.GITHUB_PAGES ? './' : '/',
@@ -248,17 +251,22 @@ const sharedConfig: UserConfig = {
             if (id.includes('pixi-filters') || id.includes('@pixi/') || /[\\/]node_modules[\\/]pixi\.js[\\/]/.test(id)) {
               return 'vendor-live2d';
             }
+            // @phosphor-icons/react 也会命中下面的 react 规则，整个图标库会被归进首屏的 vendor-react。
+            // 让 Rollup 按实际依赖分配图标，打开 App 时才下载、解析它独用的图标。
+            if (id.includes('@phosphor-icons')) return undefined;
             if (id.includes('react') || id.includes('react-dom') || id.includes('scheduler')) {
               return 'vendor-react';
-            }
-            if (id.includes('@phosphor-icons')) {
-              return 'vendor-icons';
             }
             if (id.includes('@capacitor')) {
               return 'vendor-capacitor';
             }
             // 只有自习室用，单独成包才不会进首屏
             if (/[\\/]node_modules[\\/]katex[\\/]/.test(id)) return 'vendor-katex';
+            // 压缩包读写和二维码只被动态导入。落进通用 vendor 会随首屏一起下载；
+            // 这里必须给具名分包：返回 undefined 时 Rollup 会把它们并进设置连带的 vendor-pdf。
+            if (/[\\/]node_modules[\\/](?:jszip|pako)[\\/]/.test(id)) return 'vendor-jszip';
+            if (/[\\/]node_modules[\\/]@zip\.js[\\/]/.test(id)) return 'vendor-zipjs';
+            if (/[\\/]node_modules[\\/]qrcode[\\/]/.test(id)) return 'vendor-qrcode';
             return 'vendor';
           }
           // Let Rollup place application modules by their real dependency graph.
@@ -268,12 +276,6 @@ const sharedConfig: UserConfig = {
       }
     }
   }
-};
+});
 
-export default defineConfig(({ mode }) => ({
-  ...sharedConfig,
-  define: {
-    ...sharedConfig.define,
-    __BUILD_BADGE_VISIBLE__: JSON.stringify(resolveShowBuildBadge(loadEnv(mode, process.cwd(), 'VITE_'))),
-  },
-}));
+export default defineConfig(({ mode }) => buildConfig(mode, loadEnv(mode, process.cwd(), 'VITE_')));

@@ -233,7 +233,7 @@ export async function refreshSparkFeed({ apiConfig, characters, userProfile, ide
             __sullyMeta: { appId: 'social', appName: 'Spark', purpose: source === 'widget' ? '刷新推荐流（桌面组件）' : '刷新推荐流' },
         } as RequestInit);
         if (!response.ok) throw new Error(await apiErrorMessage(response));
-        const data = await safeResponseJson(response);
+        const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
         if (controller.signal.aborted) return null;
         const json = safeParseJSON(extractContent(data));
         if (!Array.isArray(json)) throw new Error('Parsed data is not an array');
@@ -274,9 +274,10 @@ export async function refreshSparkFeed({ apiConfig, characters, userProfile, ide
         });
         if (!newPosts.length) throw new Error('模型返回的作者身份不匹配，未添加帖子');
         // Only persist the new batch. Re-saving a stale feed snapshot could erase comments or user posts that arrived while it was running.
+        // 桌面组件的刷新多是后台自动跑的，存帖失败只记警告；Spark 里手动刷新的失败要让用户看到
         Promise.all(newPosts.map(p => DB.saveSocialPost(p)))
             .then(() => pruneSparkPosts(socialProfile.name))
-            .catch(console.error);
+            .catch(error => (source === 'widget' ? console.warn : console.error)('[Spark] 新帖存库失败', error));
         window.dispatchEvent(new CustomEvent<SocialPost[]>(SPARK_POSTS_ADDED_EVENT, { detail: newPosts }));
         return newPosts;
     } catch (error: any) {

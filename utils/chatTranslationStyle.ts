@@ -1,4 +1,5 @@
 import { isSavedFontId } from './fontLibrary';
+import { storageKeys } from './storageKeyList';
 export type ChatTranslationStyle = 'bubble' | 'subtitle';
 export type ChatTranslationMode = 'collapsed' | ChatTranslationStyle;
 
@@ -36,8 +37,7 @@ export function saveSubtitleSettings(charId: string, value: ChatSubtitleSettings
 }
 export function exportSubtitleSettings(): Record<string, ChatSubtitleSettings> {
     const result: Record<string, ChatSubtitleSettings> = Object.create(null);
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
+    for (const key of storageKeys(localStorage)) {
         if (key?.startsWith(SUBTITLE_KEY_PREFIX) && key.length > SUBTITLE_KEY_PREFIX.length) {
             const id = key.slice(SUBTITLE_KEY_PREFIX.length);
             result[id] = readSubtitleSettings(id);
@@ -52,6 +52,12 @@ export function importSubtitleSettings(value: unknown): void {
 
 export function normalizeChatTranslationStyle(value: unknown): ChatTranslationStyle {
     return value === 'subtitle' ? 'subtitle' : 'bubble';
+}
+
+/** 「同时展开」或「外挂字幕」时为 true（与 ChatApp 的 chat_translate_expanded_ 同一个键）；「点击切换」为 false。 */
+export function readChatTranslationExpanded(charId: string | null | undefined): boolean {
+    try { return JSON.parse(localStorage.getItem(`chat_translate_expanded_${charId}`) || 'false') === true; }
+    catch { return false; }
 }
 
 export function readChatTranslationStyle(charId: string | null | undefined): ChatTranslationStyle {

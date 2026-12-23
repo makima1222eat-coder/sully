@@ -14,8 +14,9 @@ import { hasRunnableMemoryPalaceLlm, resolveMemoryPalaceLlm, type PipelineResult
 import { incrementDigestRound, runCognitiveDigestion } from '../utils/memoryPalace';
 import { getRoomLabel } from '../utils/memoryPalace/types';
 import { safeResponseJson, extractContent, formatApiErrorPayload } from '../utils/safeApi';
+import { isTruncatedCompletionAtOutputLimit, outputLimitTruncatedNote } from '../utils/outputLimit';
 import { formatUnknownError } from '../utils/errorSelfCheck';
-import Modal from '../components/os/Modal';
+import Modal, { MODAL_PRIMARY_BUTTON_CLASS } from '../components/os/Modal';
 import TokenImg from '../components/os/TokenImg';
 import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import AppLockScreen from '../components/os/AppLockScreen';
@@ -374,7 +375,8 @@ const DateApp: React.FC = () => {
             }),
             __sullyMeta: { appId: 'date', appName: '见面', charId: speaker?.id, charName: speaker?.name, purpose },
         } as RequestInit));
-        const data = await generation.wait(safeResponseJson(response));
+        // 上限写死在这里，用户调不了：没写出正文时报短版文案
+        const data = await generation.wait(safeResponseJson(response, undefined, { fixedOutputLimit: true }));
         if (!response.ok) {
             throw new Error(`API Error ${response.status}: ${formatApiErrorPayload(data, response.status)}`);
         }
@@ -384,6 +386,8 @@ const DateApp: React.FC = () => {
         if (!content) throw new Error('模型返回了空回复，请重试或检查渠道/模型设置');
         const result = extractDateActionChoices(content);
         if (!result.body) throw new Error('模型未返回角色正文，请重试');
+        // 见面的台词不在私聊气泡里显示，话说到一半被截断就提示一句，内容照常用。
+        if (isTruncatedCompletionAtOutputLimit(data)) addToast(outputLimitTruncatedNote(), 'info');
         if (speaker?.dateActionChoicesEnabled === true) trackEvent('见面行动建议结果', { 结果: result.choices.length === 4 ? '完整' : result.choices.length ? '部分' : '缺失' });
         else result.choices = [];
         generation.finish(true);
@@ -636,12 +640,13 @@ const DateApp: React.FC = () => {
         const userSurface = sarModulePlan.user?.phase === 'active' && parsed.userSurface
             ? createSARModuleSurfaceMeta(sarModulePlan.user, parsed.userSurface)
             : undefined;
+        // 外显和事件只是附在消息上的记录，写不进去不能拦住角色回复落库
         if (userMessageId && (sarModuleEvents.length > 0 || userSurface)) {
             await DB.updateMessageMetadata(userMessageId, previous => ({
                 ...(previous || {}),
                 ...(userSurface ? { sarModuleSurface: userSurface } : {}),
                 ...(sarModuleEvents.length > 0 ? { sarModuleEvents } : {}),
-            }));
+            })).catch(error => console.warn('[SAR] 见面外显与事件写回失败', { messageId: userMessageId, error }));
         }
         const assistantSurface = sarModulePlan.character?.phase === 'active' && parsed.assistantSurface
             ? createSARModuleSurfaceMeta(sarModulePlan.character, parsed.assistantSurface)
@@ -750,7 +755,7 @@ const DateApp: React.FC = () => {
                 ...(previous || {}),
                 ...(userSurface ? { sarModuleSurface: userSurface } : {}),
                 ...(sarModuleEvents.length > 0 ? { sarModuleEvents } : {}),
-            }));
+            })).catch(error => console.warn('[SAR] 见面外显与事件写回失败', { messageId: lastUserMsg.id, error }));
         }
         const assistantSurface = sarPlan.character?.phase === 'active' && parsed.assistantSurface
             ? createSARModuleSurfaceMeta(sarPlan.character, parsed.assistantSurface)
@@ -1302,10 +1307,7 @@ const DateApp: React.FC = () => {
 
                 {/* History edit modal */}
                 <Modal isOpen={!!historyEditMsg} title="编辑消息" onClose={() => setHistoryEditMsg(null)} footer={
-                    <div className="flex gap-3 w-full">
-                        <button onClick={() => setHistoryEditMsg(null)} className="flex-1 py-3 bg-slate-100 rounded-2xl text-slate-600 font-bold">取消</button>
-                        <button onClick={handleHistoryEditConfirm} className="flex-1 py-3 bg-blue-500 text-white rounded-2xl font-bold shadow-lg shadow-blue-200">保存</button>
-                    </div>
+                    <button onClick={handleHistoryEditConfirm} className={MODAL_PRIMARY_BUTTON_CLASS}>保存</button>
                 }>
                     <textarea
                         value={historyEditContent}
@@ -1328,8 +1330,7 @@ const DateApp: React.FC = () => {
                         if (choice !== 'direct') return startPeek(char, choice);
                         setPeekStatus(''); setMode('session'); trackEvent('走过去开始见面会话', { 开场: '直接见面' });
                     }} />
-                <Modal isOpen={showEntryNotice} title="选择这次见面的开场方式" onClose={dismissEntryNotice}
-                    footer={<button onClick={dismissEntryNotice} className="w-full py-3 rounded-2xl bg-slate-800 text-white font-bold">知道了</button>}>
+                <Modal isOpen={showEntryNotice} title="选择这次见面的开场方式" onClose={dismissEntryNotice}>
                     <div className="space-y-4 text-sm leading-6 text-slate-600">
                         <p><strong className="block text-slate-800">靠近 TA · 你主动走过去</strong>先生成一段开场，看看 TA 此刻在做什么，再由你走过去与 TA 互动。</p>
                         <p><strong className="block text-slate-800">让 TA 靠近 · TA 主动来见你</strong>由角色结合上下文，以合理的方式来到你面前并开场，接下来由你回应。</p>
@@ -1563,7 +1564,7 @@ const DateApp: React.FC = () => {
                 )}
 
                 {/* Global Message Edit Modal for Session Mode */}
-                <Modal isOpen={isEditModalOpen} title="编辑内容" onClose={() => setIsEditModalOpen(false)} footer={<><button onClick={() => setIsEditModalOpen(false)} className="flex-1 py-3 bg-slate-100 rounded-2xl">取消</button><button onClick={confirmEditMessage} className="flex-1 py-3 bg-primary text-white font-bold rounded-2xl">保存</button></>}>
+                <Modal isOpen={isEditModalOpen} title="编辑内容" onClose={() => setIsEditModalOpen(false)} footer={<button onClick={confirmEditMessage} className={MODAL_PRIMARY_BUTTON_CLASS}>保存</button>}>
                     <textarea value={editContent} onChange={e => setEditContent(e.target.value)} className="w-full h-32 bg-slate-100 rounded-2xl p-4 resize-none focus:ring-1 focus:ring-primary/20 transition-all text-sm leading-relaxed" />
                 </Modal>
             </>

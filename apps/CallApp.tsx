@@ -13,6 +13,8 @@ import { Microphone, Keyboard, SpeakerHigh, SpeakerSlash, PhoneDisconnect, Trans
 import { useOS } from '../context/OSContext';
 import { resolveAuxiliaryApi } from '../utils/apiSlots';
 import { extractContent, safeFetchJson } from '../utils/safeApi';
+import { fitChatImagesToBudget } from '../utils/chatImageBudget';
+import { isOutputLimitError, isTruncatedCompletionAtOutputLimit, outputLimitShortMessage, outputLimitTruncatedNote } from '../utils/outputLimit';
 import { formatUnknownError } from '../utils/errorSelfCheck';
 import { minimaxFetch } from '../utils/minimaxEndpoint';
 import { resolveMiniMaxApiKey } from '../utils/minimaxApiKey';
@@ -124,7 +126,7 @@ import { syncCloudAwayTaskFromRecent } from '../utils/awayMessage';
 import { trackEvent } from '../utils/analytics';
 import { fetchBlobForShare, shareOrDownloadBlob } from '../utils/shareExport';
 import { getPendingReplyText } from '../utils/pendingReply';
-import { findExpiredCallSnapshots } from '../utils/callSnapshotRetention';
+import { findExpiredCallSnapshots, loadCallMessages } from '../utils/callSnapshotRetention';
 import {
   companionAvatarSource,
   companionExpressionKey,
@@ -867,6 +869,9 @@ const CallApp: React.FC = () => {
   const callLongPressTriggeredRef = useRef(false);
   const callTouchStartPos = useRef({ x: 0, y: 0 });
   const idleNudgeCountRef = useRef(0);
+  // 一轮从点发送到进入 connecting 之间要先存快照、存用户消息，callState 这段时间还没变，
+  // 连点会再走一遍、存出两条用户消息，所以这段用 ref 同步上锁；进入 connecting 后交回 callState 判断。
+  const turnStartingRef = useRef(false);
   // VRM 模型的自定义表情名（加载时由画布回传），喂给基础版主模型或高质量导演。
   const vrmExpressionsRef = useRef<string[]>([]);
   const selectedChar = useMemo(() => characters.find(c => c.id === selectedCharId) || null, [characters, selectedCharId]);
@@ -1411,8 +1416,7 @@ const CallApp: React.FC = () => {
     setCallRecords(records);
   };
   const pruneCallSnapshots = async (charId: string, sessionId: string) => {
-    const all = await DB.getMessagesByCharId(charId, true);
-    const expired = findExpiredCallSnapshots(all, sessionId);
+    const expired = findExpiredCallSnapshots(await loadCallMessages(charId), sessionId);
     if (!expired.length) return;
     for (const snapshot of expired) {
       await DB.updateMessageMetadata(snapshot.messageId, (previous: any) => {
@@ -1587,7 +1591,9 @@ const CallApp: React.FC = () => {
       : input;
     const taggedInput = `[${new Date().toLocaleString('zh-CN')}] [通话] ${inputWithTouch}`;
     const finalInput = timeGapHint ? `${taggedInput}\n\n${timeGapHint}` : taggedInput;
-    return [...apiMessages, { role: 'user', content: finalInput }];
+    // 历史图片按私聊同一预算收口：不收的话上下文里每张图都转成 base64 进请求体，
+    // 图多的角色一接通就把 iOS 网页进程内存撑爆、整页重载。
+    return fitChatImagesToBudget([...apiMessages, { role: 'user', content: finalInput }]);
   };
   const getAllowedModelActions = (): Array<{
     id: string;
@@ -1659,6 +1665,7 @@ const CallApp: React.FC = () => {
             max_tokens: AVATAR_PERFORMANCE_PERSONA_MAX_TOKENS,
             stream: false,
           }),
+          __sullyFixedOutputLimit: true,
         }, 1, 30_000, {
           appName: '电话',
           charId: character.id,
@@ -1738,6 +1745,7 @@ ${sentencePlan}`;
         max_tokens: AVATAR_PERFORMANCE_REHEARSAL_MAX_TOKENS,
         stream: false,
       }),
+      __sullyFixedOutputLimit: true,
     }, 1, 30_000, {
       appName: '电话',
       charId: selectedChar.id,
@@ -1847,6 +1855,7 @@ ${sentencePlan}`;
           max_tokens: 8000,
           stream: liveSpeech ? true : dialogueApi.stream ?? false,
         }),
+        __sullyFixedOutputLimit: true,
       }, maxRetries, 0, { appName: '电话', charId: selectedChar?.id, charName: selectedChar?.name, purpose }, sentenceStream ? {
         onDelta: (_delta, fullText) => {
           receivedTextDelta = true;
@@ -1888,6 +1897,8 @@ ${sentencePlan}`;
       if (textAbort.signal.aborted) throw new DOMException('通话已停止', 'AbortError');
       if (liveSpeech && !receivedTextDelta) addToast('文字接口未返回流式内容，本轮在台词写完后开始播放', 'info');
       if (!parsed.text.trim()) throw new Error('文本接口返回为空，或只返回了思考内容');
+      // 通话台词照常朗读，话说到一半被截断就提示一句。
+      if (isTruncatedCompletionAtOutputLimit(chatData)) addToast(outputLimitTruncatedNote(), 'info');
       const preparedForAudio = prepareCallAssistantReply(parsed);
       if (liveSpeech && sentenceStream) {
         try { if (speechError) throw speechError; sentenceStream.finish(parsed.text); liveSpeech.finish(); }
@@ -2408,6 +2419,15 @@ ${sentencePlan}`;
     avatarTouchEffectTimersRef.current = [];
   }, []);
   const handleTurn = async () => {
+    if (turnStartingRef.current) return;
+    turnStartingRef.current = true;
+    try {
+      await runTurn();
+    } finally {
+      turnStartingRef.current = false;
+    }
+  };
+  const runTurn = async () => {
     if (isListening) { sttSessionRef.current?.stop(); setIsListening(false); }
     const typedInput = draftInput.trim();
     const retryInput = getPendingReplyText(bubbles);
@@ -2507,10 +2527,12 @@ ${sentencePlan}`;
           console.warn('[camera-snapshot] failed to update the retried call turn:', error);
         }
       }
-      await pruneCallSnapshots(selectedChar.id, currentSessionId);
+      // 清旧快照只是腾地方，失败了下一轮再清，不能拦住这一轮通话
+      await pruneCallSnapshots(selectedChar.id, currentSessionId).catch(error => console.warn('[camera-snapshot] 旧快照清理失败，下一轮再试', error));
     }
     if (!callStartedAt) setCallStartedAt(Date.now());
     setCallState('connecting');
+    turnStartingRef.current = false;
     setTraceId('');
     setErrorMessage('');
     let assistantText = '';
@@ -2543,7 +2565,8 @@ ${sentencePlan}`;
       if (err?.name === 'AbortError') return;
       setErrorMessage(err?.message || '文本回复失败');
       setCallState('error');
-      return addToast(`文本回复失败：${err?.message || '未知错误'}`, 'error');
+      // 界面上的错误行留完整说明，提示条只放一句
+      return addToast(isOutputLimitError(err) ? outputLimitShortMessage(err.fixedLimit) : `文本回复失败：${err?.message || '未知错误'}`, 'error');
     }
     const assistantBubbleId = `${Date.now()}-a`;
     const assistantBubble: CallBubble = {
@@ -2700,6 +2723,7 @@ ${sentencePlan}`;
       } : b));
       if (bubble.dbId) {
         await DB.updateMessage(bubble.dbId, rerolled);
+        // 新台词已经存好，表演提示和思考链写不进去只是少了附带记录，不算重 roll 失败
         await DB.updateMessageMetadata(bubble.dbId, (previous: any) => {
           const next = {
             ...(previous || {}),
@@ -2709,7 +2733,7 @@ ${sentencePlan}`;
           if (rerollReply.thinkingChain) next.thinkingChain = rerollReply.thinkingChain;
           else delete next.thinkingChain;
           return next;
-        });
+        }).catch(error => console.warn('[call] 重 roll 的表演记录写入失败', { messageId: bubble.dbId, error }));
       }
       addToast('台词已重 roll', 'success');
       runCallMemoryPalaceHook(selectedChar);
@@ -2740,7 +2764,7 @@ ${sentencePlan}`;
     } catch (e: any) {
       if (e?.name === 'AbortError') return;
       setCallState('error');
-      addToast(`重 roll 失败：${e?.message || '未知错误'}`, 'error');
+      addToast(isOutputLimitError(e) ? outputLimitShortMessage(e.fixedLimit) : `重 roll 失败：${e?.message || '未知错误'}`, 'error');
     } finally {
       setRerollingBubbleId(null);
     }

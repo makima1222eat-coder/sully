@@ -20,6 +20,7 @@ import {
 } from '../utils/songPrompts';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
 import { safeResponseJson, extractJson } from '../utils/safeApi';
+import { MIN_FIXED_OUTPUT_TOKENS } from '../utils/outputLimit';
 import { DB } from '../utils/db';
 import { putImageBlob, useBlobRefUrl, resolveRefToDataUrl } from '../utils/blobRef';
 import {
@@ -520,7 +521,7 @@ const SongwritingApp: React.FC = () => {
             const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
-                body: JSON.stringify({ model: apiConfig.model, messages: (await ContextBuilder.buildCharacterRequest({ scene: 'apps.songwriting', char: collaborator, user: userProfile }, apiMessages)), temperature: 0.8, max_tokens: 2000 }),
+                body: JSON.stringify({ model: apiConfig.model, messages: (await ContextBuilder.buildCharacterRequest({ scene: 'apps.songwriting', char: collaborator, user: userProfile }, apiMessages)), temperature: 0.8, max_tokens: MIN_FIXED_OUTPUT_TOKENS }),
                 __sullyMeta: {
                     appId: 'songwriting',
                     appName: '写歌',
@@ -531,7 +532,7 @@ const SongwritingApp: React.FC = () => {
             } as RequestInit);
 
             if (response.ok) {
-                const data = await safeResponseJson(response);
+                const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
                 if (data.usage?.total_tokens) setLastTokenUsage(data.usage.total_tokens);
 
                 const rawContent = data.choices[0].message.content.trim();
@@ -907,7 +908,7 @@ const SongwritingApp: React.FC = () => {
                             { role: 'user', content: userPrompt + retryInstruction },
                         ])),
                         temperature: attempt === 0 ? 0.9 : 0.65,
-                        max_tokens: 500,
+                        max_tokens: MIN_FIXED_OUTPUT_TOKENS,
                     }),
                     __sullyMeta: {
                         appId: 'songwriting',
@@ -918,7 +919,7 @@ const SongwritingApp: React.FC = () => {
                     },
                 } as RequestInit);
                 if (!response.ok) throw new Error(`API Error: ${response.status}`);
-                const data = await safeResponseJson(response);
+                const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
                 const raw = data.choices?.[0]?.message?.content?.trim() || '';
                 generated = extractGeneratedLyricLine(raw);
             }
@@ -982,7 +983,7 @@ const SongwritingApp: React.FC = () => {
                         { role: 'user', content: prompt },
                     ])),
                     temperature: 0.7,
-                    max_tokens: 500,
+                    max_tokens: MIN_FIXED_OUTPUT_TOKENS,
                 }),
                 __sullyMeta: {
                     appId: 'songwriting',
@@ -994,7 +995,7 @@ const SongwritingApp: React.FC = () => {
             } as RequestInit);
 
             if (response.ok) {
-                const data = await safeResponseJson(response);
+                const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
                 setCompletionReview(data.choices[0].message.content.trim());
             } else {
                 setCompletionReview('(评价生成失败，但不影响保存)');
@@ -1320,7 +1321,10 @@ const SongwritingApp: React.FC = () => {
                 customAuthorCharIds: collaborator?.id ? [collaborator.id] : [],
                 localLyrics: buildMinimaxMusicLyrics(activeSong.lines),
             };
-            addLocalSong(localSong);
+            if (!await addLocalSong(localSong)) {
+                addToast('音频已保存在写歌本，专辑同步失败，请稍后重试。', 'error');
+                return;
+            }
 
             // ── 如果音乐 App 此刻正在播这首歌（重录前的旧版本），自动重播新版本 ──
             // playSong 的本地分支会从 IndexedDB 重读 blob → 用户立即听到新版本，
@@ -1586,7 +1590,10 @@ const SongwritingApp: React.FC = () => {
         });
         if (!confirmed) return;
         const localId = localSongIdFor(activeSong.id);
-        removeLocalSong(localId);
+        if (!await removeLocalSong(localId)) {
+            addToast('未能移出专辑，请稍后重试。', 'error');
+            return;
+        }
         setShowCoverConfirm(false);
         addToast('已从「一起写的歌」移除', 'info');
     };
@@ -1641,11 +1648,14 @@ const SongwritingApp: React.FC = () => {
             customAuthorCharIds: collaborator?.id ? [collaborator.id] : [],
             localLyrics: lyricsText,
         };
-        addLocalSong(localSong);
+        if (!await addLocalSong(localSong, true)) {
+            addToast('未能保存专辑和播放队列，请先备份后重试。', 'error');
+            return;
+        }
         trackEvent('把成品歌加进音乐 App 专辑');
         setShowCoverConfirm(false);
         addToast(`已加入「一起写的歌」专辑 ❤︎`, 'success');
-        playSong(localSong, { alsoSetQueue: true });
+        playSong(localSong, { alsoSetQueue: false });
         openApp(AppID.Music);
     };
 
@@ -2924,17 +2934,6 @@ const SongwritingApp: React.FC = () => {
 
                         {/* 按钮 */}
                         <div className="flex gap-2">
-                            <button
-                                onClick={() => setShowCoverConfirm(false)}
-                                className="flex-1 py-3 rounded-xl text-[11px] font-medium tracking-wider transition-all active:scale-[0.98]"
-                                style={{
-                                    background: 'rgba(255,255,255,0.7)',
-                                    color: MusicC.muted,
-                                    border: `1px solid ${MusicC.faint}50`,
-                                }}
-                            >
-                                取消
-                            </button>
                             {isLikedToMusic && (
                                 <button
                                     onClick={handleRemoveFromAlbum}
@@ -2973,20 +2972,9 @@ const SongwritingApp: React.FC = () => {
                     footer={
                         <>
                             <button
-                                onClick={() => setShowCustomPrompt(false)}
-                                className="flex-1 py-3 rounded-xl text-[12px] font-medium tracking-wider transition-all active:scale-[0.98]"
-                                style={{
-                                    background: 'rgba(255,255,255,0.7)',
-                                    color: MusicC.muted,
-                                    border: `1px solid ${MusicC.faint}50`,
-                                }}
-                            >
-                                取消
-                            </button>
-                            <button
                                 onClick={handleConfirmAndGenerate}
                                 disabled={cooldownSecsLeft > 0 || !promptDraft.trim()}
-                                className="flex-[2] py-3.5 rounded-xl text-[12px] font-bold tracking-[0.25em] transition-all active:scale-[0.98] disabled:opacity-50 relative overflow-hidden"
+                                className="w-full py-3.5 rounded-xl text-[12px] font-bold tracking-[0.25em] transition-all active:scale-[0.98] disabled:opacity-50 relative overflow-hidden"
                                 style={{
                                     background: cooldownSecsLeft > 0
                                         ? `linear-gradient(135deg, ${MusicC.faint}, ${MusicC.muted})`

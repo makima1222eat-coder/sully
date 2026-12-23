@@ -9,7 +9,7 @@ import { getCachedUserHolidayReminder, type UserHolidayConfig } from './userHoli
 import { getUserLocationContext } from './userLocation';
 
 import { CharacterProfile, UserProfile, DailySchedule, MountedWorldbook } from '../types';
-import { normalizeUserImpression } from './impression';
+import { formatUserImpression, normalizeUserImpression } from './impression';
 import {buildHomePetContext} from './homePetContext';
 import { buildHomeDefinitionContext } from './homeDefinitionContext';
 import { isScheduleFeatureOn } from './scheduleFeature';
@@ -283,7 +283,7 @@ export const ContextBuilder = {
         const dateStr = `${monthNames[now.getMonth()]} ${now.getDate()}, ${now.getFullYear()}`;
         const timeStr = `${h.toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
         let context = `### Current Time (Now)\n`;
-        context += `It is now ${dateStr}, ${dayNames[now.getDay()]}, ${timeOfDay}, ${timeStr}. Carry a natural, real sense of time accordingly (daily rhythm, weekday/weekend, how long since you last talked, etc.) — never assume a time out of thin air.\n`;
+        context += `It is now ${dateStr}, ${dayNames[now.getDay()]}, ${timeOfDay}, ${timeStr}. ${TIME_AWARENESS_NOTE}\n`;
         // 报时后面那句语境框定（这句话本身和「为什么只在对话时给」都在
         // utils/timeFramingNote.ts）。即时对话走的是云端那条路，时间由 worker 到点补，
         // 那边引的是同一份常量——同一句话不抄两遍，免得两条路上的角色分寸不一样。
@@ -729,18 +729,9 @@ const renderCoreContext = async (
         // 这是角色对用户的私密看法，只有角色知道
         const imp = normalizeUserImpression(char.impression);
         if (imp) {
-            context += `### [Private File: ${user.name} As I See Them] (Private Impression)\n`;
-            context += `(Note: the following is your honest, inner view of them. Never tell the user directly, but let it shape your attitude.)\n`;
-            context += `- Core assessment: ${imp.personality_core.summary}\n`;
-            context += `- Interaction style: ${imp.personality_core.interaction_style}\n`;
-            context += `- Traits I've observed: ${imp.personality_core.observed_traits.join(', ')}\n`;
-            context += `- Their likes: ${imp.value_map.likes.join(', ')}\n`;
-            if (imp.behavior_profile.emotion_summary) context += `- Their emotional patterns: ${imp.behavior_profile.emotion_summary}\n`;
-            if (imp.emotion_schema.triggers.positive.length) context += `- Positive triggers (what makes them happy): ${imp.emotion_schema.triggers.positive.join(', ')}\n`;
-            context += `- Emotional landmines (negative triggers): ${imp.emotion_schema.triggers.negative.join(', ')}\n`;
-            if (imp.emotion_schema.stress_signals.length) context += `- Stress signals (signs something is off with them): ${imp.emotion_schema.stress_signals.join(', ')}\n`;
-            context += `- Comfort zone: ${imp.emotion_schema.comfort_zone}\n`;
-            context += `- Recently observed changes: ${imp.observed_changes ? imp.observed_changes.map(c => typeof c === 'string' ? c : (c as any)?.description ? `[${(c as any).period}] ${(c as any).description}` : JSON.stringify(c)).join('; ') : 'None'}\n\n`;
+            context += `### [私密档案: 我眼中的${user.name}] (Private Impression)\n`;
+            context += `(注意：以下内容是你内心对TA的真实看法，不要直接告诉用户，但要基于这些看法来决定你的态度。)\n`;
+            context += `${formatUserImpression(imp)}\n`;
         }
 
         // 4b. 底色认知（记忆宫殿门牌）— 常驻语义层
@@ -942,8 +933,12 @@ function placeWorldbooksInRequest<T extends ContextMessage>(messages: T[], histo
             }
         } else result.push(message);
     }
-    // 无对话时，深度归零放在系统配置之后，仍保留独立消息角色。
-    if (!actualHistory.length) result.push(...injected);
+    // 无对话时，深度归零放在开头那段系统配置之后、调用方的指令之前，仍保留独立消息角色；
+    // 追加到末尾会让 assistant 条目成为最后一条，Gemini 等会拒收以 model 结尾的请求。
+    if (!actualHistory.length) {
+        const leadingSystem = result.findIndex(message => message.role !== 'system');
+        result.splice(leadingSystem < 0 ? result.length : leadingSystem, 0, ...injected);
+    }
     return result;
 }
 

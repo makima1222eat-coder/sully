@@ -98,7 +98,7 @@ export const generateWriterPersonaDeep = async (
     char: CharacterProfile,
     userProfile: UserProfile,
     apiConfig: any,
-    updateCharacter: (id: string, updates: Partial<CharacterProfile>) => void,
+    updateCharacter: (id: string, updates: Partial<CharacterProfile>) => void | Promise<void>,
     force: boolean = false
 ): Promise<string> => {
     if (!char) return "Error: No Character";
@@ -225,7 +225,7 @@ export const generateWriterPersonaDeep = async (
         } as RequestInit);
         
         if (response.ok) {
-            const data = await safeResponseJson(response);
+            const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
             const content = data.choices?.[0]?.message?.content;
             if (typeof content !== 'string' || !content.trim()) throw new Error('分析未返回有效内容，请重试');
             const rawPersona = content.trim();
@@ -239,17 +239,20 @@ ${rawPersona}
 *分析生成于: ${new Date().toLocaleDateString('zh-CN')}*
 `.trim();
             
-            updateCharacter(char.id, { 
-                writerPersona: formattedPersona,
-                writerPersonaGeneratedAt: Date.now()
-            });
+            // 等写完再返回：保存失败要交给调用方提示，不能先报「风格已更新」
+            try {
+                await updateCharacter(char.id, { writerPersona: formattedPersona, writerPersonaGeneratedAt: Date.now() });
+            } catch (error) {
+                throw new Error('风格分析好了，但没能保存，请重试', { cause: error });
+            }
             
             return formattedPersona;
         } else {
             throw new Error(`API Error: ${response.status}`);
         }
     } catch (e: any) {
-        console.error('Deep analysis failed:', e);
+        // 调用方会弹失败提示，这里只记警告，免得同一次失败再进「查看报错」
+        console.warn('Deep analysis failed:', e);
         throw e;
     }
 };

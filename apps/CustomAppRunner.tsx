@@ -11,6 +11,10 @@ import CustomAppSandbox from '../components/customApps/CustomAppSandbox';
 import CustomAppSource from '../components/customApps/CustomAppSource';
 import CustomAppIcon from '../components/customApps/CustomAppIcon';
 import CustomAppPromptLayer from '../components/customApps/CustomAppPromptLayer';
+import CustomAppRevokedNotice from '../components/customApps/CustomAppRevokedNotice';
+import { checkCustomAppBeforeLaunch, type CustomAppLaunchCheck } from '../utils/customApps/reviewSync';
+import { CUSTOM_APP_RESTRICTED_MESSAGE } from '../utils/customApps/review';
+import { trackCustomAppRevokeNoticeShown } from '../utils/customAppAnalytics';
 import { clearCustomAppRunning, markCustomAppRunning } from '../utils/customApps/running';
 import { setCustomAppFullscreen } from '../utils/customApps/installed';
 import type { CustomAppStopReason } from '../utils/customApps/protocol';
@@ -44,13 +48,23 @@ const Notice: React.FC<{ title: string; detail?: string; extra?: React.ReactNode
 const noticeButton = 'flex-1 py-2.5 rounded-xl text-sm font-bold active:scale-95 transition-transform';
 
 const CustomAppRunner: React.FC = () => {
-  const { activeCustomAppId, closeApp, addToast, openAppManager } = useOS();
+  const { activeCustomAppId, closeApp, addToast, openAppManager, customAppLaunch, consumeCustomAppLaunch } = useOS();
+  // 这次是怎么打开的：挂载时取走一次，这次运行里不变，「重新启动」也沿用。
+  // 运行页没有按 App 标识设 key，运行页开着时换了 activeCustomAppId 不会重新取；打开 App 的入口（桌面、应用管理、私聊、组件）都在运行页外面，每次打开都是新挂载
+  const [launch] = useState(customAppLaunch);
+  useEffect(() => { consumeCustomAppLaunch(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // undefined：还在读；null：没装这个 App
   const [app, setApp] = useState<InstalledCustomApp | null | undefined>(undefined);
   const [runKey, setRunKey] = useState(0);
   const [stopReason, setStopReason] = useState<CustomAppStopReason | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [panel, setPanel] = useState<'menu' | 'source' | 'logs' | null>(null);
+  // App 的页面上现在有没有它自己画的菜单入口（docs/custom-apps.md「运行页」）
+  const [menuAnchor, setMenuAnchor] = useState(false);
+  // 审核被撤销、用户还没确认过：先弹提示，App 的代码等用户选完再启动
+  const [revoked, setRevoked] = useState<CustomAppLaunchCheck['revoked']>(undefined);
+  // iOS 包：没过审或核对不了、或者带敏感标签，不启动（docs/ios-package.md）；记着原因选提示
+  const [blocked, setBlocked] = useState<CustomAppLaunchCheck['blockedReason'] | null>(null);
 
   // 日志放在 ref 里：App 刷日志时不让整页跟着重渲染，只有日志页开着才按帧刷新。
   const logsRef = useRef<LogLine[]>([]);
@@ -62,14 +76,21 @@ const CustomAppRunner: React.FC = () => {
   useEffect(() => {
     let alive = true;
     if (!activeCustomAppId) { setApp(null); return; }
-    DB.getCustomApp(activeCustomAppId).then(
-      (found) => { if (alive) { setApp(found ?? null); setFullscreen(found?.fullscreen === true); } },
-      () => { if (alive) setApp(null); },
-    );
+    // 启动之前先拿指纹对一遍审核名单，来源按这次的结果定（docs/custom-apps.md「审核」）；停用的不启动，不用对
+    DB.getCustomApp(activeCustomAppId).then(async (found) => {
+      const checked: CustomAppLaunchCheck | null = found && !found.disabled ? await checkCustomAppBeforeLaunch(found) : null;
+      if (!alive) return;
+      const next = checked?.app ?? found ?? null;
+      setApp(next);
+      setFullscreen(next?.fullscreen === true);
+      setRevoked(checked?.revoked);
+      setBlocked(checked?.blocked ? checked.blockedReason ?? 'unreviewed' : null);
+      if (checked?.revoked) trackCustomAppRevokeNoticeShown();
+    }).catch(() => { if (alive) setApp(null); });
     return () => { alive = false; };
   }, [activeCustomAppId]);
 
-  const running = !!app && !app.disabled && !stopReason;
+  const running = !!app && !app.disabled && !stopReason && !revoked && !blocked;
 
   // 「运行中」标记：挂隔离框之前写，正常退出清掉。进后台时也清，手机系统在后台杀掉页面不算 App 的错，
   // 只有前台运行中崩掉才留得下这笔。用 layout effect 保证写在隔离框开始加载之前。
@@ -109,6 +130,7 @@ const CustomAppRunner: React.FC = () => {
   const restart = () => {
     setStopReason(null);
     setPanel(null);
+    setMenuAnchor(false);
     setRunKey((key) => key + 1);
   };
 
@@ -132,13 +154,32 @@ const CustomAppRunner: React.FC = () => {
     );
   }
 
+  if (revoked && app) {
+    return (
+      <div className="h-full w-full bg-white relative">
+        <CustomAppRevokedNotice app={app} fingerprint={revoked.fingerprint} reason={revoked.reason} onContinue={() => setRevoked(undefined)} onStopped={closeApp} onBack={closeApp} />
+      </div>
+    );
+  }
+
+  if (blocked && app && !app.disabled) {
+    return (
+      <div className="h-full w-full bg-slate-50 flex flex-col items-center justify-center gap-4 p-6 text-center" style={{ paddingTop: 'var(--chrome-top)' }}>
+        <p className="text-sm text-slate-600">{blocked === 'restricted' ? CUSTOM_APP_RESTRICTED_MESSAGE : '此版本只能运行通过审核的应用'}</p>
+        <button onClick={closeApp} className="px-6 py-2.5 rounded-full bg-primary-fill text-on-primary text-sm font-bold active:scale-95 transition-transform">
+          返回
+        </button>
+      </div>
+    );
+  }
+
   if (app === null || app.disabled) {
     return (
       <div className="h-full w-full bg-slate-50 flex flex-col items-center justify-center gap-4 p-6 text-center" style={{ paddingTop: 'var(--chrome-top)' }}>
         <p className="text-sm text-slate-600">
           {app === null ? '找不到这个 App，它可能已经被卸载了。' : `「${app.manifest.name}」已停用，可以在应用管理里重新启用。`}
         </p>
-        <button onClick={closeApp} className="px-6 py-2.5 rounded-full bg-primary text-white text-sm font-bold active:scale-95 transition-transform">
+        <button onClick={closeApp} className="px-6 py-2.5 rounded-full bg-primary-fill text-on-primary text-sm font-bold active:scale-95 transition-transform">
           返回
         </button>
       </div>
@@ -147,6 +188,9 @@ const CustomAppRunner: React.FC = () => {
 
   const name = app.manifest.name;
   const unreviewed = app.source === 'file';
+  // 过审的 App 页面上有自己的菜单入口时，全屏的系统按钮让出右上角。入口是否在每个页面都点得到由审核把关；
+  // 没审过的 App 一律保留系统按钮
+  const appOwnsMenu = !unreviewed && menuAnchor && !stopReason;
   const toggleFullscreen = () => {
     const next = !fullscreen;
     setFullscreen(next);
@@ -189,9 +233,12 @@ const CustomAppRunner: React.FC = () => {
         <CustomAppSandbox
           key={runKey}
           app={app}
+          launch={launch}
           onStopped={handleStopped}
           onRequiredDenied={closeApp}
           onLog={handleLog}
+          onMenu={() => setPanel('menu')}
+          onMenuAnchor={setMenuAnchor}
         />
         <CustomAppPromptLayer appId={app.id} unreviewed={unreviewed} />
         {stopReason && (
@@ -205,13 +252,14 @@ const CustomAppRunner: React.FC = () => {
             )}
           >
             <button onClick={closeApp} className={`${noticeButton} bg-slate-100 text-slate-600`}>关闭</button>
-            <button onClick={restart} className={`${noticeButton} bg-primary text-white`}>重新启动</button>
+            <button onClick={restart} className={`${noticeButton} bg-primary-fill text-on-primary`}>重新启动</button>
           </Notice>
         )}
       </div>
 
-      {/* 全屏时唯一的出口。画在宿主这一层、压在隔离框和各种确认之上：App 盖不住也拿不掉它，退出不依赖 App 自己画返回键。 */}
-      {fullscreen && (
+      {/* 全屏时的出口。画在宿主这一层、压在隔离框和各种确认之上：App 盖不住也拿不掉它，退出不依赖 App 自己画返回键。
+          只有过审且页面上有自己菜单入口的 App 能让它收起，入口一消失就回来。 */}
+      {fullscreen && !appOwnsMenu && (
         <button
           onClick={() => setPanel(panel === 'menu' ? null : 'menu')}
           aria-label="更多"
@@ -260,7 +308,7 @@ const CustomAppRunner: React.FC = () => {
               <button
                 onClick={copyLogs}
                 disabled={logsRef.current.length === 0}
-                className="flex items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-xs font-bold text-white active:scale-95 transition-transform disabled:opacity-40"
+                className="flex items-center gap-1 rounded-full bg-primary-fill px-3 py-1.5 text-xs font-bold text-on-primary active:scale-95 transition-transform disabled:opacity-40"
               >
                 <Copy size={14} weight="bold" /> 复制全部
               </button>

@@ -4,9 +4,10 @@
  * — 填满父容器（桌面把它放进一个居中的正方形区域）。
  */
 import React from 'react';
+import { isSpecialHome } from '../../utils/homeWidgetPage';
 import { Play, Pause, SkipBack, SkipForward } from '@phosphor-icons/react';
 import { isPaperWallpaper, useOS } from '../../context/OSContext';
-import { useMusic } from '../../context/MusicContext';
+import { useMusic, useMusicProgress } from '../../context/MusicContext';
 import { AppID } from '../../types';
 import { useBlobRefUrl } from '../../utils/blobRef';
 import { parseColorLuminance } from '../../utils/blurPolicy';
@@ -20,9 +21,11 @@ const formatTime = (sec: number) => {
 
 const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentColor }) => {
   const { openApp, theme } = useOS();
-  const { current, playing, progress, duration, togglePlay, nextSong, prevSong } = useMusic();
+  const { current, playing, duration, togglePlay, nextSong, prevSong } = useMusic();
+  const { progress } = useMusicProgress();
   const acnh = theme.skin === 'animalcrossing'; // 动森：奶油卡片 + 薄荷进度
-  const paper = theme.skin !== 'animalcrossing' && theme.skin !== 'mobilegame' && theme.skin !== 'tamagotchi' && isPaperWallpaper(theme.wallpaper);
+  const board = isSpecialHome(theme.skin);
+  const paper = !board && !acnh && isPaperWallpaper(theme.wallpaper);
 
   const pct = duration > 0 ? (progress / duration) * 100 : 0;
   const hasSong = !!current;
@@ -100,7 +103,13 @@ const NowPlayingSquareWidget: React.FC<{ contentColor: string }> = ({ contentCol
   // 浅色系变体（外观设置可切换）：白卡 + 深字，给不喜欢深色玻璃卡的用户。
   const light = !!theme.nowPlayingWidgetLight;
   const darkCardInk = (parseColorLuminance(contentColor) ?? 0) >= 0.5 ? contentColor : '#f5f2fa';
-  const palette = paper
+  const palette = board ? {
+        textColor: 'var(--board-ink)', cardBg: 'var(--board-control)',
+        cardBorder: '1px solid var(--board-line)', cardShadow: 'var(--board-shadow)',
+        coverOpacity: 0.13, idleGlow: 'none', thumbBg: 'var(--board-tint)',
+        thumbBorder:'1px solid var(--board-line)', trackBg: 'var(--board-tint)',
+        playBg:'var(--board-accent)', playColor:'var(--board-glow)',
+      } : paper
     ? {
         textColor: '#4b4136',
         cardBg: 'rgba(224,221,215,0.38)',

@@ -7,6 +7,7 @@
  */
 import type { APIConfig, ActiveMsg2TaskRecord, CharacterProfile, GroupProfile, RealtimeConfig, UserProfile } from '../types';
 import { DB } from './db';
+import { warnOnSaveFailure } from './saveFailureNotice';
 import { ActiveMsgClient, buildFirePack } from './activeMsgClient';
 import { applyScheduledTask, isAmsg2EnabledForChar } from './amsg2Tasks';
 import { isAmsg2GlobalReady } from './amsg2ToolBridge';
@@ -30,6 +31,7 @@ import { resolveDialogueApi } from './characterApi';
 import { resolveAuxiliaryApi } from './apiSlots';
 import { resolveDialogueLlmParams } from './dialogueLlmParams';
 import { extractContent, safeFetchJson } from './safeApi';
+import { isTruncatedCompletionAtOutputLimit } from './outputLimit';
 import { isCompanionPresent, subscribeCompanionPresence } from './companion/presence';
 import { buildAwayFireInstruction, readAwayAnchorInfo } from './awayMessagePrompt';
 import { formatFireTimeShort, renderFirePack, type AmsgFirePack } from './amsgFirePack';
@@ -106,12 +108,12 @@ export const syncCloudAwayTask = async (deps: {
     if (action === 'renew' && record) {
       const { updated, failed } = await ActiveMsgClient.updatePendingTasksRemote([record.taskUuid], { nextSendAt: sendAt });
       if (updated > 0) {
-        deps.updateCharacter(char.id, prev => prev.activeMsg2Config ? {
+        warnOnSaveFailure(deps.updateCharacter(char.id, prev => prev.activeMsg2Config ? {
           activeMsg2Config: {
             ...prev.activeMsg2Config,
             tasks: (prev.activeMsg2Config.tasks ?? []).map(t => t.taskUuid === record.taskUuid ? { ...t, nextSendAt: sendAt } : t),
           },
-        } : {});
+        } : {}), '[AwayMessage] 任务清单记账失败');
         return;
       }
       if (failed.length) throw new Error('离开后消息改期失败');
@@ -139,13 +141,13 @@ export const syncCloudAwayTask = async (deps: {
       createdAt: Date.now(),
       away: true,
     };
-    deps.updateCharacter(char.id, prev => prev.activeMsg2Config ? {
+    warnOnSaveFailure(deps.updateCharacter(char.id, prev => prev.activeMsg2Config ? {
       activeMsg2Config: {
         ...prev.activeMsg2Config,
         // 旧的那条已经发过或不在了，换成新的；每个角色只留一条。
         tasks: applyScheduledTask((prev.activeMsg2Config.tasks ?? []).filter(t => !t.away), created, {}, Date.now()),
       },
-    } : {});
+    } : {}), '[AwayMessage] 任务清单记账失败');
   } catch (error) {
     console.warn('[AwayMessage] 云端任务同步失败', error);
     cloudCooldownUntil.set(char.id, Date.now() + FAILURE_COOLDOWN_MS);
@@ -186,12 +188,12 @@ export const cancelCloudAwayTasks = async (char: CharacterProfile, updateCharact
       console.warn('[AwayMessage] 取消云端任务失败', error);
     }
   }
-  updateCharacter(char.id, prev => prev.activeMsg2Config ? {
+  warnOnSaveFailure(updateCharacter(char.id, prev => prev.activeMsg2Config ? {
     activeMsg2Config: {
       ...prev.activeMsg2Config,
       tasks: (prev.activeMsg2Config.tasks ?? []).filter(t => !cancelled.has(t.taskUuid)),
     },
-  } : {});
+  } : {}), '[AwayMessage] 任务清单记账失败');
 };
 
 // ─── 本地 ───
@@ -446,6 +448,8 @@ export const runLocalProactiveTurn = async (char: CharacterProfile, turn: LocalP
   turn.signal?.throwIfAborted();
   const data = await safeFetchJson(`${baseUrl}/chat/completions`, {
     method: 'POST', headers, signal: turn.signal,
+    // 主动消息没有能显示原因的地方：空回复照旧当作这次没发，下次打开再试
+    __sullyAllowEmptyOutput: true,
     body: JSON.stringify({
       model: llm.model || api.model,
       messages,
@@ -504,6 +508,11 @@ export const runLocalProactiveTurn = async (char: CharacterProfile, turn: LocalP
         messageTimestamp: at,
         replyRun: run,
         beforeSecondPass: ensureWanted,
+        // 回复被输出上限截断时只标整轮最后一段：截断点在最后。只有一段时后处理自己看（含回连那次），
+        // 多段时后几段手上没有响应，由这里按首轮响应告诉它。
+        ...(i === placed.length - 1
+          ? { markOutputLimitTruncation: true, outputLimitTruncated: isTruncatedCompletionAtOutputLimit(data) }
+          : {}),
       });
     }
     run.markCompleted();

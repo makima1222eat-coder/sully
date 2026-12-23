@@ -2,6 +2,7 @@ import type { ApiPreset, Message, VisionApiConfig } from '../types';
 import { DB } from './db';
 import { getApiCallAmbientContext, type ApiCallMeta } from './apiCallLog';
 import { extractContent, safeFetchJson } from './safeApi';
+import { createOutputLimitError, isEmptyCompletionAtOutputLimit, MIN_FIXED_OUTPUT_TOKENS } from './outputLimit';
 import { resolveEffectiveSlot, slotFromPreset } from './apiSlots';
 import { isBlobRef } from './blobRef';
 
@@ -82,11 +83,16 @@ const cleanDescription = (value: string): string => value
   .trim()
   .slice(0, 4000);
 
-/** 调用 OpenAI 兼容视觉端点，把一张图片变成可交给纯文本模型的描述。 */
+/**
+ * 调用 OpenAI 兼容视觉端点，把一张图片变成可交给纯文本模型的描述。
+ * options.prompt 换掉默认的「描述这张图」，回答原样返回（只去掉首尾空白）；带 options 的调用不和别处共用同一张图的进行中请求，
+ * 各自的中止信号只管自己，失败也不自动重发。自定义 App 的识图走这条（utils/customApps/hostData.ts）。
+ */
 export async function describeImageWithVisionApi(
   imageUrl: string,
   config: VisionApiConfig,
   meta?: ApiCallMeta,
+  options?: { prompt?: string; signal?: AbortSignal },
 ): Promise<string> {
   const endpoint = resolveVisionApiEndpoint(config);
   if (!endpoint) {
@@ -96,7 +102,7 @@ export async function describeImageWithVisionApi(
     throw new Error('图片数据不可用，无法调用识图 API');
   }
 
-  const existing = inFlightDescriptions.get(imageUrl);
+  const existing = options ? undefined : inFlightDescriptions.get(imageUrl);
   if (existing) return existing;
 
   const ambient = getApiCallAmbientContext();
@@ -110,8 +116,10 @@ export async function describeImageWithVisionApi(
 
   const request = (async () => {
     const baseUrl = endpoint.baseUrl.trim().replace(/\/+$/, '');
+    // 带 options 的调用（自定义 App）用户同意一次只发一次付费请求，不自动重发（重试次数写 0）；主应用的调用方保持原样
     const data = await safeFetchJson(`${baseUrl}/chat/completions`, {
       method: 'POST',
+      ...(options?.signal ? { signal: options.signal } : {}),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${endpoint.apiKey.trim() || 'sk-none'}`,
@@ -121,21 +129,25 @@ export async function describeImageWithVisionApi(
         messages: [{
           role: 'user',
           content: [
-            { type: 'text', text: VISION_PROMPT },
+            { type: 'text', text: options?.prompt ?? VISION_PROMPT },
             { type: 'image_url', image_url: { url: imageUrl } },
           ],
         }],
         temperature: 0,
-        max_tokens: 1200,
+        max_tokens: MIN_FIXED_OUTPUT_TOKENS,
         stream: endpoint.stream ?? false,
       }),
       __sullyMeta: { ...callMeta, slotStream: endpoint.stream ?? false },
-    } as RequestInit, 1, 60_000, callMeta);
+      // 识图的上限是写死的，设置里调不了：自己报，用短版文案
+      __sullyAllowEmptyOutput: true,
+    } as RequestInit, options ? 0 : 1, 60_000, callMeta);
+    if (isEmptyCompletionAtOutputLimit(data)) throw createOutputLimitError({ maxTokens: MIN_FIXED_OUTPUT_TOKENS, fixed: true });
 
-    const description = cleanDescription(extractContent(data));
+    const description = options?.prompt ? extractContent(data).trim() : cleanDescription(extractContent(data));
     if (!description) throw new Error('识图 API 没有返回图片描述');
     return description;
   })();
+  if (options) return request;
 
   inFlightDescriptions.set(imageUrl, request);
   try {
@@ -144,6 +156,9 @@ export async function describeImageWithVisionApi(
     inFlightDescriptions.delete(imageUrl);
   }
 }
+
+// 描述写回只是缓存：没存上本轮照样用，下一轮再识别一次，不能让整轮聊天失败。
+const cacheWriteFailed = (error: unknown) => console.warn('[vision] 识图描述写回失败，下一轮会重新识别', error);
 
 /**
  * 为聊天历史里的图片补齐识图描述。
@@ -189,7 +204,7 @@ export async function materializeVisionDescriptions(
       }
       if(!descriptions.length){prepared.push(message);continue;}
       const metadata={...message.metadata,visionDescription:descriptions.join('\n'),visionRecognizedAt:Date.now(),visionModel:config.model.trim()};
-      await DB.updateMessageMetadata(message.id,prev=>({...prev,...metadata}));prepared.push({...message,metadata});continue;
+      await DB.updateMessageMetadata(message.id,prev=>({...prev,...metadata})).catch(cacheWriteFailed);prepared.push({...message,metadata});continue;
     }
     if (message.type !== 'image') {
       prepared.push(message);
@@ -221,7 +236,7 @@ export async function materializeVisionDescriptions(
       visionModel: config.model.trim(),
     };
     // 先写回 DB 再调用主模型：下一轮与刷新页面后都会直接命中，不重复扣识图额度。
-    await DB.updateMessageMetadata(message.id, prev => ({ ...(prev || {}), ...metadata }));
+    await DB.updateMessageMetadata(message.id, prev => ({ ...(prev || {}), ...metadata })).catch(cacheWriteFailed);
     prepared.push({ ...message, metadata });
   }
 

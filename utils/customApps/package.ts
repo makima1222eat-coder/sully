@@ -1,4 +1,5 @@
 // 读取并校验用户导入的 App 包（zip）。包的格式见 docs/custom-apps.md「App 包」。
+import { parse } from 'acorn';
 import type { JSZipObject } from 'jszip';
 import { PACKAGE_CODE_MAX_BYTES, PACKAGE_ICON_MAX_BYTES, PACKAGE_MANIFEST_MAX_BYTES, PACKAGE_MAX_BYTES } from './limits';
 import { validateManifest } from './manifest';
@@ -25,6 +26,12 @@ const ICON_FORMATS: { name: string; mime: string; matches: (head: Uint8Array) =>
 
 /** 包里认得的图标文件名，按取用顺序；开发文档的打包说明照这份写。 */
 export const PACKAGE_ICON_NAMES = ICON_FORMATS.map(format => format.name);
+
+/** 按文件头认出图片格式（png、jpeg、webp、gif 之一），认不出返回 undefined。审核 Worker 校验截图也用这一份。 */
+export const sniffImageMime = (head: Uint8Array): string | undefined => ICON_FORMATS.find(format => format.matches(head))?.mime;
+
+/** 某种图片格式在包里用的文件名（同一格式有两个名字时取先认的那个）；包里不认的格式返回 undefined。 */
+export const packageIconFileName = (mime: string): string | undefined => ICON_FORMATS.find(format => format.mime === mime)?.name;
 
 /**
  * 边解压边累计实际读出的字节数，超过上限立刻中止。
@@ -66,11 +73,48 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/**
+ * 按沙盒真实运行形态核对 app.js 的 JavaScript 语法。
+ * 审核后端跑在 Cloudflare Worker 上，平台禁止 new Function / eval 动态编译字符串；
+ * 而且沙盒里以 `${runtimeSource}\n;${app.code}` 作为普通 Worker 脚本运行（非 ES Module、非函数体），
+ * 用 acorn 按 script 模式且关闭首行 #! 解析，才能和真实运行环境的语法边界一致。
+ */
+function checkCustomAppSyntax(code: string): string | null {
+  // 三个反引号在 JS 语法上会被当成空模板字面量的标签模板调用，解析能过但运行时必报 TypeError，提前单拦。
+  const fenceMatch = /^\s*```/.exec(code);
+  if (fenceMatch) {
+    const line = code.slice(0, fenceMatch.index + fenceMatch[0].length - 3).split('\n').length;
+    return `app.js 第 ${line} 行有语法错误：混入了 Markdown 代码块标记（\`\`\`），请只保留纯 JavaScript 代码`;
+  }
+  try {
+    parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowHashBang: false });
+    return null;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) return 'app.js 嵌套过深，无法解析';
+    const { loc, pos, message } = error as SyntaxError & { loc?: { line: number; column: number }; pos?: number };
+    const line = loc?.line ?? 1;
+    const column = (loc?.column ?? 0) + 1;
+    if (message.includes("'import' and 'export'")) {
+      return `app.js 第 ${line} 行有语法错误：不支持 import / export 模块语法，请写成普通脚本`;
+    }
+    if (message.includes("'return' outside of function")) {
+      return `app.js 第 ${line} 行有语法错误：函数外面不能写 return`;
+    }
+    if (typeof pos === 'number' && /\bawait[ \t]+$/.test(code.slice(0, pos))) {
+      return `app.js 第 ${line} 行有语法错误：await 只能写在 async 函数里`;
+    }
+    if (typeof pos === 'number' && pos >= code.trimEnd().length) {
+      return `app.js 在第 ${line} 行末尾意外结束，代码可能没有写完`;
+    }
+    return `app.js 第 ${line} 行第 ${column} 列有语法错误`;
+  }
+}
+
 /** app.js 原文的检查，zip 导入和协同工作做的 App 共用；合格时返回 null，否则返回给用户看的报错。 */
 export function validateCustomAppCode(code: string): string | null {
   if (!code.trim()) return 'app.js 是空的';
   if (new TextEncoder().encode(code).byteLength > PACKAGE_CODE_MAX_BYTES) return `app.js 最多 ${PACKAGE_CODE_MAX_BYTES / 1024 / 1024} MB`;
-  return null;
+  return checkCustomAppSyntax(code);
 }
 
 /** 读取 App 包；不合规时抛出给用户看的中文错误。 */

@@ -5,7 +5,7 @@ import { useOS } from '../../context/OSContext';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { useLocalBackHandler } from '../../hooks/useLocalBackHandler';
 import { fetchLlm } from '../../utils/anthropicApi';
-import { normalizeApiBaseUrl } from '../../utils/apiConfigNormalize';
+import { normalizeApiBaseUrl, normalizeApiModel } from '../../utils/apiConfigNormalize';
 import {
   classifyApiTestError,
   trackApiConnectionTest,
@@ -18,11 +18,13 @@ import {
   writeCachedModelsForEndpoint,
 } from '../../utils/apiSlots';
 import { collectPresetUsageSummary, type PresetUsageSummary } from '../../utils/apiSlotSync';
-import { pickDialogueApi } from '../../utils/characterApi';
+import { dialogueMaxTokens, pickDialogueApi } from '../../utils/characterApi';
 import { llmApiType, normalizeLlmBaseUrl } from '../../utils/llmEndpoint';
 import { extractModelIds } from '../../utils/modelList';
 import { extractContent, safeResponseJson } from '../../utils/safeApi';
-import Modal from '../os/Modal';
+import { isOutputLimitError, outputLimitTestMessage } from '../../utils/outputLimit';
+import Modal, { MODAL_PRIMARY_BUTTON_CLASS } from '../os/Modal';
+import { FIELD_CLASS } from '../os/fieldStyles';
 import DialogueApiFields from './DialogueApiFields';
 import ApiSaveFeedback from './ApiSaveFeedback';
 import ApiPresetPicker from './ApiPresetPicker';
@@ -42,6 +44,32 @@ export interface ApiPresetEditorModalProps {
   onClose: () => void;
   /** 新建或复制产生新预设时回调，供当前槽位立即绑定到该新预设。 */
   onCreatedPreset?: (preset: ApiPreset) => void;
+}
+
+type PresetField = 'name' | 'url' | 'model';
+type MissingFields = { fields: PresetField[]; message: string };
+
+const PRESET_FIELD_NAMES: Record<PresetField, string> = { name: '预设名称', url: 'API 地址', model: '模型名称' };
+
+/** 没填好的必填项一次全列出来：输入框标红，底部用红字说明（密钥可留空，不算必填）。 */
+function findMissingFields(name: string, draft: DialogueApiConfig): PresetField[] {
+  const fields: PresetField[] = [];
+  if (!name.trim()) fields.push('name');
+  const check = validateApiSlotDraft(draft);
+  if (check.kind !== 'valid') {
+    if (!normalizeApiBaseUrl(draft.baseUrl) || (check.kind === 'incomplete' && check.reason === 'invalid_url')) fields.push('url');
+    if (!normalizeApiModel(draft.model)) fields.push('model');
+  }
+  return fields;
+}
+
+function describeMissingFields(fields: PresetField[], draft: DialogueApiConfig): MissingFields | null {
+  if (!fields.length) return null;
+  const badUrl = fields.includes('url') && Boolean(normalizeApiBaseUrl(draft.baseUrl));
+  const missing = fields.filter(field => !(field === 'url' && badUrl)).map(field => PRESET_FIELD_NAMES[field]);
+  const message = [missing.length ? `还缺：${missing.join('、')}` : '', badUrl ? 'API 地址需以 http:// 或 https:// 开头' : '']
+    .filter(Boolean).join('；');
+  return { fields, message };
 }
 
 function EditorFrame({ inline, children, ...props }: React.ComponentProps<typeof Modal> & { inline: boolean }) {
@@ -85,12 +113,15 @@ export default function ApiPresetEditorModal({
   const [status, setStatus] = useState('');
   const [testTone, setTestTone] = useState<'success' | 'error' | null>(null);
   const [hint, setHint] = useState('');
+  const [missing, setMissing] = useState<MissingFields | null>(null);
   const [usage, setUsage] = useState<PresetUsageSummary | null>(null);
   const [copying, setCopying] = useState(false);
 
   const requestVersionRef = useRef(0);
   const lastCommittedJsonRef = useRef('');
   const dirtyRef = useRef(false);
+  // 自动保存每离开一个输入框就落盘一次；「修改同步」按一次编辑计一次，不按落盘次数计。
+  const editTrackedRef = useRef(false);
   const latestStateRef = useRef({ name, group, draft, mode, preset, copying });
   latestStateRef.current = { name, group, draft, mode, preset, copying };
 
@@ -107,10 +138,11 @@ export default function ApiPresetEditorModal({
     }
     requestVersionRef.current += 1;
     dirtyRef.current = false;
+    editTrackedRef.current = false;
     setSeedPresetId(null);
     setCopying(false);
     setStatus(''); setTestTone(null);
-    setHint('');
+    setHint(''); setMissing(null);
     if (mode === 'edit' && preset) {
       const picked = pickDialogueApi(preset.config);
       delete picked.presetId;
@@ -162,15 +194,9 @@ export default function ApiPresetEditorModal({
     const nextName = (override?.name ?? latestStateRef.current.name).trim();
     const nextGroup = (override?.group ?? latestStateRef.current.group).trim();
     const nextDraft = override?.draft ?? latestStateRef.current.draft;
-    if (!nextName) {
-      if (!silentIncomplete) setHint('还缺：预设名称');
-      return 'incomplete';
-    }
     const check = validateApiSlotDraft(nextDraft);
-    if (check.kind !== 'valid') {
-      if (!silentIncomplete) {
-        setHint(check.kind === 'blank' ? '还缺：API 地址与模型' : check.message);
-      }
+    if (!nextName || check.kind !== 'valid') {
+      if (!silentIncomplete) setMissing(describeMissingFields(findMissingFields(nextName, nextDraft), nextDraft));
       return 'incomplete';
     }
     const nextJson = JSON.stringify({ name: nextName, group: nextGroup, config: check.normalized });
@@ -181,12 +207,22 @@ export default function ApiPresetEditorModal({
     }
     lastCommittedJsonRef.current = nextJson;
     dirtyRef.current = false;
-    setHint('');
+    setHint(''); setMissing(null);
     updateApiPreset(preset.id, nextName, check.normalized as APIConfig, nextGroup);
     setSaveRevision(value => value + 1);
-    trackApiPresetAction({ source, action: '修改同步' });
+    if (!editTrackedRef.current) {
+      editTrackedRef.current = true;
+      trackApiPresetAction({ source, action: '修改同步' });
+    }
     return 'saved';
   };
+
+  /** 用户改了标红的项后，只保留仍没填好的那几项，不新标别的 */
+  const refreshMissing = (nextName: string, nextDraft: DialogueApiConfig) => setMissing(prev => {
+    if (!prev) return prev;
+    const still = findMissingFields(nextName, nextDraft).filter(field => prev.fields.includes(field));
+    return describeMissingFields(still, nextDraft);
+  });
 
   const markEditDirty = (nextState?: { name?: string; group?: string; draft?: DialogueApiConfig }) => {
     if (mode !== 'edit' || latestStateRef.current.copying || !preset) return;
@@ -226,6 +262,7 @@ export default function ApiPresetEditorModal({
     }
     latestStateRef.current = { ...latestStateRef.current, draft: merged };
     setDraft(merged);
+    refreshMissing(latestStateRef.current.name, merged);
     if (mode === 'edit' && !latestStateRef.current.copying) {
       if (immediate) flushEditCommit({ draft: merged });
       else markEditDirty({ draft: merged });
@@ -300,7 +337,8 @@ export default function ApiPresetEditorModal({
         body: JSON.stringify({
           model: api.model,
           messages: [{ role: 'user', content: 'Hi' }],
-          max_tokens: 5,
+          // 用这套配置自己的上限：写死很小的值时，带思考的模型会把额度全花在思考上、必然空回
+          max_tokens: dialogueMaxTokens(api),
           stream: api.stream ?? false,
         }),
         __sullyMeta: { appId: 'settings', appName: '设置', ...testMeta, purpose: '测试预设连接', slotStream: api.stream },
@@ -318,11 +356,13 @@ export default function ApiPresetEditorModal({
       });
     } catch (err) {
       if (version !== requestVersionRef.current) return;
-      setStatus(`连接失败：${err instanceof Error ? err.message : '请检查配置'}`); setTestTone('error');
+      const limitHit = isOutputLimitError(err);
+      // 自定义测试器（如识图）的上限不归这页的设置管，照它自己的报错显示
+      setStatus(limitHit && !customTestRunner ? outputLimitTestMessage() : `连接失败：${err instanceof Error ? err.message : '请检查配置'}`); setTestTone('error');
       trackApiConnectionTest({
         slot: testSlotName,
         ok: false,
-        failureCategory: classifyApiTestError(httpStatus),
+        failureCategory: limitHit ? '输出上限' : classifyApiTestError(httpStatus),
       });
     } finally {
       if (version === requestVersionRef.current) setTesting(false);
@@ -350,13 +390,9 @@ export default function ApiPresetEditorModal({
 
   const handleCreateOrDuplicate = (asDuplicate = false) => {
     const targetName = name.trim();
-    if (!targetName) {
-      setHint('请填写预设名称');
-      return;
-    }
     const check = validateApiSlotDraft(draft);
-    if (check.kind !== 'valid') {
-      setHint(check.kind === 'blank' ? '请先填写有效的 API 地址与模型' : check.message);
+    if (!targetName || check.kind !== 'valid') {
+      setMissing(describeMissingFields(findMissingFields(targetName, draft), draft));
       return;
     }
     const trimmedGroup = group.trim() || undefined;
@@ -398,6 +434,13 @@ export default function ApiPresetEditorModal({
     markEditDirty({ group: next });
   };
 
+  const footerActions = !inline && (mode === 'create' || copying);
+  const missingNotice = missing && (
+    <p role="alert" className="px-1 text-xs font-semibold text-red-600" data-testid="preset-editor-missing">
+      {missing.message}
+    </p>
+  );
+
   return (
     <>
       <EditorFrame inline={inline}
@@ -405,32 +448,19 @@ export default function ApiPresetEditorModal({
         title={copying ? '复制 API 预设' : mode === 'edit' ? '编辑 API 预设' : '新建 API 预设'}
         onClose={handleClose}
         footer={
-          mode === 'create' || copying ? (
-            <>
-              <button
-                type="button"
-                onClick={handleClose}
-                className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl text-sm"
-              >
-                取消
-              </button>
+          footerActions ? (
+            // 缺项说明放在按钮正上方：表单长了要滚动，放在表单末尾会看不到
+            <div className="w-full space-y-2.5">
+              {missingNotice}
               <button
                 type="button"
                 onClick={() => handleCreateOrDuplicate(copying)}
-                className="flex-1 py-3 bg-primary text-white font-bold rounded-2xl text-sm active:scale-95 transition-transform"
+                className={MODAL_PRIMARY_BUTTON_CLASS}
               >
                 {copying ? '保存副本' : '创建并选用'}
               </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={handleClose}
-              className="w-full py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl text-sm active:scale-95 transition-transform"
-            >
-              完成
-            </button>
-          )
+            </div>
+          ) : undefined
         }
       >
         <ApiSaveFeedback revision={saveRevision} />
@@ -443,21 +473,21 @@ export default function ApiPresetEditorModal({
                   <button
                     type="button"
                     onClick={startCopyMode}
-                    className="text-[11px] font-bold text-primary hover:underline"
+                    className="text-[11px] font-bold text-primary-text hover:underline"
                   >
                     复制预设
                   </button>
                   <button
                     type="button"
                     onClick={handleDelete}
-                    className="text-[11px] font-bold text-red-500 hover:underline"
+                    className="text-[11px] font-bold text-red-600 hover:underline"
                   >
                     删除预设
                   </button>
                 </div>
               </div>
               {usage && usage.totalCount > 0 ? (
-                <p className="text-[10.5px] text-amber-800/90 break-words">
+                <p className="text-[11px] text-amber-800 break-words">
                   正在使用（共 {usage.totalCount} 处）：
                   {[
                     ...usage.currentSpaceLabels,
@@ -465,7 +495,7 @@ export default function ApiPresetEditorModal({
                   ].join('、')}
                 </p>
               ) : (
-                <p className="text-[10.5px] text-amber-700/80">当前暂无位置绑定此预设；修改会自动保存。</p>
+                <p className="text-[11px] text-amber-700">当前暂无位置绑定此预设；修改会自动保存。</p>
               )}
             </div>
           )}
@@ -478,7 +508,7 @@ export default function ApiPresetEditorModal({
                 delete next.presetId; delete next.presetFp;
                 requestVersionRef.current += 1;
                 setLoadingModels(false); setTesting(false); setStatus(''); setTestTone(null);
-                setDraft(next); setModels(readCachedModelsForEndpoint(next));
+                setDraft(next); setModels(readCachedModelsForEndpoint(next)); setMissing(null);
                 setName(current => current.trim() || createUniqueCopyName(sourcePreset.name));
                 setGroup(sourcePreset.group || ''); setSeedPresetId(sourcePreset.id);
                 setHint('已填入所选预设的配置，确认名称后创建即可。');
@@ -499,11 +529,13 @@ export default function ApiPresetEditorModal({
                 onChange={(e) => {
                   const next = e.target.value;
                   setName(next);
+                  refreshMissing(next, latestStateRef.current.draft);
                   markEditDirty({ name: next });
                 }}
                 onBlur={() => flushEditCommit()}
                 placeholder="预设名称"
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800"
+                aria-invalid={missing?.fields.includes('name') || undefined}
+                className={FIELD_CLASS}
               />
             </label>
             <div className="api-field-row">
@@ -518,7 +550,7 @@ export default function ApiPresetEditorModal({
                   value={group}
                   onChange={event => updateGroup(event.target.value)}
                   placeholder="选填，例如：主力对话"
-                  className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800"
+                  className={`${FIELD_CLASS} min-w-0 flex-1`}
                 />
                 {existingGroups.length > 0 && (
                   <div className="api-group-picker">
@@ -556,18 +588,20 @@ export default function ApiPresetEditorModal({
             isLoadingModels={loadingModels}
             models={models}
             onSelectModel={model => updateDraft({ model }, true)}
+            invalidFields={missing?.fields}
           />
 
           <button
             type="button"
             onClick={testConnection}
             disabled={testing || !draft.baseUrl.trim() || !draft.model.trim()}
-            className="w-full py-2.5 rounded-xl border border-primary/30 text-primary text-xs font-bold disabled:opacity-40"
+            className="w-full min-h-[44px] rounded-2xl bg-white text-sm font-bold text-slate-700 shadow-sm ring-1 ring-slate-200 transition-colors active:bg-slate-50 disabled:opacity-40"
           >
             {testing ? '测试中…' : '测试连接'}
           </button>
 
-          {hint && (
+          {!footerActions && missingNotice}
+          {hint && !missing && (
             <p className="text-[11px] text-slate-500" data-testid="preset-editor-hint">
               {hint}
             </p>

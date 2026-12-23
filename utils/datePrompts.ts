@@ -34,6 +34,7 @@ import { voiceLanguagePromptLabel } from './voiceLanguage';
 import { buildDateActionChoicesPrompt } from './dateActionChoices';
 import { resolveCharacterUser } from './userPersona';
 import { DATE_STYLE_PRESETS, type DateStylePreset } from './dateStylePresets';
+import { fitChatImagesToBudget } from './chatImageBudget';
 
 export const dateOutputLanguageGuide = (char: CharacterProfile): string => char.dateEnglishOutput
     ? '\nWrite all reader-facing text in natural English, including narration, spoken lines, observations and summaries, even when the user writes in another language. Preserve the required tags and field keys. Render names consistently in English or romanization.'
@@ -701,7 +702,8 @@ ${buildDateVoiceTranslationGuide(char, true)}${buildDateActionChoicesPrompt(char
             input.useVisionDescriptions === true,
         );
 
-        const conversation = [...historyMsgs, { role: 'user', content: userText }];
+        // 历史图片按私聊同一预算收口，图多的角色不收会把请求体撑到几十上百 MB（iOS 直接杀网页进程）。
+        const conversation = await fitChatImagesToBudget([...historyMsgs, { role: 'user', content: userText }]);
 
         const dateTimeOn = isDateTimeAwarenessOn(char);
         // 向量召回挂到 char.memoryPalaceInjection，buildCoreContext 会读取

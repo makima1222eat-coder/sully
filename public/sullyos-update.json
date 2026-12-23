@@ -1,15 +1,14 @@
 {
   "schemaVersion": 1,
-  "versionCode": 30537,
-  "versionName": "3.5.37",
-  "apkUrl": "https://github.com/qegj567-cloud/SullyOS/releases/download/android-v3.5.37/SullyOS-Android-v3.5.37.apk",
-  "sha256": "7f90dfd33d34165ed78069bbb7107ee1d7f394415b2e58afd9786ae2d2ba2cc0",
-  "sizeBytes": 117995366,
-  "publishedAt": "2026-12-14T05:53:00Z",
+  "versionCode": 30548,
+  "versionName": "3.5.48",
+  "apkUrl": "https://github.com/qegj567-cloud/SullyOS/releases/download/android-v3.5.48/SullyOS-Android-v3.5.48.apk",
+  "sha256": "64b1279548907c726a688dddfafbae10d76240dea2ff802607a537614e318ac3",
+  "sizeBytes": 126343734,
+  "publishedAt": "2026-12-22T01:39:18Z",
   "releaseNotes": [
-    "正式版支持用自然语言制作 Live2D 动作，优化横屏取景与触摸校准。悬浮球可换颜色和图片，外观 CSS 编辑器支持搜索。",
-    "金丝雀新增随行桌宠，最多可选三位伙伴。修复部分造型无法保存的问题，支持导出透明立绘并通过系统分享。",
-    "金丝雀优化了语料工坊的提示词，修复长名字挤歪茶席的问题，并调整小屏料理台。群聊支持流式显示，可分别开启心象、译文和语音。",
-    "两个通道共用本机存档。使用桌宠后，请在金丝雀做整合备份和恢复。在正式版恢复旧的「仅媒体」备份可能覆盖新造型。"
+    "小小窝新增 6 种宠物。打开「宠物 → 认识新伙伴」，可以领养兔子、小鼠、小鹿、金鱼、小恐龙和星糖史莱姆。",
+    "在宠物衣柜里可以给它们戴上红白圣诞帽。宠物模型按需加载，加载失败可直接重试，之前填写的名字和性格会保留。",
+    "调整「雪夜星铃」的灯光。打开小手机拍照，在「镜头」中选择「圣诞拍立得」，还能自定义相纸上的文字。"
   ]
 }

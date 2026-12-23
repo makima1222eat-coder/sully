@@ -4,6 +4,9 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOS } from '../../context/OSContext';
+import { AppID } from '../../types';
+import SpaceManagerIcon from '../os/SpaceManagerIcon';
+import OverflowRow from '../os/OverflowRow';
 import { trackEvent } from '../../utils/analytics';
 import { readCachedUsageStats, readFeatureCounts, refreshUsageStats, summarizeUsage, type FeatureCount, type FeatureCounts, type UsageStats } from '../../utils/usageStats';
 import { buildUsageRanking } from '../../utils/usageRanking';
@@ -29,6 +32,7 @@ const Card: React.FC<{ title?: string; children: React.ReactNode }> = ({ title, 
 );
 
 export default function UsageStatsPage({ initialTab, onManageFonts }: { initialTab: UsageTab; onManageFonts: () => void }) {
+    const { openApp } = useOS();
     const [tab, setTab] = useState<UsageTab>(initialTab);
     // 统计要扫消息表，第一次切到「统计」才开始算；算过就留着，切回来时间范围不重置
     const [statsShown, setStatsShown] = useState(initialTab === 'stats');
@@ -49,6 +53,14 @@ export default function UsageStatsPage({ initialTab, onManageFonts }: { initialT
         </div>
         {statsShown && <div role="tabpanel" id="usage-panel-stats" aria-labelledby="usage-tab-stats" hidden={tab !== 'stats'}><UsageStatsTab /></div>}
         {tab === 'storage' && <div role="tabpanel" id="usage-panel-storage" aria-labelledby="usage-tab-storage">
+            <button type="button" onClick={() => openApp(AppID.SpaceManager)}
+                className="mb-3 flex w-full items-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-left text-sm font-semibold text-slate-700 active:bg-slate-50">
+                <SpaceManagerIcon className="h-7 w-7" />
+                空间管家
+                <svg aria-hidden="true" width="16" height="16" className="ml-auto text-slate-400" viewBox="0 0 16 16" fill="none">
+                    <path d="m6 3 5 5-5 5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+                </svg>
+            </button>
             <Card><StorageUsagePanel onManageFonts={onManageFonts} /></Card>
         </div>}
     </div>;
@@ -137,12 +149,12 @@ function UsageStatsTab() {
     ];
 
     return <div className="space-y-5">
-        <div role="radiogroup" aria-label="时间范围" className="-mx-1 flex gap-2 overflow-x-auto px-1 no-scrollbar">
+        <OverflowRow role="radiogroup" aria-label="时间范围" className="-mx-1 flex gap-2 overflow-x-auto px-1 no-scrollbar">
             {(['all', ...years] as Range[]).map(item => <button key={item} type="button" role="radio" aria-checked={range === item} onClick={() => selectRange(item)}
-                className={`shrink-0 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-all ${range === item ? 'border-primary bg-primary text-white' : 'border-slate-200 bg-white text-slate-600 active:bg-slate-50'}`}>
+                className={`shrink-0 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-all ${range === item ? 'border-primary-fill bg-primary-fill text-on-primary' : 'border-slate-200 bg-white text-slate-600 active:bg-slate-50'}`}>
                 {item === 'all' ? '全部时间' : `${item} 年`}
             </button>)}
-        </div>
+        </OverflowRow>
 
         {/* 还没有任何结果时，总览和排行合成一张卡，显示进度或失败 */}
         {!summary && <Card>
@@ -150,7 +162,7 @@ function UsageStatsTab() {
                 ? <p className="py-6 text-center text-xs leading-relaxed text-slate-500">聊天记录没能统计出来，可以点下方「重新统计」再试。</p>
                 : <UsageLoading text="正在统计聊天记录">
                     {progress && <>
-                        <p className="text-[11px] tabular-nums text-slate-400">{formatNumber(progress.read)} / {formatNumber(progress.total)} 条</p>
+                        <p className="text-[11px] tabular-nums text-slate-500">{formatNumber(progress.read)} / {formatNumber(progress.total)} 条</p>
                         <div className="h-1.5 w-full max-w-[220px] overflow-hidden rounded-full bg-slate-100">
                             <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${percent ?? 0}%` }} />
                         </div>
@@ -181,8 +193,8 @@ function UsageStatsTab() {
                             ].filter(Boolean).join(' · ');
                             return <li key={row.key} className="min-w-0">
                                 <div className="flex items-baseline gap-2">
-                                    <span className="w-5 shrink-0 text-xs tabular-nums text-slate-400">{index + 1}</span>
-                                    <span className={`min-w-0 flex-1 truncate text-sm font-semibold ${row.deleted ? 'text-slate-400' : 'text-slate-700'}`}>{row.name}</span>
+                                    <span className="w-5 shrink-0 text-xs tabular-nums text-slate-500">{index + 1}</span>
+                                    <span className={`min-w-0 flex-1 truncate text-sm font-semibold ${row.deleted ? 'text-slate-500' : 'text-slate-700'}`}>{row.name}</span>
                                     <span className="shrink-0 text-xs font-bold tabular-nums text-slate-600">{formatNumber(row.messages)} 条</span>
                                 </div>
                                 <div className="ml-7 mt-1 h-1 overflow-hidden rounded-full bg-slate-100">
@@ -204,8 +216,8 @@ function UsageStatsTab() {
                 {featureRows.map(item => <div key={item.label} className="flex items-baseline justify-between gap-3 py-2">
                     <dt className="text-xs text-slate-600">{item.label}</dt>
                     <dd className="text-right text-xs font-bold tabular-nums text-slate-700">
-                        {item.value === null ? <span className="font-normal text-slate-400">—</span> : countText(item.value, item.unit)}
-                        {item.allTime && item.value !== null && <span className="ml-1 font-normal text-slate-400">（全部时间）</span>}
+                        {item.value === null ? <span className="font-normal text-slate-500">—</span> : countText(item.value, item.unit)}
+                        {item.allTime && item.value !== null && <span className="ml-1 font-normal text-slate-500">（全部时间）</span>}
                     </dd>
                 </div>)}
             </dl>
@@ -217,6 +229,6 @@ function UsageStatsTab() {
             {refreshing ? `正在统计${percent !== null ? ` ${percent}%` : '…'}` : '重新统计'}
         </button>
 
-        <p className="text-center text-[11px] text-slate-400">数的是这台设备上现有的记录。</p>
+        <p className="text-center text-[11px] text-slate-500">数的是这台设备上现有的记录。</p>
     </div>;
 }

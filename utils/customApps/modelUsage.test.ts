@@ -31,6 +31,22 @@ describe('调模型的每日计数', () => {
     expect(customAppModelUsage('a.app').get()).toEqual({ auto: 1, user: 0, recall: 2 });
   });
 
+  it('自动写入另记一个数，和调模型的互不相干', () => {
+    const usage = customAppModelUsage('a.app');
+    usage.add('autoWrite');
+    usage.add('auto');
+    expect(customAppModelUsage('a.app').get()).toEqual({ auto: 1, user: 0, autoWrite: 1 });
+  });
+
+  it('识图和语音合成各记各的，不占对话的数，重新读也还在', () => {
+    const usage = customAppModelUsage('a.app');
+    usage.add('visionAuto');
+    usage.add('visionUser');
+    usage.add('speechUser');
+    usage.add('speechUser');
+    expect(getCustomAppModelUsage('a.app')).toEqual({ auto: 0, user: 0, visionAuto: 1, visionUser: 1, speechUser: 2 });
+  });
+
   it('过了一天清零', () => {
     const usage = customAppModelUsage('a.app');
     usage.add('auto');

@@ -38,7 +38,7 @@ import {
 } from './waterline';
 
 /** 从 localStorage 读取远程向量配置（避免在每个调用点都传参） */
-function getRemoteVectorConfig(): RemoteVectorConfig | undefined {
+export function getRemoteVectorConfig(): RemoteVectorConfig | undefined {
     try {
         const raw = localStorage.getItem('os_remote_vector_config');
         if (!raw) return undefined;
@@ -74,7 +74,7 @@ import { extractMemoriesFromBuffer } from './extraction';
 import type { RelatedMemoryRef, PinnedMemoryRef } from './extraction';
 import { fetchRelatedMemoriesForExtraction, sampleSnippetsFromMessages, splitMessagesToSpikes } from './relatedMemories';
 import { getReceiptIdsInRange } from './recallReceipts';
-import { vectorizeAndStore, checkModelConsistency, rebuildAllVectors } from './vectorStore';
+import { vectorizeAndStore, checkModelConsistency, rebuildAllVectors, type VectorBatchCommit } from './vectorStore';
 import { buildLinks, strengthenCoActivated } from './links';
 import { hybridSearch } from './hybridSearch';
 import { getEmbeddings } from './embedding';
@@ -1191,7 +1191,7 @@ export async function retrieveMemories(
  * 获取全局记忆宫殿 embedding 配置。
  * 优先使用全局配置（localStorage），如果没有则回退到角色级别配置。
  */
-function getEmbeddingConfig(charEmbeddingConfig?: any): EmbeddingConfig | null {
+export function getEmbeddingConfig(charEmbeddingConfig?: any): EmbeddingConfig | null {
     try {
         const raw = localStorage.getItem('os_memory_palace_config');
         if (raw) {
@@ -1213,7 +1213,16 @@ export async function injectMemoryPalace(
     recentMessages?: Message[],
     queryHint?: string,
     userName?: string,
-    traceContext?: { onRecallReceipt?: (ids: string[]) => void; entryPoint?: RecallEntryPoint; formatterMaxOutputItems?: number; omitDates?: boolean },
+    traceContext?: {
+        onRecallReceipt?: (ids: string[]) => void;
+        entryPoint?: RecallEntryPoint;
+        formatterMaxOutputItems?: number;
+        omitDates?: boolean;
+        /** 语境分析用的近史；不传时与检索共用 recentMessages。群聊用它让同一轮的成员都对着用户那一轮分析。 */
+        analysisMessages?: Message[];
+        /** 决策模型共享输入里每条消息的说话人标注；不传时标「用户 / 角色」。 */
+        speakerLabel?: (message: Message) => string;
+    },
 ): Promise<RecallTrace> {
     const hadPreviousMemory = Boolean(char.memoryPalaceInjection);
     const hadPreviousRoomPlates = Boolean(char.roomPlatesInjection);
@@ -1246,10 +1255,14 @@ export async function injectMemoryPalace(
 
     let explicitEntityAnalysis: ExplicitEntityAnalysis | undefined;
     const proactiveRecall = trace.entryPoint === 'proactive_chat';
-    const interactiveRecall = isChatConversationEntry(trace.entryPoint) || trace.entryPoint === 'collaboration' || proactiveRecall;
+    // 群聊和私聊共用同一个角色，谈话状态（os_conversation_engagement_v2:<charId>）是私聊那条线的；
+    // 群聊另用一个不落盘的键，既不读私聊的上一轮状态，也不把群里的判断写回私聊。
+    const groupRecall = trace.entryPoint === 'group_chat';
+    const engagementKey = groupRecall ? `${char.id}#group` : char.id;
+    const interactiveRecall = isChatConversationEntry(trace.entryPoint) || trace.entryPoint === 'collaboration' || proactiveRecall || groupRecall;
     // 主动消息通常在角色已经回复后打包。只为分析回看最后一轮真实用户发言；
     // 检索和最终历史仍使用完整可见范围，不丢掉角色回复，也不回读水位线外原文。
-    let analysisMessages = recentMessages || [];
+    let analysisMessages = traceContext?.analysisMessages ?? recentMessages ?? [];
     if (proactiveRecall) {
         let end = analysisMessages.length - 1;
         while (end >= 0 && (analysisMessages[end].role !== 'user'
@@ -1263,11 +1276,12 @@ export async function injectMemoryPalace(
             messages: analysisMessages,
             charName: char.name,
             userName,
+            speakerLabel: traceContext?.speakerLabel,
             localContext: trace.featureFlagsSnapshot.recallRouter,
             // 同一条消息重复构建时 v2 直接用上次的分析，问了也用不上。
             engagement: trace.featureFlagsSnapshot.deepEngagement
                 && !shouldUseLegacyDeepEngagement()
-                && !isConversationEngagementCached(char.id, analysisMessages, char.name, userName),
+                && !isConversationEngagementCached(engagementKey, analysisMessages, char.name, userName),
         })
         : undefined;
     if (!trace.featureFlagsSnapshot.recallRouter) {
@@ -1376,12 +1390,12 @@ export async function injectMemoryPalace(
             try {
                 depth = legacyRequested
                     ? analyzeDeepEngagement(analysisMessages, char.name, userName)
-                    : analyzeConversationEngagement(char.id, analysisMessages, char.name, userName, { persist: !proactiveRecall, overrides });
+                    : analyzeConversationEngagement(engagementKey, analysisMessages, char.name, userName, { persist: !proactiveRecall && !groupRecall, overrides });
             } catch (error) {
                 // M3 是质量增强层。v2 状态损坏或边界输入出错时，当轮回退旧分析，不能阻断聊天。
                 // 决策模型失败不会走到这里：那只是没有覆盖表。
                 console.warn('[ConversationEngagement] v2 failed, falling back to legacy depth:', error);
-                if (!proactiveRecall) clearConversationEngagementState(char.id);
+                if (!proactiveRecall && !groupRecall) clearConversationEngagementState(char.id);
                 engine = 'legacy_depth';
                 depth = analyzeDeepEngagement(analysisMessages, char.name, userName);
             }
@@ -1710,8 +1724,7 @@ async function loadCharacterWaterline(
 ) {
     if (override) return resolveMemoryPalaceWaterline(override);
     try {
-        const characters = await DB.getAllCharacters();
-        const character = characters.find(item => item.id === charId);
+        const character = await DB.getCharacter(charId);
         return resolveMemoryPalaceWaterline(character?.memoryPalaceWaterline);
     } catch (error) {
         console.warn('🏰 [Pipeline] 读取角色水位档位失败，回退默认 200/100', error);
@@ -1846,13 +1859,14 @@ async function extractAndStoreMemories(
     onProgress: ((stage: string) => void) | undefined,
     skipDedup: boolean,
     requireAllBatches: boolean = false,
+    fictionalDates?: ReadonlyMap<number, string>,
+    storyCommit?: VectorBatchCommit,
 ): Promise<ExtractCoreResult> {
         // 5. 构建精简上下文：角色档案 + 用户档案 + 相关已有记忆
         let charContext = '';
         let relatedMemoryRefs: RelatedMemoryRef[] = [];
         try {
-            const chars = await DB.getAllCharacters();
-            const charProfile = chars.find(c => c.id === charId);
+            const charProfile = await DB.getCharacter(charId);
             const userProfile = await DB.getUserProfile();
 
             // 5a. 精简角色档案（姓名、设定、世界观）
@@ -1962,7 +1976,7 @@ async function extractAndStoreMemories(
 
             try {
                 const extractionResult = await extractMemoriesFromBuffer(
-                    chunk, charId, charName, llmConfig, charContext, userName, relatedMemoryRefs, pinnedRefs,
+                    chunk, charId, charName, llmConfig, charContext, userName, relatedMemoryRefs, pinnedRefs, fictionalDates,
                 );
                 allMemories.push(...extractionResult.memories);
                 allCrossTimeLinks.push(...extractionResult.crossTimeLinks);
@@ -1971,6 +1985,7 @@ async function extractAndStoreMemories(
                 extractionResult.unpinIds.forEach(id => allUnpinIds.add(id));
                 batchResults.push({ index: ci + 1, total: chunks.length, extracted: extractionResult.memories.length, ok: true });
             } catch (e: any) {
+                if (storyCommit) throw new Error(`剧情记忆提取失败（第 ${ci + 1}/${chunks.length} 批）：${e?.message || e}`);
                 console.warn(`🏰 [Pipeline] batch ${ci + 1} 提取失败: ${e.message}（继续下一批）`);
                 batchResults.push({ index: ci + 1, total: chunks.length, extracted: 0, ok: false, error: e.message });
             }
@@ -1990,14 +2005,13 @@ async function extractAndStoreMemories(
         }
 
         // 所有需要保留的批次均提取成功后再摘除便利贴；严格模式下避免半成功副作用。
-        for (const unpinId of allUnpinIds) {
-            const node = allCharNodes.find(n => n.id === unpinId);
-            if (node) {
-                node.pinnedUntil = null;
-                await MemoryNodeDB.save(node);
-            }
-        }
-        if (allUnpinIds.size > 0) {
+        // allCharNodes 是提取开始前读的：写回时重读，期间被删的不复活、被用户改过（含重新置顶）的不动，只改 pinnedUntil。
+        const unpin = () => MemoryNodeDB.commitGuarded([...allUnpinIds]
+            .map(id => allCharNodes.find(n => n.id === id))
+            .filter((node): node is NonNullable<typeof node> => Boolean(node))
+            .map(node => ({ snapshot: node, patch: { pinnedUntil: null } })));
+        if (!storyCommit && allUnpinIds.size > 0) {
+            await unpin();
             console.log(`📌 [Pipeline] 摘除 ${allUnpinIds.size} 条便利贴`);
         }
 
@@ -2011,9 +2025,11 @@ async function extractAndStoreMemories(
         console.log(`🏰 [Pipeline] 提取完成：${chunks.length} 批共 ${memories.length} 条记忆`);
 
         // 7b. 检测 embedding 模型是否变更，如果变了则重建所有已有向量
+        let rebuildAfterStoryCommit = false;
         try {
             const consistency = await checkModelConsistency(charId, embeddingConfig.model);
-            if (consistency === 'mismatch') {
+            rebuildAfterStoryCommit = !!storyCommit && consistency === 'mismatch';
+            if (!storyCommit && consistency === 'mismatch') {
                 console.warn(`🔄 [Pipeline] 检测到 embedding 模型变更，开始重建已有向量...`);
                 const result = await rebuildAllVectors(charId, embeddingConfig, getRemoteVectorConfig());
                 console.log(`🔄 [Pipeline] 重建完成：${result.rebuilt} 条向量已更新`);
@@ -2025,7 +2041,28 @@ async function extractAndStoreMemories(
         // 8. 向量化（Embedding API，按批次）。向量化失败 → stored=0，caller 据此决定不更新水位。
         console.log(`🏰 [Pipeline] 开始向量化 ${memories.length} 条记忆...`);
         onProgress?.(`正在向量化 ${memories.length} 条记忆...`);
-        const vectorResult = await vectorizeAndStore(memories, embeddingConfig, getRemoteVectorConfig(), { skipDedup });
+        let committingStory = false;
+        const vectorResult = await vectorizeAndStore(memories, embeddingConfig, getRemoteVectorConfig(), {
+            skipDedup,
+            commit: storyCommit && (async entries => {
+                committingStory = true;
+                onProgress?.('正在将独立向量和剧情楼层一起写入本机…');
+                await storyCommit(entries);
+            }),
+        }).catch(error => {
+            if (!storyCommit) throw error;
+            const stage = committingStory ? '本机归档未完成' : 'Embedding 向量化失败';
+            throw new Error(`${stage}：${error?.message || error}`);
+        });
+        if (storyCommit) {
+            // Source edits or a failed archive transaction must also leave existing memories alone.
+            try {
+                if (allUnpinIds.size) await unpin();
+                if (rebuildAfterStoryCommit) await rebuildAllVectors(charId, embeddingConfig, getRemoteVectorConfig());
+            } catch (error) {
+                console.warn('[StoryTheater] 剧情记忆已提交，后续维护失败', error);
+            }
+        }
         console.log(`🏰 [Pipeline] 向量化完成：${vectorResult.stored} 条存储, ${vectorResult.skipped} 条去重跳过`);
 
         return {
@@ -2132,7 +2169,8 @@ async function applyMemorySideEffects(
 
                 if (toRevectorize.length > 0) {
                     // skipDedup：内容刚改的节点必然和原向量"很像"，去重会误杀自己
-                    await vectorizeAndStore(toRevectorize, embeddingConfig, getRemoteVectorConfig(), { skipDedup: true });
+                    // existingOnly：等向量期间被删或又被改过正文的不写回
+                    await vectorizeAndStore(toRevectorize, embeddingConfig, getRemoteVectorConfig(), { skipDedup: true, existingOnly: true });
                     console.log(`✏️ [Pipeline] ${toRevectorize.length} 条纠正记忆已重新向量化`);
                 }
             } catch (e: any) {
@@ -2378,6 +2416,8 @@ export async function processNewMessages(
 
 /** 手动区间总结的结果 */
 export interface RangeProcessResult {
+    /** 剧场分叉时按归档批次定位原始记忆。重复候选不出现在落库集合中。 */
+    memoryNodeIds?: string[];
     stored: number;
     skipped: number;
     /** 区间内实际送 LLM 的消息条数 */
@@ -2554,6 +2594,7 @@ export async function processMessageRange(
     toMsgId: number,
     userName: string = '',
     onProgress?: (stage: string) => void,
+    fictionalDates?: ReadonlyMap<number, string>,
 ): Promise<RangeProcessResult> {
     // 复用同一把并发锁：避免和自动总结 / 另一次手动总结同时写同角色记忆产生竞态
     if (processingLocks.has(charId)) {
@@ -2583,7 +2624,7 @@ export async function processMessageRange(
 
         // 提取 + 向量化（去重开启）
         const core = await extractAndStoreMemories(
-            toProcess, charId, charName, embeddingConfig, llmConfig, userName, onProgress, false,
+            toProcess, charId, charName, embeddingConfig, llmConfig, userName, onProgress, false, !!fictionalDates, fictionalDates,
         );
 
         if (core.memories.length === 0) {
@@ -2604,11 +2645,38 @@ export async function processMessageRange(
             skipped: core.skipped,
             processedMessages: toProcess.length,
             memories: core.memories.map(m => ({ content: m.content, room: m.room, importance: m.importance, mood: m.mood, tags: m.tags })),
+            ...(charId.startsWith('story-theater:') && core.stored === core.memories.length ? {
+                // Dedup may reuse an older node without exposing its ID. A historical
+                // fork restores original floors if provenance isn't complete for this batch.
+                memoryNodeIds: core.memories.map(node => node.id),
+            } : {}),
             batches: core.batches,
         };
     } catch (err: any) {
         console.error(`❌ [Pipeline] processMessageRange 失败 (charId=${charId}):`, err);
         return { stored: 0, skipped: 0, processedMessages: 0, memories: [], batches: [], error: err?.message || String(err || '未知错误') };
+    } finally {
+        processingLocks.delete(charId);
+    }
+}
+
+/** Fictional floors are the idempotency boundary. Similar scenes in separate batches can both matter. */
+export async function storeStoryVectorArchive(
+    batch: Message[], title: string, embedding: EmbeddingConfig, llm: LightLLMConfig, userName: string,
+    onProgress: ((stage: string) => void) | undefined, dates: ReadonlyMap<number, string>, commit: VectorBatchCommit,
+): Promise<void> {
+    const charId = batch[0]?.charId;
+    if (!charId?.startsWith('story-theater:') || batch.some(row => row.charId !== charId || row.groupId || row.metadata?.source !== 'story_theater')) {
+        throw new Error('本批原文不属于同一个虚构剧场');
+    }
+    const rows = batch.filter(isMessageSemanticallyRelevant);
+    if (!rows.length) throw new Error('这一批没有可提取的剧情正文');
+    if (processingLocks.has(charId)) throw new Error('这个分支已有记忆整理任务，请稍后重试');
+    processingLocks.add(charId);
+    try {
+        const core = await extractAndStoreMemories(rows, charId, title, embedding, llm, userName, onProgress, true, true, dates, commit);
+        if (!core.stored) throw new Error('提取模型没有给出可保存的剧情事件，原文仍未归档');
+        await applyMemorySideEffects(charId, title, core.memories, core.crossTimeLinks, core.eventBoxHints, core.corrections, embedding, llm, userName);
     } finally {
         processingLocks.delete(charId);
     }

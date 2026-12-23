@@ -21,10 +21,10 @@ const customTz = { customTimezoneEnabled: true, customTimezone: 'America/New_Yor
 describe('即时对话的实时状态段', () => {
     it('开头不再说包含「当前时间」，本地照旧', async () => {
         const cloud = await build(baseChar(), { timelyByWorker: true });
-        expect(cloud.volatileState).toContain('以下是此刻的实时状态');
-        expect(cloud.volatileState).not.toContain('当前时间、');
+        expect(cloud.volatileState).toContain('The following is the live state at this moment');
+        expect(cloud.volatileState).not.toContain('the current time,');
         const local = await build(baseChar(), {});
-        expect(local.volatileState).toContain('以下是此刻的实时状态——当前时间、');
+        expect(local.volatileState).toContain('The following is the live state at this moment — the current time,');
     });
 
     it('角色有自定义时区时带上时差说明，与本地同一句、各只出现一次', async () => {
@@ -45,14 +45,14 @@ describe('本地私聊的实时状态段', () => {
     it('关了时间感知时开头也不提「当前时间」，与即时对话那份一致', async () => {
         const local = await build(baseChar({ timeAwarenessEnabled: false }), {});
         const cloud = await build(baseChar({ timeAwarenessEnabled: false }), { timelyByWorker: true });
-        expect(local.volatileState).not.toContain('当前时间、');
+        expect(local.volatileState).not.toContain('the current time,');
         expect(local.volatileState).toBe(cloud.volatileState);
     });
 
     it('主动消息打包（forFirePack）时这一段没有钟，开头也不提「当前时间」', async () => {
         const fire = await build(baseChar(), { forFirePack: true });
-        expect(fire.volatileState).toContain('以下是此刻的实时状态');
-        expect(fire.volatileState).not.toContain('当前时间、');
+        expect(fire.volatileState).toContain('The following is the live state at this moment');
+        expect(fire.volatileState).not.toContain('the current time,');
     });
 
     it('有时差时「对方那边几点」写的是用户名', async () => {
@@ -65,7 +65,7 @@ describe('本地私聊的实时状态段', () => {
 });
 
 describe('云端模板的记忆调取教学跟随「隐藏调取记忆提示」开关', () => {
-    const recallRule = '- 调取记忆: `[[RECALL: YYYY-MM]]`';
+    const recallRule = '- Recall memories: `[[RECALL: YYYY-MM]]`';
     it.each([undefined, true])('开关缺省或开启（%s）时不教', async hideMonthlyRecallPrompt => {
         const fire = await build(baseChar({ hideMonthlyRecallPrompt }), { forFirePack: true });
         expect(fire.stable).not.toContain(recallRule);

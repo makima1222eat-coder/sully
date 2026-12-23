@@ -12,6 +12,7 @@ import type { MemoryNode, MemoryRoom } from './types';
 import type { LightLLMConfig } from './pipeline';
 import { safeFetchJson } from '../safeApi';
 import { buildUserPronounRule } from './userPronoun';
+import { isOutputLimitReason, readFinishReason } from '../outputLimit';
 
 export const EXTERNAL_MEMORY_MAX_CHARS = 50_000;
 export const EXTERNAL_MEMORY_CHUNK_CHARS = 3_000;
@@ -327,6 +328,8 @@ export async function extractExternalMemoryText(
                     `${llmConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                     {
                         method: 'POST',
+                        // 下面自己认「达到输出上限」并给了专门的处理
+                        __sullyAllowEmptyOutput: true,
                         headers: {
                             'Content-Type': 'application/json',
                             'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
@@ -352,7 +355,7 @@ export async function extractExternalMemoryText(
                     { appId: 'memorypalace', appName: '记忆搬家', charId, charName, purpose: '外部记忆清洗' },
                 );
                 receivedResponse = true;
-                if (['length', 'max_tokens'].includes(data.choices?.[0]?.finish_reason)) {
+                if (isOutputLimitReason(readFinishReason(data))) {
                     throw new Error('模型输出达到长度上限，内容可能被截断');
                 }
                 const reply = data.choices?.[0]?.message?.content || '';

@@ -12,6 +12,10 @@
 
 白框制作器保持旧 `ChromeCssEditor` 的兼容边界：通用类名、页面变量及旧选择器不作为保存失败的理由，不自动改写作者 CSS；仍检查语法和装扮文件格式。稳定 `.sully-*` 钩子是新作品提示词的推荐约定，气泡、心象等单项制作器继续限制各自范围。错误只显示前三条及总数，避免整屏重复红字。CSS 校验解析时区分注释、字符串、函数参数逗号和动画步骤。
 
+气泡制作器载入允许二改的旧作后，如果只调整尾巴等设置，原有 CSS 的选择器越界只提示兼容，保留原文。比较时忽略文本框自动转换的换行符，切换作品后按新载入的代码判断。语法、有效规则、来源权限和低对比度提示仍生效。新写或改过的 CSS 仍须符合气泡范围，协同工作的生成、校验与安装也沿用原限制。校验渲染使用独立样式表，避免在当前页面短暂应用旧白框。
+
+装扮库的列表缩略图只在靠近可见区域时挂载预览内容，移出后释放样式、节点和图片地址。缩略图停用持续动画、过渡和实时背景模糊，完整预览、导出和实际应用保留作品样式。
+
 气泡制作器的实时提示、保存与协同工作共用 `utils/bubbleCss.ts`。气泡、分组首尾、尾巴和语音条选择器可带 `.sully-chat-root` 或 `.sully-chat-message-content` 前缀，`:is()`、`:where()` 中的每个选项都要属于气泡或语音条。例如 `.sully-chat-root :is(.sully-bubble-user, .sully-bubble-ai):not(:has(.sully-voice-bar-shell))` 只选中不含语音条的气泡。兼容 `.sully-chat-message-content div:has(> div > .sully-bubble-ai)` 及其 `> div`，指向包住指定气泡的两层容器。直接改聊天根、消息行、头像、时间或输入栏需用白框。群聊按成员、制作器按预览栏分别限定样式，保存和导出保留原文。回归见 `utils/bubbleCss.test.ts`。
 
 各处 CSS 代码框（制作器的 `CssCodeEditor`、白框 `ChromeCssEditor`、心象 `PsycheAppearanceEditor`、气泡制作器 CSS 页）均提供「搜索」与「放大」按钮，经 `CssCodeExpandModal` 在 `document.body` 的原生顶层 `<dialog>` 中展开编辑（脱离 `.sully-chat-root`，显式声明浅/深色表面与对比度边界，大屏居中弹窗、窄屏适配 `var(--visual-viewport-height, 100dvh)` 与安全区）。展开窗支持不区分大小写的关键词搜索（含单字符查询数量上限保护）、匹配计数、上一处／下一处跳转、匹配行片段预览与滚动定位，并保留 `Ctrl/Cmd+F` 聚焦搜索框及内嵌图片短占位符折叠与「复制完整 CSS（含图片）」。
@@ -20,7 +24,7 @@
 
 制作器输入即时更新草稿，预览在停笔 300 ms 后更新；保存和应用始终读取最新草稿，不等预览。缩略图仅在接近可视区域时构建，按帧串行处理并取消离屏任务；同一份预览数据通过 memo 避免无关状态变化引发重绘。独立预览的心象、转账和加号交互仍即时响应。
 
-头像框分类的「摘下头像框」按当前角色移除聊天双方的框，保留收藏与其他部件。删除收藏前弹框确认，已应用的头像框继续生效。
+头像框分类的「摘下头像框」按当前角色移除聊天双方的框，保留收藏与其他部件。删除收藏前弹框确认，已应用的头像框继续生效。一周年赠礼的头像框和壁纸保留原图路径，让已应用的继续显示，见 [`anniversary-gifts.md`](./anniversary-gifts.md)。
 
 头像框上传保留原图、透明度和动画；上传完成后可用滑杆调整左右、上下、缩放和旋转。图片原始 Blob 存入 IndexedDB `blob_assets`，草稿、预设库与角色/全局 `chromeCustomCss` 的 `url(...)` 中只保留 `blobref:` 短引用。旧 CSS 内嵌图片在保存或应用时迁移；旧代码输入框仍折叠长图片。聊天、群聊和装扮缩略图显示时解析为临时 object URL，切换或卸载后回收；不持久化 object URL。复制完整 CSS、单文件导出和码分享才内嵌图片，缺图时报错。完整备份沿用 Blob 旁路，GC 扫描 CSS 中的引用，删除预设不直接删除共享图片。预览场景识别复用 `cssRuleSelectors` 单次扫描，避免大图 base64 触发正则反复回溯。
 
@@ -36,7 +40,7 @@
 
 聊天库顶部由导航栏统一消费安全区，外层不重复留白；详情与草稿编辑器使用 visual viewport 高度及上下安全区，输入文字至少 16px，避免 iOS 聚焦缩放。
 
-聊天「＋」→「聊天装扮」统一布局、气泡、背景、声音和进阶 CSS（原白框）。群聊加号同样只有一个「聊天装扮」，打开同一外壳的面板，只有白框和声音两个分类，写到本群、叠加在全局之上：群没有角色那套布局、气泡和背景字段。旧 `chrome-css`、`fine-tune`、`chrome-sound` action 保持兼容。面板支持角色专属 / 全局默认、背景透明度和完整聊天预览。
+聊天「＋」→「聊天装扮」统一布局、气泡、背景、声音和进阶 CSS（原白框）。群聊加号同样只有一个「聊天装扮」，打开同一外壳的面板，有布局、声音、白框三个分类和「看效果」：白框和声音写到本群、叠加在全局之上；布局页用同一个 `ChatLayoutSettings`，改的是全局默认，因为群没有自己的布局字段。气泡、背景、心象按角色存，群里不提供，见 [`group-chat.md`](./group-chat.md#群聊装扮布局与看效果)。旧 `chrome-css`、`fine-tune`、`chrome-sound` action 保持兼容。面板支持角色专属 / 全局默认、背景透明度和完整聊天预览。
 
 私聊停在最新消息后，从消息区底部向上再拉一次可打开角色名片。单指净上移须达到消息区高度的 18%（96–128 CSS px），明显斜划、回拉、选择消息、从历史滚到底的同一次触摸均不触发。
 
@@ -50,6 +54,8 @@
 
 ## 导入 / 分享流程
 
+普通消息正文容器使用 `.sully-chat-prose`。用户在外观里选了全局字体时，原文、译文及粗体和斜体沿用该字体。装扮可继续调整字号、行距、颜色，以及卡片、标签和标题的字体。
+
 「进阶」旁的「预设」分类统一接受：版本化的整套 JSON、带 Sully 数据的分享 PNG、CSS/TXT 原文件、原气泡 JSON、提示音分享码和普通图片。分享 PNG 优先解析元数据，角色卡等其他类型明确提示到相应功能导入；损坏文件不降级为普通图片。
 
 导入只暂存待确认内容，不修改角色。显示六项内容及应用范围，可以勾选部分内容；未勾选的部分保持原样。普通图片先选聊天背景 / 我的气泡贴图 / 角色气泡贴图，然后确认。应用过程中禁止切换范围和离开面板，防止异步应用目标变化。
@@ -61,7 +67,7 @@
 - 格式为 `sullyos-chat-decoration` version 1，聊天 `parts` 包含 layout、bubbles、background、sound、css、psyche。见面界面／剧情界面使用独立的 date / story 部分，不与聊天部件混装；二者位于提示音后的独立分类，不进入「我的搭配」。未知版本拒绝导入。
 - 使用聊天视觉字段白名单，只导出当前有效的视觉设置，不包含角色人设、API、聊天内容或整机设置。气泡以新 ID 安装，不覆盖已有同 ID 主题。
 - 全局布局继续写 OSTheme；角色整套布局存 `chatAppearance`（运行时只读取白名单），原有 `chatFineTune` 为可视化微调层。关闭角色布局开关会停用布局覆盖并保留数据。
-- `theme.chatDefaultBubbleStyle` 与 `theme.chatBackground` 为全局默认；角色的 `bubbleStyle`、`chatBackground` 优先。角色背景 undefined 表示继承，空字符串表示明确无图片，避免“预设无背景”被接收方旧背景覆盖。
+- `theme.chatDefaultBubbleStyle` 与 `theme.chatBackground` 为全局默认；角色的 `bubbleStyle`、`chatBackground` 优先。群没有背景字段，群聊直接铺 `theme.chatBackground`，有图时不叠底纹，和私聊一样。角色背景 undefined 表示继承，空字符串表示明确无图片，避免“预设无背景”被接收方旧背景覆盖。
 - `chatWhiteboxBackground` 在角色或全局主题内保留白框原配的图片引用、底纹和背景 CSS，供清除单独壁纸时使用。整合备份可带走原图，角色媒体包按角色恢复。分享当前搭配时只导出生效的外观。旧版已经剪掉的壁纸，仅在能匹配原版作品时从收藏恢复。
 - 全套导出会将生效的全局 CSS 与角色 CSS 合成。导入到角色后设置 `chatDecorationCssIsolated`，防止接收方全局 CSS 再次混入；普通已有角色仍维持原叠加关系。还原角色 CSS 后恢复全局继承。
 - CSS 与声音拆分保存。声音 null 在应用时转成 `{src:'none'}`（明确静音），而缺少 sound 是保留原声音。仅替换 CSS 时先保留当前声音；手动编辑 CSS 删除旧 `@sully-sound` 注释时也转存到独立声音字段。
@@ -86,7 +92,7 @@ CSS 编辑器的旧预设及分享格式不迁移。CSS 分类保留 body portal
 
 协同「白框制作」的稳定选择器清单与 CSS 编辑器的复制提示词必须同步维护。`features/collaboration/makers.ts` 已收录下述转账和头像框选择器，制作提示词和作品校验使用同一清单，避免模型误判这些类名未开放。
 
-进阶 CSS 的复制提示词包含 `.sully-chat-transfer-*`：主卡 `card`、回执 `receipt`、金额 `amount`、备注 `note`、状态 `status`、收款方 `recipient`、标题 `header`、图标 `icon`、品牌 `brand`、水印 `watermark`，以及详情弹窗 `overlay` / `dialog`、操作按钮 `accept` / `return`。主卡和回执带 `data-status`，用于区分 pending / accepted / returned（回执没有 pending）。
+进阶 CSS 的复制提示词包含 `.sully-chat-transfer-*`：主卡 `card`、回执 `receipt`、金额 `amount`、备注 `note`、状态 `status`、收款方 `recipient`、标题 `header`、图标 `icon`、品牌 `brand`、水印 `watermark`，以及详情弹窗 `overlay` / `dialog`、操作区 `detail-actions`、操作按钮 `accept` / `return`。主卡和回执带 `data-status`，用于区分 pending / accepted / returned（回执没有 pending）。
 
 消息头像通用容器 `.sully-chat-avatar-wrap` 仅在该头像可见时提供，含普通消息头像及组首头像。用它的 `::after` 配合透明背景图绘制外框，设置 `pointer-events:none`；容器保持 overflow:visible，图片形状单独通过 `.sully-chat-message-avatar-img` 的圆角或 clip-path 控制。气泡工坊已有框图是 `.sully-chat-avatar-frame`，可按需隐藏以避免叠加。以上 CSS 随原有 CSS 预设保存、分享和切换，不要求额外配置气泡贴图。
 
@@ -101,7 +107,13 @@ CSS 编辑器的旧预设及分享格式不迁移。CSS 分类保留 body portal
 
 三种模式共用时间文字节点 `.sully-chat-timestamp`。
 
+私聊和群聊的消息都由 `MessageItem` 渲染，类名和结构相同。群聊另在消息行上挂成员作用域类（`.sully-group-user-theme`、`.sully-group-member-theme-<序号>`、`.sully-group-default-theme`），组首成员气泡上方有发言人名 `.sully-chat-message-sender`，红包卡是 `.sully-chat-packet`，详见 [`group-chat.md`](./group-chat.md#消息渲染)。私聊和群聊按同一规则把消息并成一组：同一发言人（群聊里再区分是哪位成员）、相邻消息间隔不到 5 分钟。HTML 卡片所在的消息行带 `.sully-chat-message-module`，卡片外层带 `.sully-html-wrap`，按聊天细节微调的模块位置居中或贴气泡列，不带消息头像。「加载历史消息」按钮带 `.sully-chat-history-load`。
+
 云端即时对话那一轮跑过工具时，最后一条气泡下方显示工具记录胶囊 `.sully-chat-tool-trace`（「调用了工具：搜索网页 ×2 · 读取记忆」）。胶囊放在气泡列的正常文档流里，气泡下方的时间是绝对定位、贴着气泡列底边，所以会自动排在胶囊下面，两者不会叠在一起；改样式时不要把胶囊改成绝对定位或负外边距，否则又会压到时间上。胶囊自带浅底深字，任何壁纸上都看得清。布局字段 `chatHideToolTrace` 控制显示与否（默认显示），随角色装扮与整套预设保存；关掉只是不画，消息里的记录照常保留，再打开就回来。白框预览「普通聊天」第二条气泡带一份示例胶囊。
+
+回复因达到输出上限被截断时（`metadata.outputLimitTruncated`，见 `docs/api-call-log.md`「达到输出上限、回复被截断」），这一轮最后一条正文气泡下方显示一行说明 `.sully-chat-output-limit-note`（私聊点开后多一行去处提示 `.sully-chat-output-limit-hint`），私聊和群聊共用。和工具记录胶囊同一套写法：放在气泡列的正常文档流里，时间自动排在它下面；自带浅底深字，深浅色白框下都看得清；多选时不画。它是界面说明，不是正文，不进复制、上下文和导出。
+
+自定义 App 写进私聊的消息，入口登记了 `openButton` 时，消息下方有一颗「打开」加 App 名字的小按钮 `.sully-chat-app-open`（规则见 [`custom-apps.md`](./custom-apps.md) 的「写入」）。和工具记录胶囊同一套写法：放在气泡列的正常文档流里、卡片外面，`.sully-chat-card` 和卡面的选择器碰不到它；自带浅底和主题色字，深浅色白框下都看得清；多选时不画。它是界面按钮，不是正文，不进复制、上下文和导出。
 
 已确认过旧版 `v1:decoration` 公告的用户不会重复弹出。装扮面板本身不再挂公告。聊天加号功能按单一顺序列表每页 8 项自动分页，第二页补入相册；各页固定两行，避免第三页内容少导致面板和翻页圆点跳动。
 
@@ -149,7 +161,11 @@ HTML 卡片仍在独立 iframe 沙盒中；白框控制其外壳和排版，不�
 
 回归：`pnpm vitest run utils/chatWhitebox.test.ts utils/chatDecoration.test.ts utils/collaborationMakers.test.ts utils/beautyShare.test.ts`；另做手机宽度下的心象、转账、长卡片、滚动和旧预设验证。
 
-内置白框「星轨 · 深空」「星轨 · 雾紫」「银晕」在聊天装扮的全部/白框分类和「我的搭配」选择器中展示。入口由 `utils/builtinWhitebox.ts` 注册，使用本地静态素材，应用沿用角色选择确认流程。「银晕」的布局与配色在 `presets/chat/silver-halo.ts`，可导出的完整白框样式在同目录 `silver-halo.css`。图标下的淡星影只作用于加号功能页，发起转账的独立表单通过 `.sully-chat-transfer-compose` 定向适配。
+内置白框「星轨 · 深空」「星轨 · 雾紫」「银晕」在聊天装扮的全部/白框分类和「我的搭配」选择器中展示。入口由 `utils/builtinWhitebox.ts` 注册，使用本地静态素材，应用沿用角色选择确认流程。「银晕」的布局与配色在 `presets/chat/silver-halo.ts`，它合并同目录下的 `silver-halo.css` 和 `silver-halo-spacing.css` 供预览、安装和导出。图标下的淡星影只作用于加号功能页，发起转账的独立表单通过 `.sully-chat-transfer-compose` 定向适配。
+
+银晕普通文字气泡按头像高度和时间戳留出间距，单行、自动折行和手动换行共用同一规则。正文行高仍可在聊天细节里调整。旧副本按原版分组高度和间距识别，显示时补上规则，保留个人覆盖，不回写存档。语音条、卡片和多选模式仍使用原布局。
+
+显示银晕时，聊天页只对与原作一致的整组渐变使用预绘制纹理，保留中间的矢量轨道、用户改色和追加的覆盖规则。改动原版渐变后，运行 `pnpm exec node scripts/build-chat-textures.mjs` 并检查生成的背景和纸张。生成物只参与显示，预设、编辑、导出和历史存档仍用作者的 CSS。Android 自定义白框下的桌面壁纸在键盘占用底部时维持原尺寸，聊天舞台和输入栏仍按可用空间布局。
 
 两款星轨的源文件与构建脚本在 `art/acid-orbit`。依次执行 `build-lace.mjs`、`build.mjs`、`build-builtins.mjs`、`build-preview.mjs` 可同步 CSS、导入文件和内置包。雾紫的小卡片使用 `lavender-card-palette.css` 的浅色卡底和深色文字。已有角色和全局白框显示时会识别旧雾紫的原始卡底规则，原位替换后仍按原顺序应用用户后续添加的 CSS。两款星轨的输入栏外壳和功能面板交界处不画边线，输入框保留描边。已经套用旧星轨的角色和全局装扮在显示时同样生效。蕾丝为用户提供的 CC0 scallop2（来源见 `art/acid-orbit/SCALLOP-LICENSE.txt`）。
 
@@ -188,6 +204,8 @@ HTML 卡片仍在独立 iframe 沙盒中；白框控制其外壳和排版，不�
 
 
 ## 语音输入按钮与旧白框兼容
+
+私聊与白框预览都使用 `ChatInputArea`。麦克风和笑脸使用 Phosphor 的 regular 图标，以可见轮廓等高居中。输入栏麦克风的 SVG 宽高用数字 24 兜底，`chatInputIcon.css` 负责缩放。银晕的 `--halo-mic-shift` 只将图标向笑脸移 4px，按钮和点击区域保持原位。旧版按输入框底图识别，保留自定义偏移。静态预览在独立的 Shadow DOM 中加载同一份样式。请勿把含变量的计算式写回 SVG 宽高属性，尺寸失效时图标会占满 36 像素的按钮。录音面板保留独立的 32 像素图标。
 
 `utils/chatInputCssCompatibility.ts` 在显示时适配旧输入栏规则，真实聊天与静态预览共用。只有旧 `display:block/inline-block` 包裹层在出现麦克风时改为 flex；`display:contents` 和 grid 保持原布局。旧 `textarea + button` 定位继续作用于表情按钮，未明确指定语音按钮的输入区定位和隐藏规则排除麦克风及其子元素，避免通用隐藏规则吞掉新入口；纯配色规则继续作用于麦克风。明确指定 `.sully-chat-voice-button` 或语音 aria-label 的新样式保持原样。
 

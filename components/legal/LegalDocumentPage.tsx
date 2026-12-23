@@ -1,23 +1,27 @@
-import React, { useMemo } from 'react';
-import privacyPolicy from '../../legal/privacy-policy.md?raw';
-import userAgreement from '../../legal/user-agreement.md?raw';
+import React, { useEffect, useMemo, useState } from 'react';
 import { parseLegalMarkdown, type LegalInline } from '../../utils/legalMarkdown';
 import type { LegalDocId } from '../../utils/legalConsent';
 
 export const LEGAL_DOC_TITLES: Record<LegalDocId, string> = { privacy: '隐私政策', terms: '用户协议' };
-const SOURCES: Record<LegalDocId, string> = { privacy: privacyPolicy, terms: userAgreement };
+// 正文约 50KB，大多数启动用不到（老设备不弹确认页），打开阅读页时再加载。
+// 这两个分包在离线预缓存里（scripts/static-cache-build.ts），断网也能打开。
+const SOURCES: Record<LegalDocId, () => Promise<{ default: string }>> = {
+    privacy: () => import('../../legal/privacy-policy.md?raw'),
+    terms: () => import('../../legal/user-agreement.md?raw'),
+};
 
 const renderInline = (parts: LegalInline[]) =>
     parts.map((part, i) => part.bold ? <strong key={i} className="font-semibold text-slate-900">{part.text}</strong> : <React.Fragment key={i}>{part.text}</React.Fragment>);
 
 /**
- * 协议阅读页。全屏、自带滚动，固定浅色、不继承外层与聊天装扮，和设置页一个色调。
+ * 打包在应用里的文档阅读页（协议正文、救援模式指引）。全屏、自带滚动，固定浅色、不继承外层与聊天装扮，
+ * 和设置页一个色调；在主界面挂载前也能用。正文只支持 utils/legalMarkdown.ts 认的几种写法。
  * 没有 onBack 时（网址直达）不显示返回。
  */
-const LegalDocumentPage: React.FC<{ doc: LegalDocId; onBack?: () => void }> = ({ doc, onBack }) => {
-    const blocks = useMemo(() => parseLegalMarkdown(SOURCES[doc]), [doc]);
+export const MarkdownDocumentPage: React.FC<{ title: string; source: string; onBack?: () => void }> = ({ title, source, onBack }) => {
+    const blocks = useMemo(() => parseLegalMarkdown(source), [source]);
     return (
-        <div role="dialog" aria-modal="true" aria-label={LEGAL_DOC_TITLES[doc]} className="fixed inset-0 z-[10000] flex flex-col bg-white text-slate-700 [color-scheme:light]">
+        <div role="dialog" aria-modal="true" aria-label={title} className="fixed inset-0 z-[10000] flex flex-col bg-white text-slate-700 [color-scheme:light]">
             <header className="shrink-0 border-b border-slate-200" style={{ paddingTop: 'var(--safe-top, 0px)' }}>
                 <div className="relative flex h-12 items-center justify-center px-12">
                     {onBack && (
@@ -25,7 +29,7 @@ const LegalDocumentPage: React.FC<{ doc: LegalDocId; onBack?: () => void }> = ({
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className="h-6 w-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
                         </button>
                     )}
-                    <h1 className="text-base font-semibold text-slate-900">{LEGAL_DOC_TITLES[doc]}</h1>
+                    <h1 className="text-base font-semibold text-slate-900">{title}</h1>
                 </div>
             </header>
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" style={{ paddingBottom: 'calc(var(--safe-bottom, 0px) + 2.5rem)' }}>
@@ -45,6 +49,20 @@ const LegalDocumentPage: React.FC<{ doc: LegalDocId; onBack?: () => void }> = ({
             </div>
         </div>
     );
+};
+
+/** 协议阅读页。正文加载完之前只显示标题栏。 */
+const LegalDocumentPage: React.FC<{ doc: LegalDocId; onBack?: () => void }> = ({ doc, onBack }) => {
+    const [loaded, setLoaded] = useState<{ doc: LegalDocId; source: string } | null>(null);
+    useEffect(() => {
+        let alive = true;
+        SOURCES[doc]().then(
+            module => { if (alive) setLoaded({ doc, source: module.default }); },
+            () => { if (alive) setLoaded({ doc, source: '正文加载失败，请联网后重新打开。' }); },
+        );
+        return () => { alive = false; };
+    }, [doc]);
+    return <MarkdownDocumentPage title={LEGAL_DOC_TITLES[doc]} source={loaded?.doc === doc ? loaded.source : ''} onBack={onBack} />;
 };
 
 export default LegalDocumentPage;

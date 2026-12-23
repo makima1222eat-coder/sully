@@ -11,31 +11,43 @@ import { createCustomAppHost } from '../../utils/customApps/hostApi';
 import { createCustomAppHostData, type CustomAppHostState } from '../../utils/customApps/hostData';
 import { createCustomAppPromptUi } from '../../utils/customApps/prompts';
 import { customAppModelUsage } from '../../utils/customApps/modelUsage';
+import { createCustomAppAudio } from '../../utils/customApps/hostAudio';
 import { getInstalledCustomAppsSnapshot, setCustomAppGrants } from '../../utils/customApps/installed';
 import { STORAGE_DEFAULT_QUOTA_BYTES } from '../../utils/customApps/limits';
-import type { InstalledCustomApp } from '../../utils/customApps/types';
+import type { CustomAppLaunch, InstalledCustomApp } from '../../utils/customApps/types';
+import { useOpenCharacterChat } from '../launcher/widgetData';
 import { useOS } from '../../context/OSContext';
 import { createCustomAppUsageTracker } from '../../utils/customAppAnalytics';
 
 interface Props {
   app: InstalledCustomApp;
+  /** sully.launch() 给 App 的启动参数。 */
+  launch: CustomAppLaunch;
   onStopped(reason: CustomAppStopReason): void;
   onLog(entry: CustomAppLogEntry): void;
   /** 包里标成必需的权限用户没给全，App 没有启动。 */
   onRequiredDenied(): void;
+  /** App 画的菜单入口被点了。 */
+  onMenu(): void;
+  /** App 页面上有没有菜单入口。 */
+  onMenuAnchor(present: boolean): void;
 }
 
-const CustomAppSandbox: React.FC<Props> = ({ app, onStopped, onLog, onRequiredDenied }) => {
+const CustomAppSandbox: React.FC<Props> = ({ app, launch, onStopped, onLog, onRequiredDenied, onMenu, onMenuAnchor }) => {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const bridgeRef = useRef<{ dispose(): void } | null>(null);
-  const handlers = useRef({ onStopped, onLog, onRequiredDenied });
-  handlers.current = { onStopped, onLog, onRequiredDenied };
+  const handlers = useRef({ onStopped, onLog, onRequiredDenied, onMenu, onMenuAnchor });
+  handlers.current = { onStopped, onLog, onRequiredDenied, onMenu, onMenuAnchor };
   // App 运行期间角色、用户资料和 API 配置都可能变，宿主接口每次调用时现取。
   const { characters, userProfile, apiConfig, apiPresets, addToast } = useOS();
   const hostState = useRef<CustomAppHostState>({ characters, userProfile, apiConfig, apiPresets });
   hostState.current = { characters, userProfile, apiConfig, apiPresets };
   const toast = useRef(addToast);
   toast.current = addToast;
+  // 跳到私聊会离开运行页，隔离框随之卸载，按关闭 App 的同一套收尾
+  const openCharacterChat = useOpenCharacterChat();
+  const openChat = useRef(openCharacterChat);
+  openChat.current = openCharacterChat;
 
   // nonce 每次挂载换一个；重新启动由父组件换 key 重新挂载。
   const srcDoc = useMemo(() => buildSandboxDocument(rendererSource, createSandboxNonce()), []);
@@ -56,17 +68,27 @@ const CustomAppSandbox: React.FC<Props> = ({ app, onStopped, onLog, onRequiredDe
     // 拿它起步的话下一次保存会把那些授权冲掉。
     const current = getInstalledCustomAppsSnapshot().apps.find((item) => item.id === app.id);
     const tracker = createCustomAppUsageTracker();
-    const ui = createCustomAppPromptUi({ id: app.id, name, icon: app.icon }, (text) => toast.current(text, 'info'));
+    const data = createCustomAppHostData({ id: app.id, name, source: app.source }, () => hostState.current);
+    // 写入确认上的「让 AI 判断」直接走数据层，不经 host：不占调模型次数，App 也调不到
+    const ui = createCustomAppPromptUi({ id: app.id, name, icon: app.icon }, (text) => toast.current(text, 'info'), {
+      available: () => data.hasModelApi(),
+      run: data.judgeWrite,
+    }, tracker.track);
     const host = createCustomAppHost({
       manifest: app.manifest,
+      source: app.source,
       grants: current?.grants ?? app.grants ?? {},
       modelLimits: current?.modelLimits ?? app.modelLimits,
       saveGrants: (grants) => setCustomAppGrants(app.id, grants),
       storage: createCustomAppStorage(app.id, app.storageQuotaBytes ?? STORAGE_DEFAULT_QUOTA_BYTES),
-      data: createCustomAppHostData({ id: app.id, name }, () => hostState.current),
+      data,
       ui,
       usage: customAppModelUsage(app.id),
+      // 朗读和 App 自带的声音由宿主播；App 关掉时 host.dispose 全部停掉
+      audio: createCustomAppAudio(),
       track: tracker.track,
+      launch,
+      openChat: (characterId) => openChat.current(characterId),
     });
     bridgeRef.current = startCustomAppSession({
       port: channel.port1,
@@ -77,6 +99,8 @@ const CustomAppSandbox: React.FC<Props> = ({ app, onStopped, onLog, onRequiredDe
       onStopped: (reason) => handlers.current.onStopped(reason),
       onLog: (entry) => handlers.current.onLog(entry),
       onRequiredDenied: () => handlers.current.onRequiredDenied(),
+      onMenu: () => handlers.current.onMenu(),
+      onMenuAnchor: (present) => handlers.current.onMenuAnchor(present),
     });
   };
 

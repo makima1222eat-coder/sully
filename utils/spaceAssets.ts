@@ -1,6 +1,8 @@
 import { hashBlob } from '@rei-standard/blob-store';
+import { sharedBlobId } from './sharedBlobPool';
 import { openSpaceDB, DB } from './db';
-import { listUserSpaces, rawSpaceStorage, SESSION_SPACE_ID, SPACE_DELETIONS_KEY } from './userSpaces';
+import { listUserSpaces, SESSION_SPACE_ID, SPACE_DELETIONS_KEY, storageKeys } from './userSpaces';
+import { allLocalDocumentValues, nativeLocalStorage } from './localDocuments';
 import { openCollaborationSpace } from '../features/collaboration/store';
 
 /** Scan every persisted space, including nested JSON and private localStorage values. Fail closed. */
@@ -30,9 +32,11 @@ export async function* allSpaceReferenceSources(): AsyncGenerator<string> {
         }
         }
     }
-    const storage = rawSpaceStorage;
+    yield* allLocalDocumentValues();
+    // 分开读原生存储，避免重复扫描已载入的文档，也保护尚未核对完的旧副本。
+    const storage = nativeLocalStorage;
     if (storage) {
-        const values = Array.from({ length: storage.length }, (_, i) => storage.key(i)!).filter(key => key !== SPACE_DELETIONS_KEY).map(key => storage.getItem(key));
+        const values = storageKeys(storage).filter(key => key !== SPACE_DELETIONS_KEY).map(key => storage.getItem(key));
         for (const value of values) if (value) yield value;
     }
 }
@@ -83,7 +87,7 @@ export async function findReferencedSharedAssets(ids: readonly string[]): Promis
 }
 export async function putSharedImage(blob: Blob): Promise<string> {
     const hash = await hashBlob(blob);
-    const canonical = `pool_${hash.replace(/[^a-zA-Z0-9_]/g, '')}`;
+    const canonical = sharedBlobId(hash);
     const db = await openSpaceDB('default');
     const entry = await new Promise<any>((resolve, reject) => { const req = db.transaction('blob_assets').objectStore('blob_assets').get(canonical); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
     if (entry?.preferredId) {

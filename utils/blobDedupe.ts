@@ -27,11 +27,11 @@
 // 里的令牌照样命中——令牌在 JSON 文本里也是原样的一段纯文本。
 
 import { DB } from './db';
+import { storageKeys } from './storageKeyList';
+import { flushLocalDocuments } from './localDocuments';
 import { BLOBREF_PREFIX, getBlobForRef } from './blobRef';
 import { REF_SOURCE_STORES } from './blobGc';
-
-// 与 blobGc 的分页大小同值：批间事务各自独立，内存峰值只有一批。
-const PAGE_SIZE = 200;
+import { optimizationPages } from './storageOptimizeReader';
 
 // 令牌整体匹配：前缀 + 最长的 [A-Za-z0-9_] 段。字符集与 SDK 的 extractRefs / GC 同源，
 // 贪婪到边界为止，所以「A 是 B 的前缀」这种令牌（blobref:b_x 与 blobref:b_x_y）不会
@@ -124,7 +124,7 @@ export interface RewriteRefsResult {
  */
 export async function rewriteBlobRefs(
     mapping: Map<string, string>,
-    opts: { onProgress?: (scannedRows: number) => void } = {},
+    opts: { onProgress?: (scannedRows: number) => void; onUnreadable?: () => void } = {},
 ): Promise<RewriteRefsResult> {
     const result: RewriteRefsResult = {
         rewrittenRows: 0, rewrittenLocalKeys: 0, scannedRows: 0, mergedRefs: new Set(),
@@ -146,9 +146,7 @@ export async function rewriteBlobRefs(
 
     // ── 表面：分页读 → 原地改 → 脏行写回 ──
     for (const storeName of REF_SOURCE_STORES) {
-        let afterKey: IDBValidKey | null = null;
-        for (;;) {
-            const { rows, lastKey } = await DB.getStoreRowsPage(storeName, afterKey, PAGE_SIZE);
+        for await (const rows of optimizationPages(storeName, opts.onUnreadable)) {
             const dirty: unknown[] = [];
             for (const row of rows) {
                 result.scannedRows++;
@@ -160,19 +158,12 @@ export async function rewriteBlobRefs(
                 result.rewrittenRows += dirty.length;
             }
             opts.onProgress?.(result.scannedRows);
-            if (lastKey === null || rows.length < PAGE_SIZE) break;
-            afterKey = lastKey;
         }
     }
 
     // ── localStorage 面：先把键快照下来再逐条改，避免边写边移位漏扫 ──
     if (typeof localStorage !== 'undefined') {
-        const keys: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (key !== null) keys.push(key);
-        }
-        for (const key of keys) {
+        for (const key of storageKeys(localStorage)) {
             const value = localStorage.getItem(key);
             if (value === null) continue;
             const next = rewriteRefsInText(value, mapping, result.mergedRefs);
@@ -180,6 +171,7 @@ export async function rewriteBlobRefs(
             localStorage.setItem(key, next);
             result.rewrittenLocalKeys++;
         }
+        if (result.rewrittenLocalKeys) await flushLocalDocuments();
     }
 
     return result;
@@ -216,9 +208,7 @@ export async function collectUnmergeableRefs(): Promise<Set<string>> {
         if (typeof v === 'string' && v.startsWith(BLOBREF_PREFIX)) refs.add(v);
     };
 
-    let afterKey: IDBValidKey | null = null;
-    for (;;) {
-        const { rows, lastKey } = await DB.getStoreRowsPage('characters', afterKey, PAGE_SIZE);
+    for await (const rows of optimizationPages('characters')) {
         for (const row of rows as any[]) {
             if (!row || typeof row !== 'object') continue;
             take(row.companionAvatar?.imageRef);
@@ -234,19 +224,13 @@ export async function collectUnmergeableRefs(): Promise<Set<string>> {
             take(row.videoCallBackground);
             take(row.companionBackground);
         }
-        if (lastKey === null || rows.length < PAGE_SIZE) break;
-        afterKey = lastKey;
     }
 
-    afterKey = null;
-    for (;;) {
-        const { rows, lastKey } = await DB.getStoreRowsPage('messages', afterKey, PAGE_SIZE);
+    for await (const rows of optimizationPages('messages')) {
         for (const row of rows as any[]) {
             if (!row || typeof row !== 'object') continue;
             take(row.metadata?.cameraSnapshotRef);
         }
-        if (lastKey === null || rows.length < PAGE_SIZE) break;
-        afterKey = lastKey;
     }
 
     if (typeof localStorage !== 'undefined') {

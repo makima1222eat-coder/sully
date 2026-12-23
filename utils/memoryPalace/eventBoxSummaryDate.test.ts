@@ -135,7 +135,7 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
         expect(importedBox.lastCompressedAt).toBe(day(10));
 
         const originalSummary = '雨夜相识，后来一起归还了伞。';
-        const range = '2026年12月7日至9日';
+        const range = '2026-12-07 (about 3 days ago) to 2026-12-09 (about 1 days ago)';
         const liveText = '昨天又去车站看雨';
         const gloss = '昨天〔2026年12月9日〕';
 
@@ -197,9 +197,9 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
 
                     for (const item of checks) {
                         expect(item.text).toContain(originalSummary);
-                        expect(item.text.includes(range)).toBe(item.showDates);
-                        expect(item.text.includes('距今约1～3天')).toBe(item.showDistance);
-                        expect(item.text.includes('2026年12月10日（今天）] ' + originalSummary)).toBe(false);
+                        expect(item.text.includes(item.showDistance ? range : '2026-12-07 to 2026-12-09')).toBe(item.showDates);
+                        expect(item.text.includes('2026-12-07 (about 3 days ago)')).toBe(item.showDistance);
+                        expect(item.text.includes('2026-12-10 (today)] ' + originalSummary)).toBe(false);
                         expect(item.text.includes(gloss)).toBe(item.showGloss);
                         expect(item.text).toContain(item.showGloss ? `${gloss}又去车站看雨` : liveText);
                     }
@@ -277,10 +277,10 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
 
         // 召回：主摘要保留 5-6 日（未被副盒 7-9 日拉宽），副盒旧摘要标 7-9 日（不是 10 日今天）
         const recalled = await recallBox('box-primary');
-        expect(recalled).toContain('- [2026年12月5日至6日（距今约4～5天）] 旧书店偶遇并约好看展。');
-        expect(recalled).toContain('- [2026年12月7日至9日（距今约1～3天）] 准备了看展礼物并定好集合地点。');
-        expect(recalled).not.toContain('2026年12月10日');
-        expect(recalled).not.toContain('（今天）');
+        expect(recalled).toContain('_Integrated memory_ (2026-12-05 (about 5 days ago) to 2026-12-06 (about 4 days ago), importance 7, compressed 2 times)\n旧书店偶遇并约好看展。');
+        expect(recalled).toContain('- [2026-12-07 (about 3 days ago) to 2026-12-09 (about 1 days ago)] 准备了看展礼物并定好集合地点。');
+        expect(recalled).not.toContain('2026-12-10');
+        expect(recalled).not.toContain('(today)');
 
         // 记忆修补诊断现场也看到真实事件区间，不误报整理当天
         clearReceipts(charId);
@@ -298,9 +298,9 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
         });
         const diagBody = JSON.parse(String(diagFetch.mock.calls[0][1]?.body || '{}'));
         const diagPrompt = diagBody.messages[1].content as string;
-        expect(diagPrompt).toContain('日期=2026年12月5日至6日（距今约4～5天）');
-        expect(diagPrompt).toContain('日期=2026年12月7日至9日（距今约1～3天）');
-        expect(diagPrompt).not.toContain('日期=2026年12月10日（今天）');
+        expect(diagPrompt).toContain('Date=2026年12月5日至6日（距今约4～5天）');
+        expect(diagPrompt).toContain('Date=2026年12月7日至9日（距今约1～3天）');
+        expect(diagPrompt).not.toContain('Date=2026年12月10日（今天）');
 
         // 缺源副盒合并：旧摘要 summaryDateRange 记 null，召回省略日期且不标整理日
         const brokenLive = makeNode('broken-live', charId, '9日买了纪念册', day(9), { eventBoxId: 'box-broken' });
@@ -327,7 +327,7 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
         expect((await MemoryNodeDB.getById(brokenSum.id))?.summaryDateRange).toBeNull();
         const recalledWithBroken = await recallBox('box-primary');
         expect(recalledWithBroken).toContain('- 一段缺失原始片段的旧总结。');
-        expect(recalledWithBroken).not.toContain('2026年12月10日');
+        expect(recalledWithBroken).not.toContain('2026-12-10');
 
         // 降级旧摘要被移出为独立记忆后，依然使用原事件区间而不是整理日
         await unbindAllLiveMemories('box-primary');
@@ -338,8 +338,8 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
             [],
             user.name,
         );
-        expect(standaloneOut).toContain('(2026年12月7日至9日（距今约1～3天）, 重要性: 7)');
-        expect(standaloneOut).not.toContain('2026年12月10日');
+        expect(standaloneOut).toContain('(2026-12-07 (about 3 days ago) to 2026-12-09 (about 1 days ago), importance: 7)');
+        expect(standaloneOut).not.toContain('2026-12-10');
 
         // 后续增量压缩包含降级旧摘要时，喂给压缩模型的日期是 12-07～12-09 而不是 12-10
         const compChar = 'compress-merged-char';
@@ -399,8 +399,8 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
         expect(compUserPrompt).toContain('[2026-12-07～2026-12-09｜');
         expect(compUserPrompt).not.toContain('[2026-12-10｜');
         const afterCompRecall = await recallBox('c-box');
-        expect(afterCompRecall).toContain('- [2026年12月5日至11日（距今约1～7天）] 从5日相约到11日顺利看完展。');
-        expect(afterCompRecall).not.toContain('2026年12月12日');
+        expect(afterCompRecall).toContain('_Integrated memory_ (2026-12-05 (about 7 days ago) to 2026-12-11 (about 1 days ago), importance 8, compressed 2 times)\n从5日相约到11日顺利看完展。');
+        expect(afterCompRecall).not.toContain('2026-12-12');
     });
 
     it('复活归档成员、解绑摘要、手动改日期与系统备份/独立用户迁入都保持一致', async () => {
@@ -412,7 +412,7 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
         await reviveArchivedMemory(aId);
         expect((await MemoryNodeDB.getById(summaryId))?.summaryDateRange).toEqual({ start: day(7), end: day(9) });
         const afterRevive = await recallBox(boxId);
-        expect(afterRevive).toContain('- [2026年12月7日至9日（距今约1～3天）] 雨夜相识，后来一起归还了伞。');
+        expect(afterRevive).toContain('_Integrated memory_ (2026-12-07 (about 3 days ago) to 2026-12-09 (about 1 days ago), importance 7, compressed 1 times)\n雨夜相识，后来一起归还了伞。');
 
         // 2. 解除盒摘要绑定后仍保留真实事件区间；对降级旧摘要手动改日期后新日期生效
         await removeMemoryFromBox(summaryId);
@@ -452,13 +452,13 @@ describe('事件盒摘要真实事件日期与合盒兼容', () => {
         await EventBoxDB.delete(zipLegacy.boxId);
         await DB.importFullData(restored as FullBackupData);
 
-        expect(await recallBox(zipLegacy.boxId)).toContain('[2026年12月7日至9日（距今约1～3天）] 雨夜相识，后来一起归还了伞。');
+        expect(await recallBox(zipLegacy.boxId)).toContain('_Integrated memory_ (2026-12-07 (about 3 days ago) to 2026-12-09 (about 1 days ago), importance 7, compressed 1 times)\n雨夜相识，后来一起归还了伞。');
         expect((await MemoryNodeDB.getById(demotedKeep.id))?.summaryDateRange).toEqual({ start: day(6), end: day(8) });
         expect((await MemoryNodeDB.getById(demotedNull.id))?.summaryDateRange).toBeNull();
 
         // 缺失原始归档节点时退回省略日期、保留正文
         await MemoryNodeDB.delete(zipLegacy.aId);
-        expect(await recallBox(zipLegacy.boxId)).toContain('- 雨夜相识，后来一起归还了伞。');
+        expect(await recallBox(zipLegacy.boxId)).toContain('_Integrated memory_ (importance 7, compressed 1 times)\n雨夜相识，后来一起归还了伞。');
 
         // 4. 独立用户迁入改编号时保留 summaryDateRange
         const remap = createIndependentUserRemap(new Map());

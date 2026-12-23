@@ -11,13 +11,18 @@ import { useFirstUseGuideStep } from '../utils/firstUseGuide';
 
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, Suspense } from 'react';
 import { IMPORT_IN_PROGRESS_KEY, useOS } from '../context/OSContext';
+import { useOSStatus } from '../context/osStatus';
 import { importPhaseLabel, type ImportProgressMarker } from '../utils/backupImportPolicy';
 import { RestoreDamagedAssetsStartupNotice } from './BackupMissingAssetsNotice';
 import CustomAppCrashNotice from './customApps/CustomAppCrashNotice';
+import { parseCustomAppInstallInput, takeCustomAppInstallParam } from '../utils/customApps/installLink';
 import CustomAppModelPill from './customApps/CustomAppModelPill';
 import StatusBar from './os/StatusBar';
+import FriendFeedNotification from './os/FriendFeedNotification';
+import OptionalOverlayBoundary from './os/OptionalOverlayBoundary';
 import { SARModuleMonitor } from './sar/SARModuleMonitor';
 import Launcher from '../apps/Launcher';
+import { LauncherImages, useLauncherImages } from './os/launcherImages';
 import { CompanionSessionSlot } from './companion/CompanionSessionSlot';
 import CompanionLockChrome from './os/CompanionLockChrome';
 import { loadCompanionFrameStyle } from './os/companionFrameStyles';
@@ -42,6 +47,7 @@ const GroupChat = lazyApp(() => import('../apps/GroupChat'));
 const ThemeMaker = lazyApp(() => import('./chat/LegacyBubbleMakerEntry'));
 const Appearance = lazyApp(() => import('../apps/Appearance'));
 const Gallery = lazyApp(() => import('../apps/Gallery'));
+const SpaceManager = lazyApp(() => import('../apps/SpaceManager'));
 const DateApp = lazyApp(() => import('../apps/DateApp'));
 const UserApp = lazyApp(() => import('../apps/UserApp'));
 const LifeRecordApp = lazyApp(() => import('../apps/LifeRecordApp'));
@@ -49,8 +55,9 @@ const JournalApp = lazyApp(() => import('../apps/JournalApp'));
 const ScheduleApp = lazyApp(() => import('../apps/ScheduleApp'));
 const RoomApp = lazyApp(() => import('../apps/RoomApp'));
 const CheckPhone = lazyApp(() => import('../apps/CheckPhone'));
+const DesktopPetApp = lazyApp(() => import('../apps/DesktopPetApp'));
+const DesktopPetOverlay = React.lazy(() => import('./desktopPet/DesktopPetOverlay'));
 const FriendFeedApp = lazyApp(() => import('../apps/FriendFeedApp'));
-const FriendFeedNotification = React.lazy(() => import('./os/FriendFeedNotification'));
 const SocialApp = lazyApp(() => import('../apps/SocialApp'));
 const StudyApp = lazyApp(() => import('../apps/StudyApp'));
 const FAQApp = lazyApp(() => import('../apps/FAQApp'));
@@ -98,11 +105,13 @@ let idlePreloadCursor = 0;
 // AppID 由下方 import 引入，ES 模块提升后全模块可用。
 const APP_BY_ID: Partial<Record<AppID, PreloadableLazy>> = {
   [AppID.Companion]: CompanionApp,
+  [AppID.SpaceManager]: SpaceManager,
   [AppID.Settings]: Settings, [AppID.Character]: Character, [AppID.Chat]: Chat,
   [AppID.GroupChat]: GroupChat, [AppID.ThemeMaker]: ThemeMaker, [AppID.Appearance]: Appearance,
   [AppID.Gallery]: Gallery, [AppID.Date]: DateApp, [AppID.User]: UserApp, [AppID.LifeRecord]: LifeRecordApp,
   [AppID.Journal]: JournalApp, [AppID.Schedule]: ScheduleApp, [AppID.Room]: RoomApp,
   [AppID.CheckPhone]: CheckPhone, [AppID.Social]: SocialApp, [AppID.Study]: StudyApp,
+  [AppID.DesktopPet]: DesktopPetApp,
   [AppID.FriendFeed]: FriendFeedApp,
   [AppID.FAQ]: FAQApp, [AppID.Game]: GameApp, [AppID.Worldbook]: WorldbookApp,
   [AppID.Novel]: NovelApp, [AppID.Bank]: BankApp, [AppID.XhsStock]: XhsStockApp,
@@ -116,8 +125,26 @@ const APP_BY_ID: Partial<Record<AppID, PreloadableLazy>> = {
 // AppIcon 的 pointerdown 只预取用户正在点的 App；失败时由 preloadableLazy 清缓存，点击可正常重试。
 setAppPayloadWarmer((id: AppID) => APP_BY_ID[id]?.preload());
 
-import { UpdateNotificationController, shouldShowUpdateNotification, markUpdateNotificationsSeen } from './UpdateNotificationEvent';
-import CanaryChangelog, { CANARY_CHANGELOG_ON_BOOT } from './CanaryChangelog';
+import { shouldShowUpdateNotification, markUpdateNotificationsSeen } from '../utils/updateNoticeQueue';
+import type { CanaryChangelogDay } from '../utils/canaryChangelog';
+import { RELEASE_CHANNEL } from '../utils/releaseChannel';
+// 公告弹窗和 canary 更新日志大多数启动用不到，按需加载；两者在离线预缓存里（scripts/static-cache-build.ts）。
+// 公告没加载到就当这轮没有公告：公告关掉之前桌面暂缓挂载，不能卡在这里，下次启动再弹。
+const SkipUpdateNotification: React.FC<{ onClose: () => void }> = ({ onClose }) => { useEffect(() => onClose(), [onClose]); return null; };
+// 下载一直没有完成时也要放行。公告加载成功后 fallback 卸载，计时随即取消。
+const UpdateNoticeTimeout: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  useEffect(() => {
+    const timer = window.setTimeout(onClose, 4000);
+    return () => window.clearTimeout(timer);
+  }, [onClose]);
+  return null;
+};
+const UpdateNotificationController = React.lazy(() => import('./UpdateNotificationEvent').then(
+  m => ({ default: m.UpdateNotificationController }),
+  () => ({ default: SkipUpdateNotification }),
+));
+// 日志数据先在下面的 effect 里加载完才会挂载，这里不会再等网络。
+const CanaryChangelog = React.lazy(() => import('./CanaryChangelog'));
 import { BackupReminderController } from './BackupReminderEvent';
 import { shouldShowBackupReminder, markBackupReminderShown, daysSinceLastBackup, subscribeToBackupDone } from '../utils/backupReminder';
 import { handleRestoredBackupShare } from '../utils/shareExport';
@@ -135,7 +162,8 @@ import { StatusBar as CapStatusBar, Style as StatusBarStyle } from '@capacitor/s
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor } from '@capacitor/core';
 import { IS_IOS_PACKAGE } from '../utils/iosPackage';
-import { isIOSStandaloneWebApp, resolveStatusBarMode } from '../utils/iosStandalone';
+import { watchChatWallpaper } from '../utils/chatWallpaper';
+import { isAndroidDevice, isIOSStandaloneWebApp, resolveStatusBarMode } from '../utils/iosStandalone';
 import { canHideShellBackdropWhenSettled, useReducedBlur } from '../utils/blurPolicy';
 import AppErrorBoundary from './os/AppErrorBoundary';
 import AppLockScreen from './os/AppLockScreen';
@@ -151,113 +179,6 @@ import BootSequence from './os/BootSequence';
 import { setAppPayloadWarmer, shouldUseIdleAppPreload } from './os/appPreload';
 import { errorDetails } from '../utils/errorSelfCheck';
 import { isBrowserBackGuardState, listenForAppBrowserBack } from '../utils/browserBackGuard';
-
-/*
-// Internal Error Boundary Component
-class AppErrorBoundary extends Component<{ children: React.ReactNode, onCloseApp: () => void, resetKey: string }, { hasError: boolean, error: Error | null, copyLabel: string }> {
-    private copyLabelTimer: number | null = null;
-
-    constructor(props: { children: React.ReactNode, onCloseApp: () => void, resetKey: string }) {
-        super(props);
-        this.state = { hasError: false, error: null, copyLabel: '复制报错信息' };
-    }
-
-    static getDerivedStateFromError(error: Error) {
-        return { hasError: true, error };
-    }
-
-    componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-        console.error("App Crash:", error, errorInfo);
-    }
-
-    // Reset error state only when the active app changes.
-    componentDidUpdate(prevProps: { children: React.ReactNode, onCloseApp: () => void, resetKey: string }) {
-        if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
-            this.setState({ hasError: false, error: null, copyLabel: '复制报错信息' });
-        }
-    }
-
-    componentWillUnmount() {
-        if (this.copyLabelTimer) window.clearTimeout(this.copyLabelTimer);
-    }
-
-    private updateCopyLabel = (label: string) => {
-        if (this.copyLabelTimer) window.clearTimeout(this.copyLabelTimer);
-        this.setState({ copyLabel: label });
-        this.copyLabelTimer = window.setTimeout(() => {
-            this.setState({ copyLabel: '复制报错信息' });
-            this.copyLabelTimer = null;
-        }, 1800);
-    };
-
-    private handleCopy = async () => {
-        const errText = errorDetails(this.state.error);
-
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(errText);
-                this.updateCopyLabel('已复制');
-                return;
-            }
-        } catch {
-            // Fall through to legacy copy path.
-        }
-
-        try {
-            const textarea = document.createElement('textarea');
-            textarea.value = errText;
-            textarea.setAttribute('readonly', 'true');
-            textarea.style.position = 'fixed';
-            textarea.style.opacity = '0';
-            textarea.style.pointerEvents = 'none';
-            document.body.appendChild(textarea);
-            textarea.focus();
-            textarea.select();
-            const copied = document.execCommand('copy');
-            document.body.removeChild(textarea);
-            if (copied) {
-                this.updateCopyLabel('已复制');
-                return;
-            }
-        } catch {
-            // Fall through to prompt fallback.
-        }
-
-        window.prompt('请手动复制报错信息', errText);
-        this.updateCopyLabel('请手动复制');
-    };
-
-    render() {
-        if (this.state.hasError) {
-            return (
-                <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-white p-6 text-center space-y-4">
-                    <img src="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f635.png" alt="error" className="w-10 h-10" />
-                    <h2 className="text-lg font-bold">应用运行错误</h2>
-                    <p className="text-xs text-slate-400 font-mono bg-black/30 p-3 rounded max-w-full overflow-auto max-h-40 select-text break-all whitespace-pre-wrap">
-                        {this.state.error?.message || 'Unknown Error'}
-                    </p>
-                    <button
-                        onClick={() => {
-                            const errText = this.state.error?.message || 'Unknown Error';
-                            navigator.clipboard?.writeText(errText).then(() => {}).catch(() => {});
-                        }}
-                        className="px-4 py-2 bg-slate-700 rounded-full text-xs active:scale-95 transition-transform"
-                    >
-                        复制错误信息
-                    </button>
-                    <button
-                        onClick={() => { this.setState({ hasError: false }); this.props.onCloseApp(); }}
-                        className="px-6 py-3 bg-red-600 rounded-full font-bold text-sm shadow-lg active:scale-95 transition-transform"
-                    >
-                        返回桌面
-                    </button>
-                </div>
-            );
-        }
-        return this.props.children;
-    }
-}
-*/
 
 const DISCLAIMER_KEY = 'sullyos_disclaimer_accepted';
 
@@ -315,7 +236,7 @@ const DisclaimerPopup: React.FC<{ onAccept: () => void }> = ({ onAccept }) => (
       <div className="px-6 pb-7 pt-2">
         <button
           onClick={onAccept}
-          className="w-full py-3 bg-primary text-white font-bold rounded-2xl active:scale-95 transition-transform text-sm"
+          className="w-full py-3 bg-primary-fill text-on-primary font-bold rounded-2xl active:scale-95 transition-transform text-sm"
         >
           我已知悉，继续使用
         </button>
@@ -470,21 +391,30 @@ const AppEnterStage: React.FC<{
   onSettled: (appId: AppID) => void;
   children: React.ReactNode;
 }> = ({ appId, onSettled, children }) => {
-  useEffect(() => {
-    if (appId === AppID.Launcher) {
-      onSettled(AppID.Launcher);
-      return;
-    }
-    const timer = window.setTimeout(() => onSettled(appId), 260);
-    return () => window.clearTimeout(timer);
+  // The launcher already has a complete frame. The pet stage paints its own
+  // opaque background. Neither needs another full-screen opacity pass.
+  const instant = appId === AppID.Launcher || appId === AppID.DesktopPet;
+  const [entered, setEntered] = useState(instant);
+  useLayoutEffect(() => {
+    if (instant) onSettled(appId);
+  }, [instant, appId, onSettled]);
+  const settle = React.useCallback(() => {
+    setEntered(true);
+    onSettled(appId);
   }, [appId, onSettled]);
+  useEffect(() => {
+    if (entered) return;
+    const timer = window.setTimeout(settle, 260);
+    return () => window.clearTimeout(timer);
+  }, [entered, settle]);
 
   return (
     <div
+      data-app-entered={entered ? appId : undefined}
       className="w-full h-full"
-      style={{ animation: 'appEnterFade 200ms ease-out both' }}
+      style={instant ? undefined : { animation: 'appEnterFade 200ms ease-out both' }}
       onAnimationEnd={(e) => {
-        if (e.target === e.currentTarget) onSettled(appId);
+        if (e.target === e.currentTarget && e.animationName === 'appEnterFade') settle();
       }}
     >
       <style>{`@keyframes appEnterFade{from{opacity:0}to{opacity:1}}`}</style>
@@ -496,8 +426,37 @@ const AppEnterStage: React.FC<{
 // 通话中／见面中横条的高度（h-7），也是每条横条在 --chrome-top 里占的预留
 const TOP_BANNER_REM = 1.75;
 
+const TOAST_MARK_TONE = { success: 'bg-green-600 text-white', error: 'bg-red-600 text-white', info: 'bg-primary-fill text-on-primary' } as const;
+const TOAST_MARK_PATH = { success: 'm4.5 12.75 6 6 9-13.5', error: 'M6 18 18 6M6 6l12 12', info: 'M12 11v6M12 7.5v.01' } as const;
+
+// 提示条开头的圆形标记：成功打勾、失败打叉、普通提示是一个 i
+const ToastMark: React.FC<{ type: keyof typeof TOAST_MARK_TONE }> = ({ type }) => (
+  <span aria-hidden="true" className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center ${TOAST_MARK_TONE[type]}`}>
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={3.5} stroke="currentColor" className="w-[13px] h-[13px]">
+      <path strokeLinecap="round" strokeLinejoin="round" d={TOAST_MARK_PATH[type]} />
+    </svg>
+  </span>
+);
+
+// 提示条单独订阅：一条提示出现、消失各变一次，只重画这一小块，不连带整个外壳和里面打开的 App。
+const ToastStack: React.FC = () => {
+  const toasts = useOSStatus(s => s.toasts);
+  return (
+    <div data-sully-top-notice={toasts.length > 0 || undefined} className="absolute top-12 left-0 w-full flex flex-col items-center gap-2 pointer-events-none z-[60]">
+        {toasts.map(toast => (
+           <div key={toast.id} className="animate-fade-in inline-flex items-center gap-2.5 w-max max-w-[min(85vw,320px)] pl-2 pr-4 py-2 rounded-[22px] bg-white/95 shadow-xl ring-1 ring-black/5">
+               <ToastMark type={toast.type} />
+               <span className="min-w-0 text-left text-[13px] leading-5 font-bold text-slate-800 whitespace-normal break-words [overflow-wrap:anywhere]">{toast.message}</span>
+           </div>
+        ))}
+     </div>
+  );
+};
+
 const PhoneShell: React.FC = () => {
-  const { theme, isLocked, unlock, activeApp, closeApp, openApp, virtualTime, isDataLoaded, toasts, unreadMessages, characters, groups, handleBack, suspendedCall, resumeCall, suspendedDate, resumeDate, activeCharacterId, errorDialog, dismissError, sysOperation, activeCustomAppId } = useOS();
+  const { theme, customIcons, isLocked, unlock, activeApp, closeApp, openApp, virtualTime, isDataLoaded, unreadMessages, characters, groups, handleBack, suspendedCall, resumeCall, suspendedDate, resumeDate, activeCharacterId, dismissError, activeCustomAppId, openAppManagerToInstallLink } = useOS();
+  const errorDialog = useOSStatus(s => s.errorDialog);
+  const sysIdle = useOSStatus(s => s.sysOperation.status === 'idle');
   const useIOSStandaloneLayout = isIOSStandaloneWebApp();
   const reducedBlur = useReducedBlur();
   const deploymentNotice = useDeploymentNotice();
@@ -506,11 +465,7 @@ const PhoneShell: React.FC = () => {
   // 通话 App 卸载时不会挂起正在打的电话。进来时没锁的那一次就不再中途换成遮罩页，否则通话直接丢；下次进来再拦。
   const callOpenedUnlockedRef = useRef(false);
 
-  useEffect(() => {
-    if (activeApp === AppID.Launcher) {
-      setSettledApp(AppID.Launcher);
-    }
-  }, [activeApp]);
+  const launcherImages = useLauncherImages(customIcons, theme.launcherWidgetInstances, isLocked);
 
   // 三档顶部状态栏：安全显示 / 紧凑显示 / 隐藏。旧存档仍由 hideStatusBar 兼容解析。
   // compact 把时间放进 safe-area，本体顶栏只让出 max(safe-area, 1.5rem)，避免顶部再多一整行。
@@ -534,6 +489,8 @@ const PhoneShell: React.FC = () => {
   // 冷启动「世界入场」是否已结束。结束前由 BootSequence 接管整屏（同时取代旧的黑屏 spinner）。
   const [spaceArrival] = useState(isUserSpaceArrival);
   const [bootDone, setBootDone] = useState(spaceArrival);
+  // 两套开机动画都以 onDone 为退场计时器的依赖，加载期间的状态更新不能重置计时。
+  const finishBoot = React.useCallback(() => setBootDone(true), []);
   useEffect(() => {
     if (!spaceArrival) return;
     if (deploymentNotice.blocked) {
@@ -645,18 +602,24 @@ const PhoneShell: React.FC = () => {
 
   // 本次版本首映：数据就绪且解锁后出现一次，避免按钮打开的 App 被锁屏挡在背后。
   const [showUpdateNotification, setShowUpdateNotification] = useState(false);
+  const closeUpdateNotification = React.useCallback(() => setShowUpdateNotification(false), []);
+  // Recheck on startup transitions, not on every shell render. A day change
+  // must not hide a mounted launcher without also scheduling the notice.
+  const pendingUpdate = useMemo(() => !beforeUpdateBlocked && !showUpdateNotification &&
+    isDataLoaded && !isLocked && shouldShowUpdateNotification(),
+  [beforeUpdateBlocked, showUpdateNotification, isDataLoaded, isLocked]);
 
   useEffect(() => {
-    if (updateNoticeAsked.current) return;
-    if (beforeUpdateBlocked || showUpdateNotification) return;
-    if (!isDataLoaded || isLocked) return;
-    if (shouldShowUpdateNotification()) {
+    if (!updateNoticeAsked.current && pendingUpdate) {
       updateNoticeAsked.current = true;
       setShowUpdateNotification(true);
     }
-  }, [beforeUpdateBlocked, showUpdateNotification, isDataLoaded, isLocked]);
+  }, [pendingUpdate]);
   // 还有没看的公告就整轮让位：既防同一轮 effects 里抢先弹出，也防用户点「立刻体验」跳进 App 后被后面的提醒盖住。
-  const beforeBackupBlocked = beforeUpdateBlocked || showUpdateNotification || shouldShowUpdateNotification();
+  const beforeBackupBlocked = beforeUpdateBlocked || showUpdateNotification || pendingUpdate;
+  // 解锁首帧就让公告先显示，避免在遮罩后同时挂载桌面组件、解码图标和读取自定义 App。
+  // 用户关闭或跳转后，即使队列还有下一条，也要允许回到桌面。
+  const deferLauncher = !beforeUpdateBlocked && (showUpdateNotification || (!updateNoticeAsked.current && pendingUpdate));
 
   // 折中预热策略：首屏/开机完全让路；桌面稳定约 600ms 后，能力足够的设备就逐个预热。
   // 每次严格等待当前 chunk 下载 + 解析完成，再空一拍取下一个。用户一按屏幕或进入 App，
@@ -767,6 +730,37 @@ const PhoneShell: React.FC = () => {
     });
   }, [beforeBackupBlocked, isDataLoaded, isLocked]);
   const beforeChangelogBlocked = beforeBackupBlocked || showBackupReminder || showAutoBackupSetup;
+
+  // 网页带着 ?install-app=<指纹> 打开：解锁、版本公告这些都过了，再进应用管理走链接安装（docs/custom-apps.md「安装的几条路」）。
+  // 排在版本公告之后，免得公告盖在安装弹窗上；参数在这一刻读走并从地址栏去掉，刷新不重复触发。
+  const installLinkTaken = useRef(false);
+  const installLinkReady = !beforeBackupBlocked && isDataLoaded && !isLocked && (bootDone || !bootAnimationEnabled);
+  useEffect(() => {
+    if (installLinkTaken.current || !installLinkReady) return;
+    installLinkTaken.current = true;
+    const fingerprint = takeCustomAppInstallParam();
+    if (fingerprint) openAppManagerToInstallLink(fingerprint);
+  }, [installLinkReady]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // iOS 包从安装链接（通用链接）打开：链接先记下，等到和上面同样的时机再进应用管理。
+  // 只听 appUrlOpen：插件会把冷启动那条留到有人监听时再发，用过就清掉。getLaunchUrl 记的是原生进程里最近一条链接，
+  // 页面重载（恢复备份、切换用户空间）后再读会把旧链接又弹一遍，所以不用它。
+  // 关联域名只认 ?install-app= 的链接（public/.well-known/apple-app-site-association），别的地址认不出指纹，不理。
+  const [nativeInstallLink, setNativeInstallLink] = useState<string | null>(null);
+  useEffect(() => {
+    if (!IS_IOS_PACKAGE) return;
+    const opened = CapApp.addListener('appUrlOpen', event => {
+      const fingerprint = parseCustomAppInstallInput(event.url);
+      if (fingerprint) setNativeInstallLink(fingerprint);
+    })
+      .catch(error => { console.warn('[customApps] 无法接收安装链接', error); });
+    return () => { void opened.then(listener => { if (listener) void listener.remove(); }); };
+  }, []);
+  useEffect(() => {
+    if (!nativeInstallLink || !installLinkReady) return;
+    setNativeInstallLink(null);
+    openAppManagerToInstallLink(nativeInstallLink);
+  }, [nativeInstallLink, installLinkReady]); // eslint-disable-line react-hooks/exhaustive-deps
   const confirmAutoBackupSetup = (settings: AutoBackupSettings) => {
     updateAutoBackupSettings({ ...settings, setupDialogSeen: true });
     setShowAutoBackupSetup(false);
@@ -780,14 +774,20 @@ const PhoneShell: React.FC = () => {
   // canary 更新日志：排在启动提醒的最后，正式版里永远是空的（docs/canary-channel.md「更新日志」）。
   const [showCanaryChangelog, setShowCanaryChangelog] = useState(false);
   const canaryChangelogAsked = useRef(false);
+  // 正式版不加载日志数据。canary 读完之前（null）后面的邀请先让路，免得抢在日志前面弹出。
+  const [canaryChangelogDays, setCanaryChangelogDays] = useState<CanaryChangelogDay[] | null>(RELEASE_CHANNEL === 'canary' ? null : []);
   useEffect(() => {
-    if (canaryChangelogAsked.current || CANARY_CHANGELOG_ON_BOOT.length === 0) return;
+    if (RELEASE_CHANNEL !== 'canary') return;
+    import('./CanaryChangelog').then(m => setCanaryChangelogDays(m.CANARY_CHANGELOG_ON_BOOT), () => setCanaryChangelogDays([]));
+  }, []);
+  useEffect(() => {
+    if (canaryChangelogAsked.current || !canaryChangelogDays?.length) return;
     if (beforeChangelogBlocked) return;
     if (!isDataLoaded || isLocked) return;
     canaryChangelogAsked.current = true;
     setShowCanaryChangelog(true);
-  }, [beforeChangelogBlocked, isDataLoaded, isLocked]);
-  const invitationBlocked = beforeChangelogBlocked || showCanaryChangelog;
+  }, [beforeChangelogBlocked, isDataLoaded, isLocked, canaryChangelogDays]);
+  const invitationBlocked = beforeChangelogBlocked || showCanaryChangelog || canaryChangelogDays === null;
 
   const dismissBackupReminder = () => {
     markBackupReminderShown();
@@ -906,8 +906,14 @@ const PhoneShell: React.FC = () => {
 
   // 冷启动：先放「世界入场」cinematic（数据没就绪时它持续呼吸等待，绝不出现 spinner）。
   // BootSequence 在「数据就绪 + 停留够时长」后推进退场，再交还控制权给下方的锁屏/桌面。
+  const releaseWallpaper = useRef<(() => void) | undefined>(undefined);
+  const wallpaperRef = React.useCallback((layer: HTMLDivElement | null) => {
+    releaseWallpaper.current?.();
+    releaseWallpaper.current = layer && isAndroidDevice() ? watchChatWallpaper(layer) : undefined;
+  }, []);
+
   if (!bootDone && bootAnimationEnabled) {
-    return <BootSequence dataReady={isDataLoaded} wallpaper={theme.wallpaper} style={theme.bootAnimationStyle} onDone={() => setBootDone(true)} />;
+    return <BootSequence dataReady={isDataLoaded} wallpaper={theme.wallpaper} style={theme.bootAnimationStyle} onDone={finishBoot} />;
   }
 
   // 兜底：理论上 bootDone 时数据已就绪；万一未就绪（极端慢）退化为最简静态深色屏，不闪 spinner。
@@ -930,14 +936,16 @@ const PhoneShell: React.FC = () => {
       return isUrl ? `url(${wp})` : wp;
   };
 
-  const bgImageValue = getBgStyle(theme.wallpaper);
-  const lockBgImageValue = getBgStyle(theme.lockWallpaper || theme.wallpaper);
-  const contentColor = theme.contentColor || '#ffffff';
-  const acnhSkin = theme.skin === 'animalcrossing'; // 动森彩蛋：锁屏换暖色草地点缀
-  const storedCompanionFrame = theme.skin === 'companion' ? loadCompanionFrameStyle() : null;
-  const companionLockFrame = storedCompanionFrame;
-
+  // Keep the same host, Suspense boundary and live player when the shell unlocks.
+  const petLayer = !startupNoticesBlocked && (
+    <OptionalOverlayBoundary key="desktop-pets"><DesktopPetOverlay /></OptionalOverlayBoundary>
+  );
   if (isLocked) {
+    const lockBgImageValue = getBgStyle(theme.lockWallpaper || theme.wallpaper);
+    const contentColor = theme.contentColor || '#ffffff';
+    const acnhSkin = theme.skin === 'animalcrossing';
+    const storedCompanionFrame = theme.skin === 'companion' ? loadCompanionFrameStyle() : null;
+    const companionLockFrame = storedCompanionFrame;
     const unreadCount = Object.values(unreadMessages).reduce((a,b) => a+b, 0);
     const unreadCharId = Object.keys(unreadMessages)[0];
     const unreadChar = unreadCharId ? characters.find(c => c.id === unreadCharId) : null;
@@ -999,6 +1007,12 @@ const PhoneShell: React.FC = () => {
            )}
         </div>}
 
+        <div key="shell-content" data-pet-lock-layer="" aria-hidden="true" {...{inert:''}}
+             className="absolute inset-x-0 top-0 pointer-events-none overflow-hidden"
+             style={{bottom:'var(--standalone-safe-area-bottom, 0px)'}}>
+          {petLayer}
+        </div>
+
         {!companionLockFrame && unreadCount > 0 && (
             <div className="absolute top-[40%] left-4 right-4 animate-slide-up">
                 <div className={`rounded-2xl p-4 shadow-lg border flex items-center gap-4 ${reducedBlur ? 'bg-slate-900/70 border-white/20' : 'bg-white/20 backdrop-blur-md border-white/10'}`}>
@@ -1026,6 +1040,8 @@ const PhoneShell: React.FC = () => {
     );
   }
 
+  const bgImageValue = getBgStyle(theme.wallpaper);
+
   // 拦在渲染处而不是 openApp：通知点击、推送打开、见面返回、恢复通话都不经过 openApp（docs/app-lock.md）。
   const renderApp = () => {
     const now = Date.now();
@@ -1046,6 +1062,7 @@ const PhoneShell: React.FC = () => {
       case AppID.ThemeMaker: return <ThemeMaker />;
       case AppID.Appearance: return <Appearance />;
       case AppID.Gallery: return <Gallery />;
+      case AppID.SpaceManager: return <SpaceManager />;
       case AppID.Date: return <DateApp />; 
       case AppID.User: return <UserApp />;
       case AppID.LifeRecord: return <LifeRecordApp />;
@@ -1053,6 +1070,7 @@ const PhoneShell: React.FC = () => {
       case AppID.Schedule: return <ScheduleApp />;
       case AppID.Room: return <RoomApp />; 
       case AppID.CheckPhone: return <CheckPhone />;
+      case AppID.DesktopPet: return <DesktopPetApp />;
       case AppID.FriendFeed: return <FriendFeedApp />;
       case AppID.Social: return <SocialApp />;
       case AppID.Study: return <StudyApp />; 
@@ -1082,6 +1100,7 @@ const PhoneShell: React.FC = () => {
       case AppID.CustomApp: return <CustomAppRunner />;
       case AppID.AppManager: return <AppManagerApp />;
       case AppID.Launcher:
+        return deferLauncher ? null : <LauncherImages.Provider value={launcherImages}><Launcher /></LauncherImages.Provider>;
       default: return <Launcher />;
     }
   };
@@ -1099,6 +1118,7 @@ const PhoneShell: React.FC = () => {
       (activeApp === AppID.Chat && activeCharacter?.chromeCustomCss) ||
       (activeApp === AppID.GroupChat && groups.some(g => Boolean(g.chromeCustomCss))),
   );
+  const skipBackdropTransition = activeApp === AppID.Launcher || activeApp === AppID.DesktopPet;
   const shellBackdropHidden =
     activeApp !== AppID.Launcher &&
     settledApp === activeApp &&
@@ -1114,9 +1134,12 @@ const PhoneShell: React.FC = () => {
           进 App 的过渡感统一交给 App 容器的淡入（见下方 animate-fade-in 包裹层）。
           虚化直接落在静态壁纸层上，上层叠纯色柔光遮罩；不透明全屏 App 淡入稳定后隐藏底层纹理。 */}
        <div
+         ref={hasCustomChatChromeCss && (activeApp === AppID.Chat || activeApp === AppID.GroupChat)
+           ? wallpaperRef : undefined}
          className="sully-shell-wallpaper absolute inset-0 bg-cover bg-center transition-opacity duration-500 ease-[cubic-bezier(0.25,0.1,0.25,1)]"
          style={{
              backgroundImage: bgImageValue,
+             transition: skipBackdropTransition ? 'none' : undefined,
              filter: activeApp === AppID.Launcher || reducedBlur || shellBackdropHidden ? 'none' : 'blur(24px)',
              opacity: activeApp === AppID.Launcher ? 1 : reducedBlur ? 0.25 : 0.6,
              visibility: shellBackdropHidden ? 'hidden' : undefined,
@@ -1133,7 +1156,10 @@ const PhoneShell: React.FC = () => {
                ? 'bg-slate-50/95'
                : 'bg-white/55'
          }`}
-         style={shellBackdropHidden ? { visibility: 'hidden' } : undefined}
+         style={{
+           visibility: shellBackdropHidden ? 'hidden' : undefined,
+           transition: skipBackdropTransition ? 'none' : undefined,
+         }}
        />
        
        {/* 外壳安全区两种策略：
@@ -1142,6 +1168,7 @@ const PhoneShell: React.FC = () => {
           - 已迁移 App（彼方/聊天/群聊/桌面）：自理安全区。外壳直接把底边收回到可见 viewport
             （bottom = --standalone-safe-area-bottom），不让那多出来的 34px 把 App 底部控件压到 home 条上。 */}
       <div
+        key="shell-content"
         className="sully-shell-content absolute top-0 left-0 right-0 z-10 overflow-hidden bg-transparent overscroll-none flex flex-col"
         style={
           shellPadsSafeArea
@@ -1158,8 +1185,7 @@ const PhoneShell: React.FC = () => {
           <div data-sully-foreground-app={activeApp} className="flex-1 relative overflow-hidden" style={{ contain: useIOSStandaloneLayout ? undefined : 'layout style paint' }}>
             <AppErrorBoundary onCloseApp={closeApp} resetKey={`${appStageKey}:${activeCharacterId || 'none'}`}>
               <Suspense fallback={<AppLoadingFallback key={activeApp} onReturn={closeApp} animationEnabled={theme.appLoadingAnimationEnabled !== false} />}>
-                {/* 统一「淡入」过渡：每次切换 App 时 key 变化 → 重新挂载并淡入，
-                    让所有 App 都像个人档案那样「渐变进去」，而非瞬间咚一下。
+                {/* 除桌面和随行桌宠外，切入 App 时按 key 重新挂载并淡入。
                     关键：只动 opacity、不做 scale/translate —— 否则会把整棵（常含大量头像图片的）
                     App 子树栅格化进 transform 图层，角色列表类 App 首帧会卡顿一下（停顿一秒）。
                     时长也压短，进重 App 时不至于多等。 */}
@@ -1208,7 +1234,12 @@ const PhoneShell: React.FC = () => {
           {/* Overlays: Global Mini Player (when music is playing in background) */}
           <GlobalMiniPlayer />
           <NavigationBall />
-          {isDataLoaded&&!isLocked&&<Suspense fallback={null}><FriendFeedNotification/></Suspense>}
+          {petLayer}
+          {isDataLoaded && !isLocked && (
+            <OptionalOverlayBoundary>
+              <FriendFeedNotification />
+            </OptionalOverlayBoundary>
+          )}
           {!isLocked && <SARModuleMonitor />}
 
           {/* Overlays: 人格模拟生成全局指示条 */}
@@ -1225,16 +1256,7 @@ const PhoneShell: React.FC = () => {
           <CustomAppModelPill />
 
           {/* Overlays: Toasts (Top) */}
-          <div data-sully-top-notice={toasts.length > 0 || undefined} className="absolute top-12 left-0 w-full flex flex-col items-center gap-2 pointer-events-none z-[60]">
-              {toasts.map(toast => (
-                 <div key={toast.id} className="animate-fade-in bg-white/95 backdrop-blur-xl px-4 py-3 rounded-2xl shadow-xl border border-black/5 flex items-start gap-3 max-w-[85%] ring-1 ring-white/20">
-                     {toast.type === 'success' && <div className="w-2.5 h-2.5 rounded-full bg-green-500 shrink-0"></div>}
-                     {toast.type === 'error' && <div className="w-2.5 h-2.5 rounded-full bg-red-500 shrink-0"></div>}
-                     {toast.type === 'info' && <div className="w-2.5 h-2.5 rounded-full bg-primary shrink-0"></div>}
-                     <span className="min-w-0 text-left text-xs font-bold text-slate-800 whitespace-normal break-words [overflow-wrap:anywhere] leading-5">{toast.message}</span>
-                 </div>
-              ))}
-           </div>
+          <ToastStack />
        </div>
 
        {/* Global error dialog (长报错走它, 替代单行 toast) */}
@@ -1279,17 +1301,19 @@ const PhoneShell: React.FC = () => {
 
        {/* 版本公告队列：解锁后一次性出现 */}
        {!beforeUpdateBlocked && showUpdateNotification && (
-         <UpdateNotificationController onClose={() => setShowUpdateNotification(false)} />
+         <Suspense fallback={<UpdateNoticeTimeout onClose={closeUpdateNotification} />}>
+           <UpdateNotificationController onClose={closeUpdateNotification} />
+         </Suspense>
        )}
 
        <FeedbackInvitation
          ready={isDataLoaded && !isLocked && (bootDone || !bootAnimationEnabled)}
-         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || sysOperation.status !== 'idle' || invitationBlocked}
+         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || !sysIdle || invitationBlocked}
        />
 
        <BeautyRepoInvitation
          ready={isDataLoaded && !isLocked && (bootDone || !bootAnimationEnabled)}
-         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || sysOperation.status !== 'idle' || invitationBlocked}
+         blocked={activeApp !== AppID.Launcher || !!suspendedCall || !!suspendedDate || !!errorDialog || !sysIdle || invitationBlocked}
        />
        {!beforeBackupBlocked && showAutoBackupSetup && (
          <AutoBackupSetupDialog onConfirm={confirmAutoBackupSetup} />
@@ -1301,8 +1325,8 @@ const PhoneShell: React.FC = () => {
            onGoBackup={goBackupFromReminder}
          />
        )}
-       {showCanaryChangelog && (
-         <CanaryChangelog days={CANARY_CHANGELOG_ON_BOOT} onClose={() => setShowCanaryChangelog(false)} />
+       {showCanaryChangelog && canaryChangelogDays && (
+         <Suspense fallback={null}><CanaryChangelog days={canaryChangelogDays} onClose={() => setShowCanaryChangelog(false)} /></Suspense>
        )}
     </div>
   );
