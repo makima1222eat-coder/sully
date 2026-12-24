@@ -33,19 +33,19 @@ import { DATE_TONE_PRESETS, withDateExperience } from './dateExperience';
 import { voiceLanguagePromptLabel } from './voiceLanguage';
 import { buildDateActionChoicesPrompt } from './dateActionChoices';
 import { resolveCharacterUser } from './userPersona';
-import { DATE_STYLE_PRESETS, type DateStylePreset } from './dateStylePresets';
+import { DATE_STYLE_PRESETS, novelStyleBlock, type DateStylePreset } from './dateStylePresets';
 import { fitChatImagesToBudget } from './chatImageBudget';
 
 export const dateOutputLanguageGuide = (char: CharacterProfile): string => char.dateEnglishOutput
     ? '\nWrite all reader-facing text in natural English, including narration, spoken lines, observations and summaries, even when the user writes in another language. Preserve the required tags and field keys. Render names consistently in English or romanization.'
     : '';
 
-const buildDateVoiceTranslationGuide = (char: CharacterProfile, isPeek = false): string => {
+const buildDateVoiceTranslationGuide = (char: CharacterProfile, isPeek = false, isNovelMode = false): string => {
     if (!char.dateVoiceEnabled || !char.dateVoiceLang) return '';
     return `### 见面语音译文（与正文在同一次回复中生成）
 ${char.dateEnglishOutput ? '正文使用自然英文，保持台词与叙述格式。' : '正文仍按原来的语言、台词与叙述格式输出。'}在每一行正文末尾追加 <date-voice lang="${char.dateVoiceLang}">该行的${voiceLanguagePromptLabel(char.dateVoiceLang)}译文</date-voice>，不要另起一行。
 台词行只翻译台词，叙述行翻译该行叙述，逐行对应，不省略、不新增情节。译文不要添加立绘标签或 [v:xxx]；声音 Audio Tags 与 /IPA/ 指令原样保留。OBSERVE 观测块及其他系统指令不加译文。译文只是朗读用，不是角色又说了一遍。
-示例结构：${isPeek ? '"原文台词。"' : '[happy] "原文台词。" [v:calm]'} <date-voice lang="${char.dateVoiceLang}">对应的目标语言台词。</date-voice>
+示例结构：${isPeek ? '"原文台词。"' : isNovelMode ? '"原文台词。" [v:calm]' : '[happy] "原文台词。" [v:calm]'} <date-voice lang="${char.dateVoiceLang}">对应的目标语言台词。</date-voice>
 即使历史消息没有译文，本次也须按以上格式同步输出。`;
 };
 
@@ -86,9 +86,14 @@ export const DATE_VOICE_GUIDE = `4. **语音情绪（跟立绘分开）**: \`[em
    - 立绘可以夸张、语音要克制。例：\`[happy] "……真的吗？我等这句话好久了。" [v:calm]\`（脸上是惊喜，声音是压着的温柔）。
    - \`[v:xxx]\` 只写在带引号的台词行，动作/叙述行不用标。`;
 
-export const getDateVoiceGuide = (provider = getTtsProvider(), model = getElevenLabsModel()): string => {
+export const getDateVoiceGuide = (provider = getTtsProvider(), model = getElevenLabsModel(), isNovelMode = false): string => {
     const custom = getVoicePromptOverride('dateVoice');
     if (custom) return custom;
+    if (isNovelMode) {
+        const guide = '4. **语音情绪**: 自然说话时不标，仅在台词有明显情绪时在行末加 [v:xxx]，xxx 仅限 happy/sad/angry/fearful/disgusted/surprised/calm。语气要克制。动作与叙述行不加语音标签。';
+        if (provider !== 'elevenlabs' || !isElevenLabsV4Model(model)) return guide;
+        return `${guide}\n\n${getElevenLabsVoiceActingGuide(model)}\n\n见面格式约定：Audio Tags 放在台词引号内部，行尾仍可写独立的 [v:xxx]。例如："[whispers] 你终于来了。[soft chuckle]" [v:calm]。`;
+    }
     if (provider !== 'elevenlabs' || !isElevenLabsV4Model(model)) return DATE_VOICE_GUIDE;
     return `${DATE_VOICE_GUIDE}\n\n${getElevenLabsVoiceActingGuide(model)}\n\n见面格式约定：Audio Tags 放在台词引号内部，行首仍只写立绘表情，行尾仍可写独立的 [v:xxx]。上面的情绪标签枚举限制只针对行首立绘标签，不限制引号内部的声音指令。例如：[shy] "[whispers] 你终于来了。[soft chuckle]" [v:calm]。动作与叙述行保持原格式，不加语音标签。`;
 };
@@ -321,14 +326,14 @@ export const resolveObserveFields = (config?: DateObserveConfig, charName = ''):
  * 线格式字段名固定用默认 label（保证解析稳定），但每项「生成什么」用角色自定义 hint。
  * 全部维度被用户关掉时返回空串（等于不注入观测块）。
  */
-const buildObserveBlock = (char: CharacterProfile, isPeek = false): string => {
+const buildObserveBlock = (char: CharacterProfile, isPeek = false, isNovelMode = false): string => {
     const fields = resolveObserveFields(char.dateObserve, char.name);
     if (fields.length === 0) return '';
     const lines = fields.map(f => `${f.label}｜（${f.hint}）`).join('\n');
     return `
 ### 👁 观测协议（OBSERVE，必须严格执行）
 在你**整段回复的最前面**，先输出一段「观测块」，用来让用户全方位观察${char.name}此刻的状态。
-观测块是独立元信息，${isPeek ? '之后接第三人称开场散文，不使用立绘标签。' : '不受每行 [emotion] 开头的规则约束，之后接正常 VN 正文。'}
+观测块是独立元信息，${isPeek ? '之后接第三人称开场散文，不使用立绘标签。' : isNovelMode ? '之后接阅读模式正文。' : '不受每行 [emotion] 开头的规则约束，之后接正常 VN 正文。'}
 
 格式**必须**逐字如下（每个字段都要给，每项一句话、简洁有画面，别写成大段）：
 ${OBSERVE_OPEN}
@@ -338,7 +343,7 @@ ${OBSERVE_CLOSE}
 硬性要求：
 - 开头那行 \`${OBSERVE_OPEN}\` 和结尾那行 \`${OBSERVE_CLOSE}\` **两行定界符都必须原样保留**，各自单独占一行，哪怕你不确定也别省略。
 - 每个字段各占一行，用全角竖线 \`｜\` 分隔标签和内容；标签必须原样用 ${fields.map(f => `「${f.label}」`).join('、')}，不要加序号、不要用 markdown 加粗。
-- 观测块只在整段回复的最开头出现一次，输出完**另起一行**${isPeek ? '再写第三人称开场散文，不加立绘标签。' : '再写 VN 正文（每行 [emotion] 开头）。'}`;
+- 观测块只在整段回复的最开头出现一次，输出完**另起一行**${isPeek ? '再写第三人称开场散文，不加立绘标签。' : isNovelMode ? '再写阅读模式正文，不加立绘标签。' : '再写 VN 正文（每行 [emotion] 开头）。'}`;
 };
 
 /**
@@ -513,7 +518,7 @@ ${scene}
  * reroll 的差异只体现在末尾 user 消息的 System Note 里，不在这里分叉。
  * 风格 / 人称 / 自定义补充按 char.dateStyleConfig 动态拼装。
  */
-const buildVNModeBlock = (char: CharacterProfile, userName: string): string => {
+const buildVNModeBlock = (char: CharacterProfile, userName: string, isNovelMode: boolean): string => {
     const dateTimeOn = isDateTimeAwarenessOn(char);
     const timeLine = dateTimeOn ? `1. **Time**: 当前时间 ${getRealTimeStr(resolveCharTimeZone(char))}。\n` : '';
     const dateEmotions = getDateEmotions(char);
@@ -522,7 +527,7 @@ const buildVNModeBlock = (char: CharacterProfile, userName: string): string => {
     const povBlock = buildPovBlock(styleConfig, char.name, userName);
     const extraBlock = buildExtraStyleBlock(styleConfig);
     const digBlock = isDigDeeperOn(styleConfig) ? `${DIG_DEEPER_BLOCK}\n` : '';
-    const observeBlock = isObserveOn(char) ? buildObserveBlock(char) : '';
+    const observeBlock = isObserveOn(char) ? buildObserveBlock(char, false, isNovelMode) : '';
     return `### [Visual Novel Mode: 视觉小说脚本模式]
 ${buildDateCompanionshipAnchor(char.name, userName)}
 场景内按面对面共处回应，不切换成远程聊天。
@@ -530,12 +535,12 @@ ${buildDateCompanionshipAnchor(char.name, userName)}
 ### 核心规则：一行一念 (One Line per Beat)
 前端解析器基于**换行符**来分割气泡。
 1. **禁止混写**: 严禁在同一行里既写动作又写带引号的台词。
-2. **情绪标签**: **每一行都必须以** \`[emotion]\` **开头**，表示该行的表情立绘。逐行结合台词、动作和上下文选择最贴切的表情，细微情绪也要体现；[normal] 用于确实平静或中性的状态，不是默认占位符。已有笑意、低落、恼意或羞赧时，应从可用标签中选对应表情，不要把明确情绪全标成 [normal]。同一情绪延续时，相邻行可以重复标签；情绪发生变化时及时切换，不为了凑标签种类制造情绪。仅限使用以下情绪: ${dateEmotions.join(', ')}。不要使用任何不在此列表中的标签。
+${isNovelMode ? '2. **阅读模式**: 直接写叙述或台词，不沿用历史中的行首立绘表情标签。' : `2. **情绪标签**: **每一行都必须以** \`[emotion]\` **开头**，表示该行的表情立绘。逐行结合台词、动作和上下文选择最贴切的表情，细微情绪也要体现；[normal] 用于确实平静或中性的状态，不是默认占位符。已有笑意、低落、恼意或羞赧时，应从可用标签中选对应表情，不要把明确情绪全标成 [normal]。同一情绪延续时，相邻行可以重复标签；情绪发生变化时及时切换，不为了凑标签种类制造情绪。仅限使用以下情绪: ${dateEmotions.join(', ')}。不要使用任何不在此列表中的标签。`}
 3. **格式**: 台词用双引号 **"..."**，动作/叙述直接写（不加引号）。同一情绪下的叙述行可有 1～3 句连贯描写，也可以连续多行台词，不必机械交替动作与对白。
-${char.dateVoiceEnabled ? getDateVoiceGuide() : ''}
-${buildDateVoiceTranslationGuide(char)}
+${char.dateVoiceEnabled ? getDateVoiceGuide(undefined, undefined, isNovelMode) : ''}
+${buildDateVoiceTranslationGuide(char, false, isNovelMode)}
 
-${preset.block}
+${isNovelMode ? novelStyleBlock(preset) : preset.block}
 
 ${buildDateToneBlock(char)}${digBlock}${povBlock}${extraBlock}${buildDateSceneBlock(char)}### 场景上下文
 ${timeLine}- **Location**: 你们现在**面对面**。
@@ -685,12 +690,13 @@ ${buildDateVoiceTranslationGuide(char, true)}${buildDateActionChoicesPrompt(char
         emojis: Emoji[];
         userText: string;
         variant: 'send' | 'reroll';
+        isNovelMode?: boolean;
         useVisionDescriptions?: boolean;
         /** 见面期间作废的主动消息（amsg2TaskContext.buildInPersonNoticesText），可提可不提。 */
         inPersonNotes?: string | null;
     }): Promise<{ messages: ApiMessage[] }> => {
 
-        const { char: originalChar, allMsgs, emojis, userText, variant } = input;
+        const { char: originalChar, allMsgs, emojis, userText, variant, isNovelMode = false } = input;
         const char = withDateExperience(originalChar);
         const userProfile = resolveCharacterUser(input.userProfile, char);
 
@@ -715,14 +721,17 @@ ${buildDateVoiceTranslationGuide(char, true)}${buildDateActionChoicesPrompt(char
             timeOptions: { skipTimeAwareness: !dateTimeOn, conversational: true, includeUserLocation: true },
         }));
         const systemPrompt = context.coreContext
-            + buildVNModeBlock(char, userProfile?.name || '')
-            + ContextBuilder.buildSARModuleContext(char, userProfile, 'date');
+            + buildVNModeBlock(char, userProfile?.name || '', isNovelMode)
+            + ContextBuilder.buildSARModuleContext(char, userProfile, 'date', isNovelMode);
 
         // 每轮轮换的聚焦线索：把注意力推向不同的具体方向，相邻回复天然有差异
         const focusLine = isDigDeeperOn(char.dateStyleConfig) ? ` 可选的本轮线索（与当前互动无关就跳过）：${pickFocusHint()}。` : '';
+        const formatNote = isNovelMode
+            ? '按阅读模式分行，台词独占一行，行首不加立绘表情标签。'
+            : '严格遵守 VN 格式，每一行以 [emotion] 开头；逐行选择贴合实际表情的标签，明确情绪不要一律标 normal，同一情绪延续可重复。';
         const note = variant === 'send'
-            ? `(System Note: 严格遵守 VN 格式，每一行以 [emotion] 开头；逐行选择贴合实际表情的标签，明确情绪不要一律标 normal，同一情绪延续可重复。篇幅随本轮实际内容，可以简短。${focusLine})`
-            : `(System Note: Reroll. 保持已有事实、角色性格与关系阶段，尝试另一种自然回应，不必加强情绪或推进关系。严格遵守 VN 格式，每一行以 [emotion] 开头；逐行选择贴合实际表情的标签，明确情绪不要一律标 normal，同一情绪延续可重复。${focusLine})`;
+            ? `(System Note: ${formatNote}篇幅随本轮实际内容，可以简短。${focusLine})`
+            : `(System Note: Reroll. 保持已有事实、角色性格与关系阶段，尝试另一种自然回应，不必加强情绪或推进关系。${formatNote}${focusLine})`;
 
         const messagesWithWorldbooks = context.history;
         // depth=0 会在末条用户消息之后插入世界书，不能给数组最后一项追加 VN 指令。

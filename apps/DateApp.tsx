@@ -631,6 +631,7 @@ const DateApp: React.FC = () => {
             emojis,
             userText: modelText,
             variant: 'send',
+            isNovelMode: snapshotRef.current?.isNovelMode,
             useVisionDescriptions: apiConfig.visionApi?.enabled === true,
             inPersonNotes: inPerson?.text,
         }));
@@ -740,6 +741,7 @@ const DateApp: React.FC = () => {
             emojis,
             userText: lastUserMsg.metadata?.meetingContinue ? buildInPersonContinueInstruction(userProfile?.name, char.name) : lastUserMsg.content,
             variant: 'reroll',
+            isNovelMode: snapshotRef.current?.isNovelMode,
             useVisionDescriptions: apiConfig.visionApi?.enabled === true,
         }));
         // Reroll 略调高温度求多样性，但绝不低于用户配置的基线。
@@ -822,6 +824,54 @@ const DateApp: React.FC = () => {
             longPressTimer.current = null;
         }
     }, []);
+
+    const deleteEncounter = async (group: DateHistoryGroup, id: string) => {
+        if (!char || historyBusy) return;
+        const request = historyRequestRef.current;
+        const confirmed = await requestConfirm({
+            title: '删除此见面记录？',
+            message: `将删除本次见面的全部 ${group.messages.length} 条消息和见面总结，线上聊天也将停止引用该总结。删除后无法恢复。`,
+            confirmText: '确认删除',
+            variant: 'danger',
+        });
+        if (!confirmed || request !== historyRequestRef.current) return;
+        setHistoryBusy(true);
+        const ids = new Set(group.messages.map(row => row.id));
+        let deleted = false;
+        try {
+            // 记录展开后，挂起的回复可能刚刚落库。新增内容须先让用户看到。
+            const pending = pendingEncounters.get(id);
+            if (pending) await Promise.allSettled([pending]);
+            const rows = await DB.getRecentMessagesByCharIdAndSource(char.id, 'date', Number.MAX_SAFE_INTEGER);
+            if (request !== historyRequestRef.current) return;
+            const current = buildDateHistoryGroups(rows, 'encounter', historySortOrder).find(item => item.id === group.id);
+            if (!current || current.messages.length !== ids.size || current.messages.some(row => !ids.has(row.id))) {
+                setHistoryMessages(rows);
+                addToast('见面记录已变化，请核对后重新删除', 'info');
+                return;
+            }
+            await DB.deleteMessages([...ids], { charId: char.id, noteId: id, storedId: group.messages[0].metadata?.dateEncounterId || undefined });
+            deleted = true;
+            setHistoryMessages(prev => prev.filter(row => !ids.has(row.id)));
+            setDateMessages(prev => prev.filter(row => !ids.has(row.id)));
+            setExpandedHistory(prev => { const next = new Set(prev); next.delete(group.id); return next; });
+            markDateTurnDirty(char, { syncAway: false });
+            trackEvent('批量删除见面消息');
+            if (char.dateEncounterNotes?.[id]) {
+                await updateCharacter(char.id, previous => {
+                    const notes = { ...previous.dateEncounterNotes };
+                    delete notes[id];
+                    return { dateEncounterNotes: notes };
+                });
+            }
+            addToast('已删除此见面记录', 'success');
+        } catch (error) {
+            console.error('[DateApp] 删除见面记录失败', deleted ? 'dateEncounterNotes' : 'messages', error);
+            addToast(deleted ? '记录已删除，角色状态同步失败，请重新打开应用' : '删除见面记录失败，请重试', 'error');
+        } finally {
+            if (request === historyRequestRef.current) setHistoryBusy(false);
+        }
+    };
 
     const handleHistoryDelete = async (msg: Message) => {
         setHistoryMenuMsg(null);
@@ -1232,7 +1282,7 @@ const DateApp: React.FC = () => {
                                 const storedId = group.messages[0]?.metadata?.dateEncounterId;
                                 const id = storedId || 'legacy-' + group.messages[0].id;
                                 const note = char.dateEncounterNotes?.[id];
-                                return <div className="flex flex-wrap items-center gap-4 px-4 py-2 text-sm">
+                                return <fieldset disabled={historyBusy} className="flex min-w-0 flex-wrap items-center gap-4 px-4 py-2 text-sm">
                                     <button onClick={async () => {
                                         const request = historyRequestRef.current;
                                         if (!storedId) {
@@ -1248,9 +1298,10 @@ const DateApp: React.FC = () => {
                                         setPeekStatus(''); setHasSavedOpening(true); setMode('session');
                                     }}>{note?.ended ? '重新打开见面' : '继续见面'}</button>
                                     <button onClick={() => void openSummary(id, storedId ? undefined : group.messages)}>见面总结</button>
+                                    <button className="text-red-600" onClick={() => void deleteEncounter(group, id)}>删除此见面记录</button>
                                     <label><input type="checkbox" disabled={!note?.summary} checked={!!note?.shareOnline}
                                         onChange={e => saveNote(char.id, id, { shareOnline: e.target.checked })}/> 将总结用于线上聊天</label>
-                                </div>;
+                                </fieldset>;
                             })()}
                             {expandedHistory.has(group.id) && <div className="p-4 space-y-4">
                                 {group.messages.map(m => {

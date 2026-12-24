@@ -46,6 +46,24 @@ describe('DatePrompts.buildSessionPayload', () => {
         variant: 'send' as const,
     });
 
+    it.each(['send', 'reroll'] as const)('阅读模式省略立绘标签，保留观测与语音：%s', async variant => {
+        for (const { id: style } of DATE_STYLE_PRESETS) {
+            const input = baseInput(makeChar({
+                dateStyleConfig: { style }, dateObserve: { enabled: true },
+                dateVoiceEnabled: true, dateVoiceLang: 'ja',
+            }));
+            const { messages } = await DatePrompts.buildSessionPayload({ ...input, variant, isNovelMode: true });
+            const prompt = messages.filter(m => m.role !== 'assistant').map(m => m.content).join('\n');
+            expect(prompt).not.toMatch(/\[(emotion|normal|happy|sad|angry|shy)\]/);
+            expect(prompt).toContain('行首不加立绘表情标签');
+            expect(prompt).toContain(OBSERVE_OPEN);
+            expect(prompt).toContain('[v:xxx]');
+            expect(prompt).toContain('<date-voice lang="ja">');
+            const sprite = await DatePrompts.buildSessionPayload({ ...input, variant, isNovelMode: false });
+            expect(sysOf(sprite.messages)).toContain('[emotion]');
+        }
+    });
+
     it.each([true, false])('英文开关覆盖两种开场、发送和重掷，同时保留独立的语音译文：%s', async enabled => {
         const input = baseInput(makeChar({ dateEnglishOutput: enabled, dateVoiceEnabled: true, dateVoiceLang: 'ja' }));
         const payloads = await Promise.all([

@@ -10,9 +10,13 @@ export interface DateStylePreset {
     peekRule: string;
 }
 
+const SPRITE_EXAMPLE_RULE = '行首使用现有立绘表情 [normal] / [happy] / [angry] / [sad] / [shy]，实际可用表情以本轮列表为准；表情不代替语音情绪。';
 const STYLE_EXAMPLE_GUIDE = `【写法示例】
 以下片段只示意语感、节奏与逐行格式，不是本轮人物、关系或事件。多人物对白用于展示接力，实际互动只写角色自己的回应，用户的台词、行动与选择仍留给用户。示例人称服从本场人称设置，长片段展示跨拍发展，不要求一次回复写完整段。
-行首使用现有立绘表情 [normal] / [happy] / [angry] / [sad] / [shy]，实际可用表情以本轮列表为准；表情不代替语音情绪。台词独占一行并使用英文双引号，动作、内心与环境另起叙述行。`;
+${SPRITE_EXAMPLE_RULE}台词独占一行并使用英文双引号，动作、内心与环境另起叙述行。`;
+
+export const novelStyleBlock = (preset: DateStylePreset): string =>
+    preset.block.replace(SPRITE_EXAMPLE_RULE, '').replace(/^\[(?:normal|happy|angry|sad|shy)\] */gm, '');
 
 export const DATE_STYLE_PRESETS: DateStylePreset[] = [
     {

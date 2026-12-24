@@ -44,6 +44,7 @@ vi.mock('./chatContextRange', async importOriginal => ({
 vi.mock('./visionApi', () => ({ materializeVisionDescriptions: vi.fn(async messages => messages) }));
 vi.mock('./safeApi', () => ({ safeResponseJson: vi.fn(async () => ({})), extractContent: vi.fn(() => '测试开场正文') }));
 vi.mock('./db', () => ({ DB: {
+    deleteMessages: vi.fn(async () => {}),
     getAsset: vi.fn(async () => undefined),
     getRecentMessagesByCharIdAndSource: vi.fn(async () => mocks.rows),
     getEmojis: vi.fn(async () => []),
@@ -272,6 +273,60 @@ it('挂起时回复还没回来 → 恢复后交给对话画面，落定后再�
     const readsBefore = vi.mocked(DB.getRecentMessagesByCharIdAndSource).mock.calls.length;
     await act(async () => { finish(); await pendingTurn; });
     expect(vi.mocked(DB.getRecentMessagesByCharIdAndSource).mock.calls.length).toBeGreaterThan(readsBefore);
+});
+
+const openDelete = async (encounterId?: string) => {
+    mocks.rows = [1, 2, 3].map(id => ({
+        id, timestamp: id === 3 ? 172800000 : id, charId: 'c', role: 'assistant', type: 'text', content: '正文' + id,
+        metadata: { source: 'date', dateEncounterId: id === 1 ? 'other' : encounterId, isOpening: id === 2 },
+    }));
+    await act(async () => root.render(React.createElement(DateApp)));
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="见面记录"]')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
+    await clickText('删除此见面记录');
+};
+const chooseDelete = async (label: string) => {
+    const button = Array.from(document.querySelectorAll('button')).find(el => el.textContent === label)!;
+    await act(async () => button.click());
+};
+
+it.each(['scene', undefined])('只删除确认过的跨日场次和对应总结 %s', async encounterId => {
+    const { DB } = await import('./db');
+    const previous = mocks.characters;
+    const char = { ...previous[0], dateEncounterNotes: { [encounterId || 'legacy-2']: { summary: '本场', shareOnline: true }, other: { summary: '保留' } } };
+    mocks.characters = [char];
+    try {
+        await openDelete(encounterId);
+        await chooseDelete('取消');
+        expect(DB.deleteMessages).not.toHaveBeenCalled();
+        await clickText('删除此见面记录');
+        await chooseDelete('确认删除');
+        expect(DB.deleteMessages).toHaveBeenCalledWith([2, 3], { charId: 'c', noteId: encounterId || 'legacy-2', storedId: encounterId });
+        expect(mocks.updateCharacter.mock.calls.at(-1)![1](char).dateEncounterNotes).toEqual({ other: { summary: '保留' } });
+        expect(container.querySelectorAll('button[aria-expanded]')).toHaveLength(1);
+    } finally { mocks.characters = previous; }
+});
+
+it('见面删除失败保留原始错误和可重试入口', async () => {
+    const { DB } = await import('./db');
+    const error = new Error('write aborted');
+    vi.mocked(DB.deleteMessages).mockRejectedValueOnce(error);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+        await openDelete('scene');
+        await chooseDelete('确认删除');
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('删除见面记录'), 'messages', error);
+        expect(container.textContent).toContain('删除此见面记录');
+    } finally { log.mockRestore(); }
+});
+
+it('确认后场次新增消息时刷新并停止删除', async () => {
+    const { DB } = await import('./db');
+    await openDelete('scene');
+    mocks.rows = [...mocks.rows, { ...mocks.rows[2], id: 4 }];
+    await chooseDelete('确认删除');
+    expect(DB.deleteMessages).not.toHaveBeenCalled();
+    expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining('已变化'), 'info');
 });
 
 it('从按次记录继续同一场见面，不重新请求开场', async () => {

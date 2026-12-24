@@ -98,6 +98,8 @@ canary 与 master 共用同源数据。旧版会忽略互动基调、场景、�
 立绘播放、失败重试与重掷仍仅操作当前场次，不因浏览旧记录而恢复旧播放快照。模型输入仍走完整的角色上下文管线，UI 的 50 条分页不限制模型上下文。
 记录按次优先使用场次 ID，同场跨日不拆分，无开场或开场被删也不串场。旧数据继续按 `isOpening`，更早无锚点数据按日期兼容；按日期查看仍按设备当地日期归组。
 
+按次展开后可删除整场，按日期查看不提供整场删除。确认后复核分组，消息有变化时刷新列表。消息和对应的 dateEncounterNotes 条目在同一事务内删除，沿用批量删除的收藏保留、语音清理和统计。
+
 测试：`utils/dateEntryFlow.test.ts`、`utils/dateExperience.test.ts`、`utils/dateExtraPresets.test.ts`、`utils/dateMessagePagination.test.ts`、`utils/useDateMessageHistory.test.ts`、`utils/meetingReading.test.ts`、`utils/dateHistory.test.ts`、`utils/datePrompts.test.ts`。浏览器验收：`scripts/test-date-companion.mjs`（手机入口、开场分流、长行滚动、挂起恢复与默认保存）及 `scripts/test-date-reading-scroll.mjs`（阅读滚动与历史锚点），模型请求使用固定模拟回复。
 
 票券界面验收：`scripts/test-date-entry-design.mjs` 覆盖 320／390／430／1100 宽度、选中不请求、确认直达、设置返回保留选择、键盘切换、弹窗关闭与减少动态效果；截图只写系统临时目录。手动演示入口为 `test/fixtures/date-companion.html?demo=1`，内置占位聊天和四类行动建议，仅拦截专用无效测试域名，不使用真实 API，也不改变生产回复。

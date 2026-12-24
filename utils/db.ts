@@ -1810,7 +1810,7 @@ export const DB = {
     await DB.deleteMessages([id]);
   },
 
-  deleteMessages: async (ids: number[]): Promise<void> => {
+  deleteMessages: async (ids: number[], encounter?: { charId: string; noteId: string; storedId?: string }): Promise<void> => {
       if (!ids.length) return;
       const { preserveContentFavoritesBeforeMessageDeletion } = await import('./contentFavorites');
       await preserveContentFavoritesBeforeMessageDeletion({ ids });
@@ -1831,10 +1831,30 @@ export const DB = {
           let effects: ReturnType<typeof applyLibraryCardDeletionsInTx> | null = null;
           let remaining = uniqueIds.length;
 
+          // 整场删除时，总结与消息同事务提交，避免留下仍会注入私聊的孤立总结。
+          let updatedCharacter: CharacterProfile | undefined;
+          if (encounter && charStore) {
+              const read = charStore.get(encounter.charId);
+              read.onsuccess = () => {
+                  const character = read.result as CharacterProfile | undefined;
+                  if (!character?.dateEncounterNotes?.[encounter.noteId]) return;
+                  const notes = { ...character.dateEncounterNotes };
+                  delete notes[encounter.noteId];
+                  updatedCharacter = { ...character, dateEncounterNotes: notes };
+                  charStore.put(updatedCharacter);
+              };
+          }
           for (const id of uniqueIds) {
               const req = store.get(id);
               req.onsuccess = () => {
                   const msg = req.result as Message | undefined;
+                  if (encounter && (!msg || msg.charId !== encounter.charId || msg.metadata?.source !== 'date'
+                      || (msg.metadata.dateEncounterId || undefined) !== encounter.storedId)) {
+                      const error = new Error('见面消息归属已变化，取消整场删除');
+                      transaction.abort();
+                      reject(error);
+                      return;
+                  }
                   if (msg) {
                       deletedMessages.push(msg);
                       deleteLinkedSecretNotes(store, msg);
@@ -1848,6 +1868,7 @@ export const DB = {
           }
 
           transaction.oncomplete = () => {
+              if (updatedCharacter) scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(updatedCharacter));
               if (effects) {
                   for (const char of effects.changedCharacters) {
                       scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(char));

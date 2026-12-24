@@ -140,7 +140,8 @@ export const ContextBuilder = {
         char: CharacterProfile,
         user: UserProfile,
         surface: 'chat' | 'date' | 'home',
-    ): string => buildSARModulePrompt(char, user, surface),
+        isNovelMode = false,
+    ): string => buildSARModulePrompt(char, user, surface, isNovelMode),
 
     /**
      * 构建角色设定+记忆上下文（角色名、核心指令、世界观 + 月度总结 & 当月日度总结）
